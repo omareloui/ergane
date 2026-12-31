@@ -3,6 +3,7 @@ namespace ergane.push
 // Fixture from Node's crypto, signing the way the `web-push` npm package does (jws ES256,
 // ieee-p1363 signature) with the same key as `es256_tests.blood`. See git history of this file
 // for the generator (node:crypto createPrivateKey + sign).
+// Test-only key pair, never used in prod (real keys come from VAPID_* env, see scripts/vapid-keygen).
 priv const KAT_PUB: str = "BDra9z4m5OZLs94CslgPIBEMDi9TQSMUswJyDZaS8hIsoqNk7C6wuzIYyhbYsNteJnKT-MZ2pVtLuq6i6RLIfls"
 priv const KAT_PRIV: str = "bB8qkwtEXneBmqO8xd7n8AESIzRFVmd4iZqrvM3e7_E"
 priv const KAT_JWT: str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiJ9.eyJhdWQiOiJodHRwczovL2ZjbS5nb29nbGVhcGlzLmNvbSIsImV4cCI6MTgwMDAwMDAwMCwic3ViIjoibWFpbHRvOnRlc3RAZXhhbXBsZS5jb20ifQ.ucZS3YEA9qi1oiA3IVP1R0xxbdjTRDUZ9E5l0rE3CJCGuUoVQlZ5aMRzD0LIGJlOq9nIas5jGuXOMEjC0VZWsQ"

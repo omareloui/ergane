@@ -4,6 +4,7 @@ namespace ergane.web
 // `App.Ergane`, ticks through `ergane.push.Scheduler` against the same shared DB, push services
 // stubbed (`http.Client.Stub`). Helpers come from app_tests/domain_tests/tracking_tests.
 
+// Test-only key pair, never used in prod (same fixture as push/vapid_tests.blood).
 priv const PUSH_PUB: str = "BDra9z4m5OZLs94CslgPIBEMDi9TQSMUswJyDZaS8hIsoqNk7C6wuzIYyhbYsNteJnKT-MZ2pVtLuq6i6RLIfls"
 priv const PUSH_PRIV: str = "bB8qkwtEXneBmqO8xd7n8AESIzRFVmd4iZqrvM3e7_E"
 priv const MIN_MS: i64 = 60_000
