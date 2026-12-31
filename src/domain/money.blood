@@ -1,0 +1,137 @@
+namespace ergane.domain
+
+// Money is stored as integer minor units (cents, piasters, fils). These helpers turn form input
+// into minor units and back. They work byte by byte on ASCII and never slice user text, so no
+// input can trap them.
+
+/// Largest amount accepted from a form, in minor units (rates and prices).
+pub const MAX_MONEY_MINOR: i64 = 1_000_000_000
+
+/// Longest money input considered.
+const MAX_MONEY_INPUT: u64 = 32
+/// Most digits considered; keeps the arithmetic far from i64 overflow.
+const MAX_MONEY_DIGITS: u64 = 15
+
+/// `10^e` for the exponents currencies use (0..=3).
+priv fn pow10(e: u8) -> i64 {
+    let p: i64 = 1
+    for _ in 0..e.to_u64() { p = p * 10 }
+    p
+}
+
+/// Parses a non-negative decimal amount into minor units of a currency with `exponent` decimals.
+///
+/// Accepts `12`, `12.5`, `12,50`, `1,500.00`, `1.500,00` and `1 500`. With both `.` and `,`
+/// present the last one is the decimal point; a lone separator that appears once is the decimal
+/// point, one that repeats is grouping. Spaces are grouping. `None` for anything else: signs,
+/// letters, more decimals than the currency has, no digits, or more than `MAX_MONEY_MINOR`.
+pub fn parse_money(input: str, exponent: u8) -> Option<i64> {
+    if exponent > 3 { return .None }
+    let s = input.trim()
+    let n = s.len()
+    if n == 0 || n > MAX_MONEY_INPUT { return .None }
+    let dots: u64 = 0
+    let commas: u64 = 0
+    let last_dot: u64 = 0
+    let last_comma: u64 = 0
+    for i in 0..n {
+        let c = s.byte(i)
+        if c == '.' {
+            dots = dots + 1
+            last_dot = i
+        } else if c == ',' {
+            commas = commas + 1
+            last_comma = i
+        } else if c != ' ' && !is_digit(c) {
+            return .None
+        }
+    }
+    // Index of the decimal separator; `n` when there is none.
+    let dec_at: u64 = n
+    if dots > 0 && commas > 0 {
+        let dot_last = last_dot > last_comma
+        let count = if dot_last { dots } else { commas }
+        if count > 1 { return .None }
+        dec_at = if dot_last { last_dot } else { last_comma }
+    } else if dots == 1 {
+        dec_at = last_dot
+    } else if commas == 1 {
+        dec_at = last_comma
+    }
+    let whole: i64 = 0
+    let frac: i64 = 0
+    let frac_digits: u8 = 0
+    let digits: u64 = 0
+    for i in 0..n {
+        if i == dec_at { continue }
+        let c = s.byte(i)
+        if is_digit(c) {
+            digits = digits + 1
+            if digits > MAX_MONEY_DIGITS { return .None }
+            let d = (c - '0').to_i64()
+            if i > dec_at {
+                frac_digits = frac_digits + 1
+                if frac_digits > exponent { return .None }
+                frac = frac * 10 + d
+            } else {
+                whole = whole * 10 + d
+            }
+        } else if i > dec_at {
+            // Grouping after the decimal point.
+            return .None
+        }
+    }
+    if digits == 0 { return .None }
+    let minor = whole * pow10(exponent) + frac * pow10(exponent - frac_digits)
+    if minor > MAX_MONEY_MINOR { .None } else { .Some(minor) }
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// `minor` as a plain decimal for form fields, always with `exponent` decimals and no grouping:
+/// `1500.00`, or `1500` for 0-decimal currencies. `parse_money` reads it back.
+pub fn format_money_plain(minor: i64, exponent: u8) -> str {
+    format_amount(minor, exponent, false)
+}
+
+/// `minor` for display, with thousands grouping and the currency code: `1,500.00 USD`.
+/// Unknown codes are shown with 2 decimals.
+pub fn format_money(minor: i64, code: str) -> str {
+    let e = currency_exponent(code) ?? 2
+    let out = format_amount(minor, e, true)
+    out.push(" ")
+    out.push(code)
+    out
+}
+
+priv fn format_amount(minor: i64, exponent: u8, group: bool) -> str {
+    let e = std.num.min(exponent, 3u8)
+    let neg = minor < 0
+    // Magnitude without negating i64::MIN.
+    let mag: u64 = if neg { (-(minor + 1)).to_u64() + 1 } else { minor.to_u64() }
+    let scale = pow10(e).to_u64()
+    let whole_text: str = ""
+    std.text.push_u64(mut whole_text, mag / scale)
+    let out: str = ""
+    if neg { out.push("-") }
+    if group {
+        let len = whole_text.len()
+        for i in 0..len {
+            if i > 0 && (len - i) % 3 == 0 { out.push(",") }
+            // Digits are ASCII, so every index is a char boundary.
+            out.push(whole_text[i..i + 1])
+        }
+    } else {
+        out.push(whole_text)
+    }
+    if e > 0 {
+        let frac_text: str = ""
+        std.text.push_u64(mut frac_text, mag % scale)
+        out.push(".")
+        for _ in frac_text.len()..e.to_u64() { out.push("0") }
+        out.push(frac_text)
+    }
+    out
+}

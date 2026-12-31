@@ -1,0 +1,133 @@
+namespace ergane.store.tenant
+
+priv fn fields(name: str, billing: str, client: Option<str>, category: Option<str>) -> ProjectFields {
+    let hourly = billing == "hourly"
+    ProjectFields {
+        client_id: client.clone(),
+        category_id: category.clone(),
+        name: name.clone(),
+        notes: .None,
+        billing: billing.clone(),
+        currency: if hourly { "USD" } else { "EGP" },
+        hourly_rate: if hourly { .Some(2500) } else { .None },
+        fixed_price: if hourly { .None } else { .Some(150_000) },
+        rounding_min: if hourly { 15 } else { 0 },
+    }
+}
+
+test "categories and clients: create, edit, archive, restore" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = ergane.store.migrate_tenant()?
+        create_category("c1", "Software", "blue", 1)?
+        create_category("c2", "leather", "amber", 2)?
+        assert list_categories(false)?.len() == 2
+        assert (list_categories(false)?.get_cloned(0) ?? fail std.NotFound {}).name == "leather"
+        assert update_category("c1", "Code", "teal")?
+        assert !update_category("nope", "x", "teal")?
+        assert set_category_archived("c1", .Some(5))?
+        assert list_categories(false)?.len() == 1
+        assert list_categories(true)?.len() == 1
+        let c = get_category("c1")? ?? fail std.NotFound {}
+        assert c.name == "Code" && c.color == "teal" && c.archived_at == .Some(5)
+        assert set_category_archived("c1", .None)?
+        assert list_categories(true)?.is_empty()
+
+        create_client("k1", "Acme", .Some("net 30"), 1)?
+        assert update_client("k1", "Acme Inc", .None)?
+        assert (get_client("k1")? ?? fail std.NotFound {}).notes.is_none()
+        assert set_client_archived("k1", .Some(9))?
+        assert list_clients(false)?.is_empty()
+        assert get_client("missing")?.is_none()
+    }
+}
+
+test "projects list with client/category names and open task counts" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = ergane.store.migrate_tenant()?
+        assert last_used_currency()?.is_none()
+        create_client("k1", "Acme", .None, 1)?
+        create_category("g1", "Software", "blue", 1)?
+        create_project("p1", fields("Website", "hourly", .Some("k1"), .Some("g1")), 10)?
+        create_project("p2", fields("Wallet order", "fixed", .None, .None), 20)?
+        assert last_used_currency()? == .Some("EGP")
+        create_task("t1", "p1", "Design", .None, 11)?
+        create_task("t2", "p1", "Build", .Some(4000), 12)?
+        create_task("t3", "p1", "Deploy", .None, 13)?
+        assert set_task_status("t3", "done", 14)?
+
+        let ps = list_projects(false)?
+        assert ps.len() == 2
+        let first = ps.get_cloned(0) ?? fail std.NotFound {}
+        assert first.id == "p1"
+        assert first.client_name == .Some("Acme")
+        assert first.category_color == .Some("blue")
+        assert first.open_tasks == 2
+        let second = ps.get_cloned(1) ?? fail std.NotFound {}
+        assert second.id == "p2" && second.client_name.is_none() && second.open_tasks == 0
+
+        assert set_project_archived("p2", .Some(30))?
+        assert list_projects(false)?.len() == 1
+        assert list_projects(true)?.len() == 1
+        // Archiving a client keeps the project's link.
+        assert set_client_archived("k1", .Some(31))?
+        assert (get_project("p1")? ?? fail std.NotFound {}).client_id == .Some("k1")
+    }
+}
+
+test "switching a project to fixed clears its tasks' rate overrides" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = ergane.store.migrate_tenant()?
+        create_project("p1", fields("Website", "hourly", .None, .None), 10)?
+        create_project("p9", fields("Other", "hourly", .None, .None), 10)?
+        create_task("t1", "p1", "A", .Some(4000), 11)?
+        create_task("t9", "p9", "B", .Some(5000), 11)?
+        assert count_rate_overrides("p1")? == 1
+        // Staying hourly keeps them.
+        assert update_project("p1", fields("Website 2", "hourly", .None, .None))?
+        assert count_rate_overrides("p1")? == 1
+        assert update_project("p1", fields("Website 2", "fixed", .None, .None))?
+        assert count_rate_overrides("p1")? == 0
+        assert count_rate_overrides("p9")? == 1
+        let p = get_project("p1")? ?? fail std.NotFound {}
+        assert p.billing == "fixed" && p.hourly_rate.is_none() && p.fixed_price == .Some(150_000)
+        assert !update_project("nope", fields("X", "fixed", .None, .None))?
+    }
+}
+
+test "tasks: order, edit, delete only without entries" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = ergane.store.migrate_tenant()?
+        create_project("p1", fields("Website", "hourly", .None, .None), 10)?
+        create_task("a", "p1", "A", .None, 1)?
+        create_task("b", "p1", "B", .None, 2)?
+        create_task("c", "p1", "C", .None, 3)?
+        assert set_task_status("a", "done", 5)?
+        assert set_task_status("b", "archived", 6)?
+        let order = list_tasks("p1")?.map { t => t.id.clone() }
+        assert order == ["c", "a", "b"]
+        assert update_task("c", "C2", .Some("n"), .Some(100), 7)?
+        let c = get_task("c")? ?? fail std.NotFound {}
+        assert c.title == "C2" && c.notes == .Some("n") && c.rate_override == .Some(100) && c.updated_at == 7
+
+        let _ = sql"INSERT INTO time_entries(id, task_id, started_at, ended_at, source, created_at, updated_at) VALUES('e1', 'a', 0, 1, 'manual', 0, 0)".exec()?
+        assert delete_task("a", 8)? == .Archived
+        assert (get_task("a")? ?? fail std.NotFound {}).status == "archived"
+        assert delete_task("c", 8)? == .Deleted
+        assert get_task("c")?.is_none()
+        assert delete_task("c", 8)? == .Missing
+        assert !set_task_status("zzz", "done", 9)?
+    }
+}
+
+test "settings read and write the profile row" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = ergane.store.migrate_tenant()?
+        assert get_settings()?.is_none()
+        upsert_profile(GoogleProfile { email: "a@x.com", name: "A", avatar_url: .None }, "UTC", 1)?
+        let s = get_settings()? ?? fail std.NotFound {}
+        assert s.tz == "UTC" && s.week_start == 1 && s.pomo_work_min == 25 && s.max_timer_min == 600
+        assert update_settings(Settings { tz: "Africa/Cairo", week_start: 6, max_timer_min: 120, ..s }, 2)?
+        let t = get_settings()? ?? fail std.NotFound {}
+        assert t.tz == "Africa/Cairo" && t.week_start == 6 && t.max_timer_min == 120 && t.pomo_work_min == 25
+    }
+}

@@ -60,6 +60,7 @@ pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, http.Client
         b.add(.Get, "/settings/account", ROUTE_ACCOUNT)?
         b.add(.Post, "/settings/account/delete", ROUTE_ACCOUNT_DELETE)?
         b.add(.Get, "/avatar", ROUTE_AVATAR)?
+        domain_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -354,8 +355,8 @@ priv fn user_route(
     let user = UserCtx { user_id: session.user_id.clone(), csrf: session.csrf_token.clone() }
     match req.route_id {
         ROUTE_LOGOUT => logout(state, req)
-        ROUTE_ACCOUNT_DELETE => delete_account(state, migrated, req, user)
-        _ => in_tenant(state, migrated, req, user, .None)
+        ROUTE_ACCOUNT_DELETE => delete_account(state, migrated, req, user, now)
+        _ => in_tenant(state, migrated, req, user, .None, now)
     }
 }
 
@@ -366,6 +367,7 @@ priv fn in_tenant(
     req: http.Request,
     user: UserCtx,
     error: Option<str>,
+    now: i64,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     let .Some(path) = (try ergane.store.tenant_path(state.tenants_dir, user.user_id)).ok() else {
         return server_error()
@@ -373,7 +375,7 @@ priv fn in_tenant(
     try {
         provide { sql.sqlite.Open(path, trusted: true, busy_ms: ergane.store.TENANT_BUSY_MS) } {
             ensure_migrated(migrated, user.user_id)?
-            tenant_page(req, user, error)?
+            tenant_page(req, user, error, now)?
         }
     } catch {
         e => {
@@ -383,7 +385,7 @@ priv fn in_tenant(
     }
 }
 
-priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>) -> http.Response needs { sql.Db } fails { sql.Error } {
+priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>, now: i64) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error } {
     if req.route_id == ROUTE_AVATAR { return avatar_response()? }
     let p = ergane.store.tenant.get_profile()?
     let (name, email, tz): (str, str, str) = match p {
@@ -392,6 +394,7 @@ priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>) -> htt
     }
     let avatar: Option<str> = if ergane.store.tenant.has_avatar()? { .Some(AVATAR_PATH) } else { .None }
     let nav = ergane.views.NavUser { name: name.clone(), avatar_url: avatar, csrf: user.csrf.clone() }
+    if is_domain_route(req.route_id) { return domain_page(req, nav, now)? }
     match req.route_id {
         ROUTE_TRACK => http.Response.html(200, ergane.views.track(move nav))
         ROUTE_ACCOUNT | ROUTE_ACCOUNT_DELETE => {
@@ -433,10 +436,11 @@ priv fn delete_account(
     migrated: std.sync.Shared<std.sync.Mutex<std.Set<str>>>,
     req: http.Request,
     user: UserCtx,
+    now: i64,
 ) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     let confirm = http.Form.get_cloned(form_pairs(req), "confirm") ?? ""
     if confirm.trim() != "delete" {
-        return in_tenant(state, migrated, req, user, .Some("Type delete in the box to confirm."))
+        return in_tenant(state, migrated, req, user, .Some("Type delete in the box to confirm."), now)
     }
     let deleted = try { ergane.store.shared.delete_user(user.user_id)? } catch {
         e => {

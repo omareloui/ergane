@@ -1,0 +1,125 @@
+namespace ergane.domain
+
+// Validation rules for projects, tasks, categories and settings. Pure: the web layer parses the
+// form, these decide what is allowed.
+
+/// Longest names/titles accepted (bytes).
+pub const MAX_NAME_LEN: u64 = 120
+/// Longest notes accepted (bytes).
+pub const MAX_NOTES_LEN: u64 = 4_000
+
+/// How a project earns.
+@derive(Copy, Eq, Show)
+pub enum Billing { Hourly, Fixed }
+
+/// `hourly` / `fixed` as stored in `projects.billing`.
+pub fn Billing.as_str(b: Billing) -> str {
+    match b {
+        .Hourly => "hourly"
+        .Fixed => "fixed"
+    }
+}
+
+/// The stored spelling back to a `Billing`.
+pub fn parse_billing(s: str) -> Option<Billing> {
+    if s == "hourly" { return .Some(.Hourly) }
+    if s == "fixed" { return .Some(.Fixed) }
+    .None
+}
+
+/// Billing rounding choices in minutes (0 = none).
+pub fn rounding_choices() -> Vec<i64> {
+    [0, 1, 6, 15, 30]
+}
+
+pub fn is_rounding_choice(m: i64) -> bool {
+    rounding_choices().contains(m)
+}
+
+/// A project's money fields: an hourly project has a rate and no price, a fixed one a price and
+/// no rate. Returns the problem to show, if any.
+pub fn check_project_money(billing: Billing, hourly_rate: Option<i64>, fixed_price: Option<i64>) -> Option<str> {
+    match billing {
+        .Hourly => {
+            let .Some(r) = hourly_rate else { return .Some("Enter an hourly rate (0 is fine).") }
+            if fixed_price.is_some() { return .Some("An hourly project has no fixed price.") }
+            if r < 0 || r > MAX_MONEY_MINOR { return .Some("That hourly rate is out of range.") }
+            .None
+        }
+        .Fixed => {
+            let .Some(p) = fixed_price else { return .Some("Enter the fixed price (0 is fine).") }
+            if hourly_rate.is_some() { return .Some("A fixed-price project has no hourly rate.") }
+            if p < 0 || p > MAX_MONEY_MINOR { return .Some("That price is out of range.") }
+            .None
+        }
+    }
+}
+
+/// A task's rate override: only hourly projects take one. Returns the problem, if any.
+pub fn check_task_override(billing: Billing, rate_override: Option<i64>) -> Option<str> {
+    let .Some(r) = rate_override else { return .None }
+    if billing == .Fixed { return .Some("Tasks of a fixed-price project can't have their own rate.") }
+    if r < 0 || r > MAX_MONEY_MINOR { return .Some("That rate is out of range.") }
+    .None
+}
+
+/// Task states.
+pub fn is_task_status(s: str) -> bool {
+    s == "open" || s == "done" || s == "archived"
+}
+
+/// The fixed palette for categories: CSS class suffix and label. Stored as the key.
+pub fn category_colors() -> Vec<str> {
+    ["slate", "red", "orange", "amber", "lime", "green", "teal", "cyan", "blue", "indigo", "violet", "pink"]
+}
+
+pub fn is_category_color(c: str) -> bool {
+    category_colors().contains(c)
+}
+
+/// A trimmed required name, or the problem.
+pub fn clean_name(raw: str, what: str) -> Result<str, str> {
+    let s = raw.trim()
+    if s.is_empty() { return .Err("Enter a $what.") }
+    if s.len() > MAX_NAME_LEN { return .Err("That $what is too long.") }
+    .Ok(s)
+}
+
+/// Trimmed optional notes (`None` when blank), or the problem.
+pub fn clean_notes(raw: str) -> Result<Option<str>, str> {
+    let s = raw.trim()
+    if s.is_empty() { return .Ok(.None) }
+    if s.len() > MAX_NOTES_LEN { return .Err("Those notes are too long.") }
+    .Ok(.Some(s))
+}
+
+// --- Settings ---------------------------------------------------------------------------------
+
+/// Pomodoro and timer settings, clamped to sane ranges.
+@derive(Copy, Eq, Show)
+pub struct TimerSettings {
+    pub week_start: i64
+    pub pomo_work_min: i64
+    pub pomo_short_break_min: i64
+    pub pomo_long_break_min: i64
+    pub pomo_cycles_before_long: i64
+    pub max_timer_min: i64
+}
+
+/// Week start days offered: 1 Monday, 6 Saturday, 0 Sunday.
+pub fn is_week_start(d: i64) -> bool {
+    d == 0 || d == 1 || d == 6
+}
+
+/// Clamps every field into range: work 1–180 min, breaks 1–60 min, cycles 1–12, max timer
+/// 30–1440 min. An unknown week start becomes Monday.
+pub fn clamp_timer_settings(s: TimerSettings) -> TimerSettings {
+    TimerSettings {
+        week_start: if is_week_start(s.week_start) { s.week_start } else { 1 },
+        pomo_work_min: std.num.clamp(s.pomo_work_min, 1, 180),
+        pomo_short_break_min: std.num.clamp(s.pomo_short_break_min, 1, 60),
+        pomo_long_break_min: std.num.clamp(s.pomo_long_break_min, 1, 60),
+        pomo_cycles_before_long: std.num.clamp(s.pomo_cycles_before_long, 1, 12),
+        max_timer_min: std.num.clamp(s.max_timer_min, 30, 1440),
+    }
+}

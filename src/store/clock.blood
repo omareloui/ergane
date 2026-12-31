@@ -10,3 +10,15 @@ pub fn random_token(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno
     let raw = std.sys.Random.bytes(n)?
     std.enc.base64_str(raw, .UrlNoPad)
 }
+
+/// A fresh entity id (categories, clients, projects, tasks): 16 random bytes as 32 lowercase hex
+/// chars, the same shape as a tenant id.
+pub fn new_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.hex_str(std.sys.Random.bytes(16)?)
+}
+
+/// Whether `s` has the shape of an id from `new_id`. Route params are checked with this before
+/// any query, so junk is a plain 404.
+pub fn valid_id(s: str) -> bool {
+    valid_tenant_id(s)
+}

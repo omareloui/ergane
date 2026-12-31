@@ -82,6 +82,11 @@ Tests are `*_tests.blood` beside the code.
   `hx-on*` as JS sinks. Never interpolate into any other Alpine attribute (`x-data`, `x-show`,
   `x-bind:*`, `:*`, `x-init`, `x-text`, `x-html`, `x-model`, …). Pass data via a quoted `data-*`
   attribute with `html.json(value)` and read it in Alpine (`$el.dataset`).
+- `html` refuses `Html` holes inside `<select>` (and `<template>`, `<svg>`, `<math>`): they render
+  empty. Fill selects with `ergane.views.Options { items: [(value, label, selected)] }`, which
+  builds the `<option>`s through `Interpolator.with_buffer`.
+- bsqlite has no correlated subqueries: count child rows with `LEFT JOIN … GROUP BY`
+  (see `list_projects`).
 - Never use `*.Unaudited` crypto/TLS layers outside tests.
 - **CSP:** same-origin scripts/styles only, no inline code. Alpine is the CSP build: register
   components with `Alpine.data` in `static/app.js`; inline expressions are limited.

@@ -1,0 +1,378 @@
+namespace ergane.views
+
+// Projects list, project form, project page with its tasks (htmx partial), task edit page.
+
+/// How a project bills, for cards and headers: `25.00 USD/h` or `1,500.00 EGP fixed`.
+pub fn billing_summary(billing: str, currency: str, hourly_rate: Option<i64>, fixed_price: Option<i64>) -> str {
+    if billing == "fixed" {
+        let p = ergane.domain.format_money(fixed_price ?? 0, currency)
+        "$p fixed"
+    } else {
+        let r = ergane.domain.format_money(hourly_rate ?? 0, currency)
+        "$r/h"
+    }
+}
+
+// --- List -------------------------------------------------------------------------------------
+
+/// The `/projects` filters.
+pub struct ProjectFilter {
+    pub category_id: Option<str>
+    pub client_id: Option<str>
+    pub archived: bool
+}
+
+/// `/projects`: projects grouped by client, with category/client/archived filters.
+pub fn projects_page(
+    list: Vec<ergane.store.tenant.ProjectListItem>,
+    filter: ProjectFilter,
+    clients: Vec<ergane.store.tenant.Client>,
+    categories: Vec<ergane.store.tenant.Category>,
+    nav: NavUser,
+) -> html.Html {
+    let cards: Vec<html.Html> = []
+    let current_group: Option<str> = .None
+    let first = true
+    for p in list {
+        if first || p.client_id != current_group {
+            let heading = p.client_name.clone() ?? "No client"
+            cards.push(html"<h2 class=\"group\">$heading</h2>")
+            current_group = p.client_id.clone()
+            first = false
+        }
+        let cat = match (p.category_name.clone(), p.category_color.clone()) {
+            (.Some(n), .Some(c)) => html"<span class=\"tag\">${swatch(c)}$n</span>"
+            _ => html.Html.empty()
+        }
+        let money = billing_summary(p.billing, p.currency, p.hourly_rate, p.fixed_price)
+        let tasks = if p.open_tasks == 1 { "1 open task" } else { "${p.open_tasks} open tasks" }
+        cards.push(html"""
+            <a class="card project" href="/projects/${p.id}">
+            <strong>${p.name}</strong>
+            <span class="meta">$cat<span>$money</span><span>$tasks</span></span>
+            </a>
+            """)
+    }
+    let filtered = filter.category_id.is_some() || filter.client_id.is_some()
+    let empty = if !cards.is_empty() {
+        html.Html.empty()
+    } else if filter.archived {
+        html"<p class=\"empty\">No archived projects.</p>"
+    } else if filtered {
+        html"<p class=\"empty\">No projects match these filters.</p>"
+    } else if categories.is_empty() {
+        html"""
+            <div class="empty">
+            <p>No projects yet. Start by creating a <a href="/categories">category</a> like
+            <em>Software</em> or <em>Leather</em>, and maybe a <a href="/clients">client</a>.</p>
+            <p><a class="button primary" href="/projects/new">New project</a></p>
+            </div>
+            """
+    } else {
+        html"<div class=\"empty\"><p>No projects yet.</p><p><a class=\"button primary\" href=\"/projects/new\">New project</a></p></div>"
+    }
+    let cat_opts: Vec<(str, str, bool)> = [("", "All categories", filter.category_id.is_none())]
+    for c in categories {
+        cat_opts.push((c.id.clone(), c.name.clone(), filter.category_id == .Some(c.id.clone())))
+    }
+    let client_opts: Vec<(str, str, bool)> = [("", "All clients", filter.client_id.is_none())]
+    for c in clients {
+        client_opts.push((c.id.clone(), c.name.clone(), filter.client_id == .Some(c.id.clone())))
+    }
+    let title = if filter.archived { "Archived projects" } else { "Projects" }
+    let body = html"""
+        <main>
+        <div class="head"><h1>$title</h1><a class="button primary" href="/projects/new">New</a></div>
+        <form method="get" action="/projects" class="filters">
+        <select name="category" aria-label="Category">${Options { items: cat_opts }}</select>
+        <select name="client" aria-label="Client">${Options { items: client_opts }}</select>
+        <label class="check"><input type="checkbox" name="archived" value="1" ${html.flag("checked", filter.archived)}> Archived</label>
+        <button type="submit">Filter</button>
+        </form>
+        $empty
+        $cards
+        </main>
+        """
+    page(title, body, .Some(nav.clone()))
+}
+
+// --- Form -------------------------------------------------------------------------------------
+
+/// The project form's values, as typed (re-shown on errors).
+pub struct ProjectFormView {
+    /// `None` when creating.
+    pub id: Option<str>
+    pub name: str
+    pub notes: str
+    pub client_id: Option<str>
+    pub category_id: Option<str>
+    pub billing: str
+    pub currency: str
+    pub hourly_rate: str
+    pub fixed_price: str
+    pub rounding_min: i64
+    pub error: Option<str>
+    /// When switching to fixed would clear this many task rate overrides, the form asks first.
+    pub overrides_to_clear: i64
+}
+
+/// Options for the client/category selects: active rows plus the currently linked one even when
+/// archived.
+pub struct ProjectFormChoices {
+    pub clients: Vec<ergane.store.tenant.Client>
+    pub categories: Vec<ergane.store.tenant.Category>
+}
+
+priv fn rounding_label(m: i64) -> str {
+    if m == 0 { "No rounding" } else if m == 1 { "Up to the minute" } else { "Up to $m minutes" }
+}
+
+priv fn project_form(f: ProjectFormView, choices: ProjectFormChoices, csrf: str) -> html.Html {
+    let (action, button) = match f.id {
+        .Some(id) => ("/projects/$id/edit", "Save")
+        .None => ("/projects", "Create project")
+    }
+    let client_opts: Vec<(str, str, bool)> = [("", "No client", f.client_id.is_none())]
+    for c in choices.clients {
+        client_opts.push((c.id.clone(), c.name.clone(), f.client_id == .Some(c.id.clone())))
+    }
+    let cat_opts: Vec<(str, str, bool)> = [("", "No category", f.category_id.is_none())]
+    for c in choices.categories {
+        cat_opts.push((c.id.clone(), c.name.clone(), f.category_id == .Some(c.id.clone())))
+    }
+    let cur_opts: Vec<(str, str, bool)> = []
+    for c in ergane.domain.currencies() {
+        cur_opts.push((c.code.clone(), c.code.clone(), c.code == f.currency))
+    }
+    let round_opts: Vec<(str, str, bool)> = []
+    for m in ergane.domain.rounding_choices() {
+        let v: str = ""
+        std.text.push_i64(mut v, m)
+        round_opts.push((v.clone(), rounding_label(m), m == f.rounding_min))
+    }
+    let hourly = f.billing != "fixed"
+    let confirm = if f.overrides_to_clear > 0 {
+        let n = f.overrides_to_clear
+        let what = if n == 1 { "1 task has its own rate" } else { "$n tasks have their own rate" }
+        html"""
+            <p class="warn" role="alert">$what. A fixed-price project can't keep task rates, so they will
+            be cleared. Existing time entries keep their rate but fixed earnings ignore it.</p>
+            <label class="check"><input type="checkbox" name="clear_overrides" value="1" required> Clear the task rates</label>
+            """
+    } else {
+        html.Html.empty()
+    }
+    html"""
+        <form method="post" action="$action" class="card stack">
+        ${csrf_input(csrf)}
+        ${error_box(f.error)}
+        <label>Name <input name="name" value="${f.name}" maxlength="120" required autocomplete="off"></label>
+        <label>Client <select name="client_id">${Options { items: client_opts }}</select></label>
+        <label>Category <select name="category_id">${Options { items: cat_opts }}</select></label>
+        <fieldset x-data="projectForm" data-billing="${f.billing}" class="stack">
+        <legend>Billing</legend>
+        <div class="segmented">
+        <label><input type="radio" name="billing" value="hourly" x-on:change="pick" ${html.flag("checked", hourly)}> Hourly</label>
+        <label><input type="radio" name="billing" value="fixed" x-on:change="pick" ${html.flag("checked", !hourly)}> Fixed price</label>
+        </div>
+        <label>Currency <select name="currency">${Options { items: cur_opts }}</select></label>
+        <label x-show="hourly">Hourly rate <input name="hourly_rate" value="${f.hourly_rate}" inputmode="decimal" autocomplete="off" placeholder="25.00"></label>
+        <label x-show="fixed">Fixed price <input name="fixed_price" value="${f.fixed_price}" inputmode="decimal" autocomplete="off" placeholder="1500.00"></label>
+        $confirm
+        </fieldset>
+        <label>Rounding (per entry, for billing) <select name="rounding_min">${Options { items: round_opts }}</select></label>
+        <label>Notes <textarea name="notes" rows="3" maxlength="4000">${f.notes}</textarea></label>
+        <button type="submit" class="primary">$button</button>
+        </form>
+        """
+}
+
+/// `/projects/new` and `/projects/{id}/edit`.
+pub fn project_form_page(f: ProjectFormView, choices: ProjectFormChoices, nav: NavUser) -> html.Html {
+    let (title, back) = match f.id {
+        .Some(id) => ("Edit project", "/projects/$id")
+        .None => ("New project", "/projects")
+    }
+    let body = html"""
+        <main>
+        <p><a href="$back">← Back</a></p>
+        <h1>$title</h1>
+        ${project_form(f, choices, nav.csrf)}
+        </main>
+        """
+    page(title, body, .Some(nav.clone()))
+}
+
+// --- Project page and tasks -------------------------------------------------------------------
+
+/// What the project page header shows.
+pub struct ProjectView {
+    pub project: ergane.store.tenant.Project
+    pub client_name: Option<str>
+    pub category: Option<ergane.store.tenant.Category>
+}
+
+/// The tasks section: add form, open tasks, done (collapsed), archived (hidden toggle). Swapped
+/// whole by htmx after each task action.
+pub fn tasks_section(p: ergane.store.tenant.Project, tasks: Vec<ergane.store.tenant.Task>, error: Option<str>, csrf: str) -> html.Html {
+    let hourly = p.billing != "fixed"
+    let open: Vec<html.Html> = []
+    let done: Vec<html.Html> = []
+    let archived: Vec<html.Html> = []
+    for t in tasks {
+        let rate = match t.rate_override {
+            .Some(r) => html"<small class=\"muted\">${ergane.domain.format_money(r, p.currency)}/h</small>"
+            .None => html.Html.empty()
+        }
+        let edit = html"<a href=\"/tasks/${t.id}/edit\">Edit</a>"
+        if t.status == "open" {
+            open.push(html"""
+                <li class="row task">${status_button(t.id, "done", "✓", "Mark done", csrf)}<span class="grow">${t.title} $rate</span>$edit</li>
+                """)
+        } else if t.status == "done" {
+            done.push(html"""
+                <li class="row task done">${status_button(t.id, "open", "↺", "Reopen", csrf)}<span class="grow">${t.title} $rate</span>${status_button(t.id, "archived", "Archive", "Archive", csrf)}</li>
+                """)
+        } else {
+            archived.push(html"""
+                <li class="row task">${status_button(t.id, "open", "↺", "Restore", csrf)}<span class="grow">${t.title}</span>${delete_button(t.id, csrf)}</li>
+                """)
+        }
+    }
+    let rate_field = if hourly {
+        html"<input name=\"rate_override\" inputmode=\"decimal\" autocomplete=\"off\" placeholder=\"Own rate (optional)\" aria-label=\"Own hourly rate\" class=\"narrow\">"
+    } else {
+        html.Html.empty()
+    }
+    let add = if p.archived_at.is_some() {
+        html"<p class=\"muted\">This project is archived; restore it to add tasks.</p>"
+    } else {
+        html"""
+            <form method="post" action="/projects/${p.id}/tasks" hx-post="/projects/${p.id}/tasks" hx-target="#tasks" hx-swap="outerHTML" class="add-task">
+            ${csrf_input(csrf)}
+            <input name="title" maxlength="120" required autocomplete="off" placeholder="New task" aria-label="New task">
+            $rate_field
+            <button type="submit" class="primary">Add</button>
+            </form>
+            """
+    }
+    let empty = if open.is_empty() { html"<p class=\"empty\">No open tasks. Add one above.</p>" } else { html.Html.empty() }
+    let done_block = if done.is_empty() {
+        html.Html.empty()
+    } else {
+        html"<details><summary>Done (${done.len()})</summary><ul class=\"list\">$done</ul></details>"
+    }
+    let archived_block = if archived.is_empty() {
+        html.Html.empty()
+    } else {
+        html"<details><summary>Archived (${archived.len()})</summary><ul class=\"list\">$archived</ul></details>"
+    }
+    html"""
+        <section id="tasks">
+        <h2>Tasks</h2>
+        ${error_box(error)}
+        $add
+        $empty
+        <ul class="list">$open</ul>
+        $done_block
+        $archived_block
+        </section>
+        """
+}
+
+priv fn status_button(task_id: str, status: str, label: str, title: str, csrf: str) -> html.Html {
+    html"""
+        <form method="post" action="/tasks/$task_id/status" hx-post="/tasks/$task_id/status" hx-target="#tasks" hx-swap="outerHTML" class="inline">
+        ${csrf_input(csrf)}<input type="hidden" name="status" value="$status">
+        <button type="submit" class="icon" title="$title" aria-label="$title">$label</button>
+        </form>
+        """
+}
+
+priv fn delete_button(task_id: str, csrf: str) -> html.Html {
+    html"""
+        <form method="post" action="/tasks/$task_id/delete" hx-delete="/tasks/$task_id" hx-target="#tasks" hx-swap="outerHTML" hx-confirm="Delete this task? Tasks with time entries are kept archived instead." class="inline">
+        ${csrf_input(csrf)}<button type="submit" class="quiet">Delete</button>
+        </form>
+        """
+}
+
+/// `/projects/{id}`.
+pub fn project_page(v: ProjectView, tasks: html.Html, nav: NavUser) -> html.Html {
+    let p = v.project
+    let csrf = nav.csrf.clone()
+    let client = match v.client_name {
+        .Some(n) => html"<span>$n</span>"
+        .None => html.Html.empty()
+    }
+    let cat = match v.category {
+        .Some(c) => html"<span class=\"tag\">${swatch(c.color)}${c.name}</span>"
+        .None => html.Html.empty()
+    }
+    let money = billing_summary(p.billing, p.currency, p.hourly_rate, p.fixed_price)
+    let rounding = if p.rounding_min > 0 { "rounded up to ${p.rounding_min} min" } else { "no rounding" }
+    let archive = if p.archived_at.is_some() {
+        post_button("/projects/${p.id}/unarchive", "Restore project", csrf, "")
+    } else {
+        post_button("/projects/${p.id}/archive", "Archive project", csrf, "quiet")
+    }
+    let archived_note = if p.archived_at.is_some() { html"<p class=\"warn\">Archived.</p>" } else { html.Html.empty() }
+    let notes = match p.notes {
+        .Some(n) => html"<p class=\"notes\">$n</p>"
+        .None => html.Html.empty()
+    }
+    let body = html"""
+        <main>
+        <p><a href="/projects">← Projects</a></p>
+        <div class="head"><h1>${p.name}</h1><a class="button" href="/projects/${p.id}/edit">Edit</a></div>
+        $archived_note
+        <p class="meta">$client $cat<span>$money</span><span>$rounding</span></p>
+        $notes
+        <section class="card summary"><p class="muted">Hours and earnings show up here once you track time.</p></section>
+        $tasks
+        <div class="actions">$archive</div>
+        </main>
+        """
+    page(p.name, body, .Some(nav.clone()))
+}
+
+/// The task edit form's values.
+pub struct TaskFormView {
+    pub id: str
+    pub project_id: str
+    pub project_name: str
+    pub title: str
+    pub notes: str
+    pub rate_override: str
+    /// Hourly projects only; fixed-price tasks have no rate field.
+    pub allow_rate: bool
+    pub currency: str
+    pub error: Option<str>
+}
+
+/// `/tasks/{id}/edit`.
+pub fn task_edit_page(f: TaskFormView, nav: NavUser) -> html.Html {
+    let rate = if f.allow_rate {
+        html"""
+            <label>Own hourly rate (${f.currency}, blank = project rate)
+            <input name="rate_override" value="${f.rate_override}" inputmode="decimal" autocomplete="off"></label>
+            """
+    } else {
+        html.Html.empty()
+    }
+    let body = html"""
+        <main>
+        <p><a href="/projects/${f.project_id}">← ${f.project_name}</a></p>
+        <h1>Edit task</h1>
+        <form method="post" action="/tasks/${f.id}/edit" class="card stack">
+        ${csrf_input(nav.csrf)}
+        ${error_box(f.error)}
+        <label>Title <input name="title" value="${f.title}" maxlength="120" required autocomplete="off"></label>
+        $rate
+        <label>Notes <textarea name="notes" rows="3" maxlength="4000">${f.notes}</textarea></label>
+        <button type="submit" class="primary">Save</button>
+        </form>
+        </main>
+        """
+    page("Edit task", body, .Some(nav.clone()))
+}

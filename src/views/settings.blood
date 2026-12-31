@@ -1,0 +1,59 @@
+namespace ergane.views
+
+/// The settings form's values, as typed (re-shown on errors).
+pub struct SettingsView {
+    pub tz: str
+    pub week_start: i64
+    pub pomo_work_min: str
+    pub pomo_short_break_min: str
+    pub pomo_long_break_min: str
+    pub pomo_cycles_before_long: str
+    pub max_timer_min: str
+    pub error: Option<str>
+    pub saved: bool
+}
+
+priv fn number_field(name: str, label: str, value: str, min: i64, max: i64) -> html.Html {
+    html"<label>$label <input type=\"number\" name=\"$name\" value=\"$value\" min=\"$min\" max=\"$max\" inputmode=\"numeric\" required></label>"
+}
+
+/// `/settings`: time zone, week start, pomodoro defaults, max timer length.
+pub fn settings_page(s: SettingsView, nav: NavUser) -> html.Html {
+    let zones: Vec<(str, str, bool)> = []
+    let zone_list = ergane.domain.common_zones()
+    if !zone_list.contains(s.tz) { zones.push((s.tz.clone(), s.tz.clone(), true)) }
+    for z in zone_list {
+        zones.push((z.clone(), z.replace("_", " "), z == s.tz))
+    }
+    let weeks: Vec<(str, str, bool)> = [
+        ("1", "Monday", s.week_start == 1),
+        ("6", "Saturday", s.week_start == 6),
+        ("0", "Sunday", s.week_start == 0),
+    ]
+    let saved = if s.saved { html"<p class=\"ok\" role=\"status\">Saved.</p>" } else { html.Html.empty() }
+    let body = html"""
+        <main>
+        <h1>Settings</h1>
+        $saved
+        <form method="post" action="/settings" class="card stack">
+        ${csrf_input(nav.csrf)}
+        ${error_box(s.error)}
+        <label>Time zone
+        <span class="inline-field"><select name="tz" id="tz">${Options { items: zones }}</select>
+        <button type="button" data-detect-tz="tz">Detect</button></span></label>
+        <label>Week starts on <select name="week_start">${Options { items: weeks }}</select></label>
+        <fieldset class="stack">
+        <legend>Pomodoro</legend>
+        ${number_field("pomo_work_min", "Work (minutes)", s.pomo_work_min, 1, 180)}
+        ${number_field("pomo_short_break_min", "Short break (minutes)", s.pomo_short_break_min, 1, 60)}
+        ${number_field("pomo_long_break_min", "Long break (minutes)", s.pomo_long_break_min, 1, 60)}
+        ${number_field("pomo_cycles_before_long", "Work cycles before a long break", s.pomo_cycles_before_long, 1, 12)}
+        </fieldset>
+        ${number_field("max_timer_min", "Flag timers running longer than (minutes)", s.max_timer_min, 30, 1440)}
+        <button type="submit" class="primary">Save settings</button>
+        </form>
+        <p><a href="/settings/account">Account and data</a></p>
+        </main>
+        """
+    page("Settings", body, .Some(nav.clone()))
+}

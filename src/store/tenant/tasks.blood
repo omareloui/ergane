@@ -1,0 +1,73 @@
+namespace ergane.store.tenant
+
+// Tasks of a project: open / done / archived, optional rate override (hourly projects only; the
+// web layer enforces that). Runs on the tenant `sql.Db`.
+
+@derive(sql.Row, Eq, Show)
+pub struct Task {
+    pub id: str
+    pub project_id: str
+    pub title: str
+    pub notes: Option<str>
+    pub status: str
+    pub rate_override: Option<i64>
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+const TASK_COLS: str = "id, project_id, title, notes, status, rate_override, created_at, updated_at"
+
+/// A project's tasks: open first (oldest first), then done, then archived (newest first).
+pub fn list_tasks(project_id: str) -> Vec<Task> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT ${sql.frag(TASK_COLS)} FROM tasks WHERE project_id = $project_id
+        ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'done' THEN 1 ELSE 2 END,
+          CASE status WHEN 'open' THEN created_at ELSE -updated_at END, rowid
+        """.query_as<Task>()?
+}
+
+pub fn get_task(id: str) -> Option<Task> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(TASK_COLS)} FROM tasks WHERE id = $id".query_opt<Task>()?
+}
+
+pub fn create_task(id: str, project_id: str, title: str, rate_override: Option<i64>, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO tasks(id, project_id, title, status, rate_override, created_at, updated_at)
+        VALUES($id, $project_id, $title, 'open', $rate_override, $now, $now)
+        """.exec()?
+}
+
+/// False when there's no such task.
+pub fn update_task(id: str, title: str, notes: Option<str>, rate_override: Option<i64>, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"""
+        UPDATE tasks SET title = $title, notes = $notes, rate_override = $rate_override, updated_at = $now
+        WHERE id = $id
+        """.exec()? > 0
+}
+
+/// `status` must be `open`, `done` or `archived` (the table checks it too). False when there's
+/// no such task.
+pub fn set_task_status(id: str, status: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE tasks SET status = $status, updated_at = $now WHERE id = $id".exec()? > 0
+}
+
+/// What `delete_task` did.
+@derive(Copy, Eq, Show)
+pub enum TaskDelete { Deleted, Archived, Missing }
+
+/// Deletes a task with no time entries; one with entries is archived instead so its time still
+/// counts. One write transaction, so an entry can't slip in between the check and the delete.
+pub fn delete_task(id: str, now: i64) -> TaskDelete needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> TaskDelete {
+        let exists = tx.scalar<i64>(sql"SELECT COUNT(*) FROM tasks WHERE id = $id")?
+        if exists == 0 { return .Missing }
+        let entries = tx.scalar<i64>(sql"SELECT COUNT(*) FROM time_entries WHERE task_id = $id")?
+        if entries > 0 {
+            let _ = tx.exec(sql"UPDATE tasks SET status = 'archived', updated_at = $now WHERE id = $id")?
+            .Archived
+        } else {
+            let _ = tx.exec(sql"DELETE FROM tasks WHERE id = $id")?
+            .Deleted
+        }
+    })?
+}

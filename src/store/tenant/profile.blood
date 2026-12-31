@@ -37,3 +37,41 @@ pub fn upsert_profile(p: GoogleProfile, tz: str, now: i64) needs { sql.Db } fail
 pub fn get_profile() -> Option<Profile> needs { sql.Db } fails { sql.Error } {
     sql"SELECT email, name, avatar_url, tz, created_at FROM profile WHERE id = 1".query_opt<Profile>()?
 }
+
+/// The editable settings on the profile row.
+@derive(sql.Row, Eq, Show)
+pub struct Settings {
+    pub tz: str
+    pub week_start: i64
+    pub pomo_work_min: i64
+    pub pomo_short_break_min: i64
+    pub pomo_long_break_min: i64
+    pub pomo_cycles_before_long: i64
+    pub max_timer_min: i64
+}
+
+/// The settings, or `None` before the first login wrote the profile.
+pub fn get_settings() -> Option<Settings> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT tz, week_start, pomo_work_min, pomo_short_break_min, pomo_long_break_min,
+          pomo_cycles_before_long, max_timer_min
+        FROM profile WHERE id = 1
+        """.query_opt<Settings>()?
+}
+
+/// Writes validated settings; false when the profile row doesn't exist.
+pub fn update_settings(s: Settings, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let tz = s.tz.clone()
+    let ws = s.week_start
+    let work = s.pomo_work_min
+    let short = s.pomo_short_break_min
+    let long = s.pomo_long_break_min
+    let cycles = s.pomo_cycles_before_long
+    let max = s.max_timer_min
+    sql"""
+        UPDATE profile SET tz = $tz, week_start = $ws, pomo_work_min = $work,
+          pomo_short_break_min = $short, pomo_long_break_min = $long,
+          pomo_cycles_before_long = $cycles, max_timer_min = $max, updated_at = $now
+        WHERE id = 1
+        """.exec()? > 0
+}

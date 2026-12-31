@@ -58,7 +58,11 @@ priv fn nav(u: NavUser) -> html.Html {
     html"""
         <nav class="top">
         <a href="/track" class="brand">Ergane</a>
+        <a href="/projects">Projects</a>
+        <a href="/clients">Clients</a>
+        <a href="/categories">Categories</a>
         <span class="spacer"></span>
+        <a href="/settings">Settings</a>
         <a href="/settings/account" class="who">$avatar<span>${u.name}</span></a>
         <form method="post" action="/auth/logout" class="inline">
         <input type="hidden" name="_csrf" value="${u.csrf}">

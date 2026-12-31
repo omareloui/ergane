@@ -1,0 +1,40 @@
+namespace ergane.store.tenant
+
+// Clients. Archived ones stay linked to their projects but aren't offered for new links. Runs on
+// the tenant `sql.Db`.
+
+@derive(sql.Row, Eq, Show)
+pub struct Client {
+    pub id: str
+    pub name: str
+    pub notes: Option<str>
+    pub archived_at: Option<i64>
+    pub created_at: i64
+}
+
+/// Clients by name; archived ones only when `archived` is set (and then only those).
+pub fn list_clients(archived: bool) -> Vec<Client> needs { sql.Db } fails { sql.Error } {
+    if archived {
+        sql"SELECT id, name, notes, archived_at, created_at FROM clients WHERE archived_at IS NOT NULL ORDER BY name COLLATE NOCASE".query_as<Client>()?
+    } else {
+        sql"SELECT id, name, notes, archived_at, created_at FROM clients WHERE archived_at IS NULL ORDER BY name COLLATE NOCASE".query_as<Client>()?
+    }
+}
+
+pub fn get_client(id: str) -> Option<Client> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, notes, archived_at, created_at FROM clients WHERE id = $id".query_opt<Client>()?
+}
+
+pub fn create_client(id: str, name: str, notes: Option<str>, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO clients(id, name, notes, created_at) VALUES($id, $name, $notes, $now)".exec()?
+}
+
+/// False when there's no such client.
+pub fn update_client(id: str, name: str, notes: Option<str>) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE clients SET name = $name, notes = $notes WHERE id = $id".exec()? > 0
+}
+
+/// Archives (`Some(now)`) or restores (`None`); false when there's no such client.
+pub fn set_client_archived(id: str, at: Option<i64>) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE clients SET archived_at = $at WHERE id = $id".exec()? > 0
+}

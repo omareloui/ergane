@@ -1,0 +1,82 @@
+namespace ergane.domain
+
+test "parse_money reads common spellings per currency exponent" {
+    assert parse_money("12", 2) == .Some(1200)
+    assert parse_money("12.50", 2) == .Some(1250)
+    assert parse_money("12,5", 2) == .Some(1250)
+    assert parse_money(" 0.01 ", 2) == .Some(1)
+    assert parse_money(".5", 2) == .Some(50)
+    assert parse_money("12.", 2) == .Some(1200)
+    assert parse_money("1,500.00", 2) == .Some(150_000)
+    assert parse_money("1.500,00", 2) == .Some(150_000)
+    assert parse_money("1 500", 2) == .Some(150_000)
+    assert parse_money("1,500,000", 2) == .Some(150_000_000)
+    assert parse_money("1.500.000", 2) == .Some(150_000_000)
+    assert parse_money("0", 2) == .Some(0)
+    // 0-decimal currencies.
+    assert parse_money("1500", 0) == .Some(1500)
+    assert parse_money("1500.5", 0) == .None
+    // 3-decimal currencies.
+    assert parse_money("1.250", 3) == .Some(1250)
+    assert parse_money("1.2", 3) == .Some(1200)
+    assert parse_money("1.2345", 3) == .None
+}
+
+test "parse_money refuses junk, signs and out-of-range amounts" {
+    for s in ["", " ", "-1", "+1", "1e3", "abc", "1.2 3", "1.5,0,0", ".", ",", "1.2,3,4", "٣"] {
+        assert parse_money(s, 2) == .None
+    }
+    assert parse_money("12.345", 2) == .None
+    assert parse_money("10000000", 2) == .Some(MAX_MONEY_MINOR)
+    assert parse_money("10000000.01", 2) == .None
+    assert parse_money("999999999999999999999", 2) == .None
+    assert parse_money("1", 4) == .None
+}
+
+test "format_money groups and adds the code" {
+    assert format_money(150_000, "USD") == "1,500.00 USD"
+    assert format_money(150_000, "EGP") == "1,500.00 EGP"
+    assert format_money(1500, "JPY") == "1,500 JPY"
+    assert format_money(1250, "KWD") == "1.250 KWD"
+    assert format_money(5, "USD") == "0.05 USD"
+    assert format_money(0, "USD") == "0.00 USD"
+    assert format_money(123_456_789, "USD") == "1,234,567.89 USD"
+    assert format_money(-150, "USD") == "-1.50 USD"
+    assert format_money(std.i64.MIN, "USD").starts_with("-")
+    assert format_money_plain(150_000, 2) == "1500.00"
+    assert format_money_plain(7, 3) == "0.007"
+    assert format_money_plain(1500, 0) == "1500"
+}
+
+test "parse_money(format_money_plain(x)) == x for every exponent" {
+    verify.property(seed: 11, trials: 500) { mut t =>
+        let e = t.uint_span(0, 3).to_u8()
+        let x = t.int_span(0, MAX_MONEY_MINOR)
+        parse_money(format_money_plain(x, e), e) == .Some(x)
+    }
+}
+
+test "parse_money never traps on arbitrary text" {
+    verify.property(seed: 12, trials: 800) { mut t =>
+        let s = if t.pick(2) == 0 { t.utf8(40) } else { t.ascii(40) }
+        let e = t.uint_span(0, 4).to_u8()
+        let r = parse_money(s, e)
+        r.is_none() || ((r ?? -1) >= 0 && (r ?? -1) <= MAX_MONEY_MINOR)
+    }
+}
+
+test "currencies are unique, sorted and have known exponents" {
+    let cs = currencies()
+    for i in 1..cs.len() {
+        let a = cs.get_cloned(i - 1) ?? fail std.NotFound {}
+        let b = cs.get_cloned(i) ?? fail std.NotFound {}
+        assert a.code < b.code
+    }
+    assert currency_exponent("USD") == .Some(2)
+    assert currency_exponent("EGP") == .Some(2)
+    assert currency_exponent("JPY") == .Some(0)
+    assert currency_exponent("KWD") == .Some(3)
+    assert currency_exponent("usd").is_none()
+    assert currency_exponent("XXX").is_none()
+    assert is_currency(DEFAULT_CURRENCY)
+}

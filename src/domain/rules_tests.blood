@@ -1,0 +1,75 @@
+namespace ergane.domain
+
+test "billing validation matrix: hourly/fixed x rate/price set or unset" {
+    assert check_project_money(.Hourly, .Some(2500), .None).is_none()
+    assert check_project_money(.Hourly, .Some(0), .None).is_none()
+    assert check_project_money(.Hourly, .None, .None).is_some()
+    assert check_project_money(.Hourly, .Some(2500), .Some(1)).is_some()
+    assert check_project_money(.Hourly, .None, .Some(1)).is_some()
+    assert check_project_money(.Hourly, .Some(-1), .None).is_some()
+    assert check_project_money(.Hourly, .Some(MAX_MONEY_MINOR + 1), .None).is_some()
+
+    assert check_project_money(.Fixed, .None, .Some(150_000)).is_none()
+    assert check_project_money(.Fixed, .None, .Some(0)).is_none()
+    assert check_project_money(.Fixed, .None, .None).is_some()
+    assert check_project_money(.Fixed, .Some(1), .Some(150_000)).is_some()
+    assert check_project_money(.Fixed, .Some(1), .None).is_some()
+    assert check_project_money(.Fixed, .None, .Some(-5)).is_some()
+}
+
+test "task rate overrides only on hourly projects" {
+    assert check_task_override(.Hourly, .None).is_none()
+    assert check_task_override(.Hourly, .Some(4000)).is_none()
+    assert check_task_override(.Hourly, .Some(-1)).is_some()
+    assert check_task_override(.Fixed, .None).is_none()
+    assert check_task_override(.Fixed, .Some(4000)).is_some()
+    assert check_task_override(.Fixed, .Some(0)).is_some()
+}
+
+test "billing, rounding, status and color choices" {
+    assert parse_billing("hourly") == .Some(.Hourly)
+    assert parse_billing("fixed") == .Some(.Fixed)
+    assert parse_billing("Hourly").is_none()
+    assert Billing.Fixed.as_str() == "fixed"
+    for m in [0i64, 1, 6, 15, 30] { assert is_rounding_choice(m) }
+    for m in [-1i64, 2, 5, 60] { assert !is_rounding_choice(m) }
+    assert is_task_status("open") && is_task_status("done") && is_task_status("archived")
+    assert !is_task_status("deleted")
+    assert category_colors().len() == 12
+    assert is_category_color("teal")
+    assert !is_category_color("#ff0000")
+}
+
+test "names and notes are trimmed and bounded" {
+    assert clean_name("  Acme ", "name") == .Ok("Acme")
+    assert clean_name("   ", "name").is_err()
+    let long: str = ""
+    for _ in 0..(MAX_NAME_LEN + 1) { long.push("a") }
+    assert clean_name(long, "name").is_err()
+    assert clean_notes("  ") == .Ok(.None)
+    assert clean_notes(" hi ") == .Ok(.Some("hi"))
+}
+
+test "timer settings are clamped to sane ranges" {
+    let low = clamp_timer_settings(TimerSettings {
+        week_start: 3, pomo_work_min: 0, pomo_short_break_min: -5, pomo_long_break_min: 0,
+        pomo_cycles_before_long: 0, max_timer_min: 1,
+    })
+    assert low == TimerSettings {
+        week_start: 1, pomo_work_min: 1, pomo_short_break_min: 1, pomo_long_break_min: 1,
+        pomo_cycles_before_long: 1, max_timer_min: 30,
+    }
+    let high = clamp_timer_settings(TimerSettings {
+        week_start: 0, pomo_work_min: 999, pomo_short_break_min: 61, pomo_long_break_min: 600,
+        pomo_cycles_before_long: 13, max_timer_min: 99_999,
+    })
+    assert high == TimerSettings {
+        week_start: 0, pomo_work_min: 180, pomo_short_break_min: 60, pomo_long_break_min: 60,
+        pomo_cycles_before_long: 12, max_timer_min: 1440,
+    }
+    let ok = TimerSettings {
+        week_start: 6, pomo_work_min: 25, pomo_short_break_min: 5, pomo_long_break_min: 15,
+        pomo_cycles_before_long: 4, max_timer_min: 600,
+    }
+    assert clamp_timer_settings(ok) == ok
+}

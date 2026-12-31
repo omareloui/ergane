@@ -46,7 +46,8 @@ pub fn track(move user: NavUser) -> html.Html {
     let body = html"""
         <main>
         <h1>Track</h1>
-        <p>You're signed in. Projects, tasks and the timer arrive next.</p>
+        <p>The timer arrives next. Meanwhile, set up your <a href="/projects">projects</a>,
+        <a href="/clients">clients</a> and <a href="/categories">categories</a>.</p>
         </main>
         """
     page("Track", body, .Some(user))

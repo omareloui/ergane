@@ -1,0 +1,140 @@
+namespace ergane.store.tenant
+
+// Projects: hourly (rate) or fixed (price), a currency, billing rounding, optional client and
+// category. Archive only; no hard delete in v1. Runs on the tenant `sql.Db`.
+
+/// A project row. `billing` is `hourly` or `fixed` (see `ergane.domain.parse_billing`).
+@derive(sql.Row, Eq, Show)
+pub struct Project {
+    pub id: str
+    pub client_id: Option<str>
+    pub category_id: Option<str>
+    pub name: str
+    pub notes: Option<str>
+    pub billing: str
+    pub currency: str
+    pub hourly_rate: Option<i64>
+    pub fixed_price: Option<i64>
+    pub rounding_min: i64
+    pub archived_at: Option<i64>
+    pub created_at: i64
+}
+
+/// What a form sets on a project.
+@derive(Eq, Show)
+pub struct ProjectFields {
+    pub client_id: Option<str>
+    pub category_id: Option<str>
+    pub name: str
+    pub notes: Option<str>
+    pub billing: str
+    pub currency: str
+    pub hourly_rate: Option<i64>
+    pub fixed_price: Option<i64>
+    pub rounding_min: i64
+}
+
+/// A project with its client and category names, for lists.
+@derive(sql.Row, Eq, Show)
+pub struct ProjectListItem {
+    pub id: str
+    pub name: str
+    pub billing: str
+    pub currency: str
+    pub hourly_rate: Option<i64>
+    pub fixed_price: Option<i64>
+    pub archived_at: Option<i64>
+    pub client_id: Option<str>
+    pub client_name: Option<str>
+    pub category_id: Option<str>
+    pub category_name: Option<str>
+    pub category_color: Option<str>
+    pub open_tasks: i64
+}
+
+/// Active (or, with `archived`, archived) projects, ordered by client name then project name;
+/// projects without a client come last.
+pub fn list_projects(archived: bool) -> Vec<ProjectListItem> needs { sql.Db } fails { sql.Error } {
+    // bsqlite has no correlated subqueries: count open tasks through a join.
+    let filter = if archived { sql.frag("p.archived_at IS NOT NULL") } else { sql.frag("p.archived_at IS NULL") }
+    sql"""
+        SELECT p.id AS id, p.name AS name, p.billing AS billing, p.currency AS currency,
+          p.hourly_rate AS hourly_rate, p.fixed_price AS fixed_price, p.archived_at AS archived_at,
+          p.client_id AS client_id, c.name AS client_name,
+          p.category_id AS category_id, g.name AS category_name, g.color AS category_color,
+          COALESCE(SUM(CASE WHEN t.status = 'open' THEN 1 ELSE 0 END), 0) AS open_tasks
+        FROM projects p
+        LEFT JOIN clients c ON c.id = p.client_id
+        LEFT JOIN categories g ON g.id = p.category_id
+        LEFT JOIN tasks t ON t.project_id = p.id
+        WHERE $filter
+        GROUP BY p.id
+        ORDER BY c.name IS NULL, c.name COLLATE NOCASE, p.name COLLATE NOCASE
+        """.query_as<ProjectListItem>()?
+}
+
+const PROJECT_COLS: str = "id, client_id, category_id, name, notes, billing, currency, hourly_rate, fixed_price, rounding_min, archived_at, created_at"
+
+pub fn get_project(id: str) -> Option<Project> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(PROJECT_COLS)} FROM projects WHERE id = $id".query_opt<Project>()?
+}
+
+pub fn create_project(id: str, f: ProjectFields, now: i64) needs { sql.Db } fails { sql.Error } {
+    let client_id = f.client_id.clone()
+    let category_id = f.category_id.clone()
+    let name = f.name.clone()
+    let notes = f.notes.clone()
+    let billing = f.billing.clone()
+    let currency = f.currency.clone()
+    let rate = f.hourly_rate
+    let price = f.fixed_price
+    let rounding = f.rounding_min
+    let _ = sql"""
+        INSERT INTO projects(id, client_id, category_id, name, notes, billing, currency,
+          hourly_rate, fixed_price, rounding_min, created_at)
+        VALUES($id, $client_id, $category_id, $name, $notes, $billing, $currency,
+          $rate, $price, $rounding, $now)
+        """.exec()?
+}
+
+/// Writes the form's fields. A fixed-price project's tasks lose their rate overrides in the same
+/// transaction. False when there's no such project.
+pub fn update_project(id: str, f: ProjectFields) -> bool needs { sql.Db } fails { sql.Error } {
+    let client_id = f.client_id.clone()
+    let category_id = f.category_id.clone()
+    let name = f.name.clone()
+    let notes = f.notes.clone()
+    let billing = f.billing.clone()
+    let currency = f.currency.clone()
+    let rate = f.hourly_rate
+    let price = f.fixed_price
+    let rounding = f.rounding_min
+    let fixed = billing == "fixed"
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let n = tx.exec(sql"""
+            UPDATE projects SET client_id = $client_id, category_id = $category_id, name = $name,
+              notes = $notes, billing = $billing, currency = $currency, hourly_rate = $rate,
+              fixed_price = $price, rounding_min = $rounding
+            WHERE id = $id
+            """)?
+        if n > 0 && fixed {
+            let _ = tx.exec(sql"UPDATE tasks SET rate_override = NULL WHERE project_id = $id AND rate_override IS NOT NULL")?
+        }
+        n > 0
+    })?
+}
+
+/// Archives (`Some(now)`) or restores (`None`); false when there's no such project.
+pub fn set_project_archived(id: str, at: Option<i64>) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE projects SET archived_at = $at WHERE id = $id".exec()? > 0
+}
+
+/// How many of the project's tasks have their own rate.
+pub fn count_rate_overrides(project_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM tasks WHERE project_id = $project_id AND rate_override IS NOT NULL".scalar<i64>()?
+}
+
+/// Currency of the most recently created project, the default for the next one.
+pub fn last_used_currency() -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT currency FROM projects ORDER BY created_at DESC, rowid DESC LIMIT 1".scalar_opt<str>()?
+}

@@ -1,0 +1,418 @@
+namespace ergane.web
+
+// Route-level tests for categories, clients, projects, tasks and settings. Helpers (`sign_in`,
+// `post_as`, …) live in `app_tests.blood`.
+
+priv fn location(r: http.Response) -> str {
+    r.header("Location") ?? ""
+}
+
+/// The 32-hex id right after the first `prefix` in `text`.
+priv fn id_after(text: str, prefix: str) -> str fails { std.NotFound } {
+    let at = text.find(prefix) ?? fail std.NotFound {}
+    let start = at + prefix.len()
+    if start + 32 > text.len() { fail std.NotFound {} }
+    let id = text[start..start + 32].clone()
+    if !ergane.store.valid_id(id) { fail std.NotFound {} }
+    id
+}
+
+priv fn htmx_post(path: str, session: str, csrf: str, body: str) -> http.Response needs { http.App } {
+    http.call(.Post, path, "Cookie: $SESSION_COOKIE=$session\r\nOrigin: $ORIGIN\r\nHX-Request: true\r\nContent-Type: application/x-www-form-urlencoded", "_csrf=$csrf&$body")
+}
+
+priv fn delete_as(path: str, session: str, csrf: str) -> http.Response needs { http.App } {
+    http.call(.Delete, path, "Cookie: $SESSION_COOKIE=$session\r\nOrigin: $ORIGIN\r\nHX-Request: true\r\nX-CSRF-Token: $csrf")
+}
+
+priv fn new_category(s: str, csrf: str, name: str, color: str) -> str needs { http.App } fails { std.NotFound } {
+    let r = post_as("/categories", s, csrf, "name=$name&color=$color")
+    assert r.status == 303
+    let page = body_text(get_as("/categories", s))
+    // Newest isn't necessarily first (sorted by name): find the row with this name.
+    let at = page.find(">$name</span>") ?? fail std.NotFound {}
+    let before = page[..at].clone()
+    let marker = "/categories/"
+    let last = loop (from: u64 = 0, found: u64 = 0) {
+        let i = before.find_from(marker, from) ?? break found
+        continue(i + 1, i)
+    }
+    id_after(page[last..].clone(), marker)?
+}
+
+priv fn new_client(s: str, csrf: str, name: str) -> str needs { http.App } fails { std.NotFound } {
+    let r = post_as("/clients", s, csrf, "name=$name&notes=")
+    assert r.status == 303
+    id_after(body_text(get_as("/clients", s)), "/clients/")?
+}
+
+priv fn new_project(s: str, csrf: str, body: str) -> str needs { http.App } fails { std.NotFound } {
+    let r = post_as("/projects", s, csrf, body)
+    assert r.status == 303
+    id_after(location(r), "/projects/")?
+}
+
+priv fn hourly_body(name: str, client: str, category: str) -> str {
+    "name=$name&client_id=$client&category_id=$category&billing=hourly&currency=USD&hourly_rate=25&fixed_price=&rounding_min=15&notes="
+}
+
+priv fn first_task_id(s: str, project: str) -> str needs { http.App } fails { std.NotFound } {
+    id_after(body_text(get_as("/projects/$project", s)), "/tasks/")?
+}
+
+// --- Acceptance -------------------------------------------------------------------------------
+
+test "a user models Acme's hourly website and a fixed-price wallet order" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+
+        // Empty states guide the first run.
+        assert body_text(get_as("/projects", s)).contains("Software")
+        assert body_text(get_as("/categories", s)).contains("No categories yet")
+
+        let software = new_category(s, csrf, "Software", "blue")?
+        let leather = new_category(s, csrf, "Leather", "amber")?
+        let acme = new_client(s, csrf, "Acme")?
+
+        let website = new_project(s, csrf, hourly_body("Website", acme, software))?
+        let wallet = new_project(s, csrf, "name=Wallet%20order&client_id=&category_id=$leather&billing=fixed&currency=EGP&hourly_rate=&fixed_price=1500&rounding_min=0&notes=")?
+
+        // The new-project form defaults to the last used currency.
+        assert body_text(get_as("/projects/new", s)).contains("<option value=\"EGP\" selected>")
+
+        let w = body_text(get_as("/projects/$website", s))
+        assert w.contains("Website")
+        assert w.contains("25.00 USD/h")
+        assert w.contains("rounded up to 15 min")
+        assert w.contains("Acme")
+        assert w.contains("c-blue")
+        let f = body_text(get_as("/projects/$wallet", s))
+        assert f.contains("1,500.00 EGP fixed")
+        assert f.contains("c-amber")
+        // Fixed projects offer no task rate field.
+        assert !f.contains("name=\"rate_override\"")
+
+        // Tasks on the hourly project, one with its own rate.
+        assert post_as("/projects/$website/tasks", s, csrf, "title=Design&rate_override=").status == 303
+        assert post_as("/projects/$website/tasks", s, csrf, "title=Build&rate_override=40").status == 303
+        let w2 = body_text(get_as("/projects/$website", s))
+        assert w2.contains("Design") && w2.contains("Build") && w2.contains("40.00 USD/h")
+        // A task rate on the fixed project is refused server-side.
+        let bad = post_as("/projects/$wallet/tasks", s, csrf, "title=Stitch&rate_override=40")
+        assert bad.status == 400
+        assert body_text(bad).contains("fixed-price")
+        assert post_as("/projects/$wallet/tasks", s, csrf, "title=Stitch&rate_override=").status == 303
+
+        // The list groups by client and shows billing.
+        let list = body_text(get_as("/projects", s))
+        assert list.contains("Acme") && list.contains("No client")
+        assert list.contains("2 open tasks") && list.contains("1 open task")
+        let filtered = body_text(get_as("/projects?category=$leather", s))
+        assert filtered.contains("Wallet order") && !filtered.contains("Website")
+        let by_client = body_text(get_as("/projects?client=$acme", s))
+        assert by_client.contains("Website") && !by_client.contains("Wallet order")
+    }
+}
+
+test "project forms validate billing, money, currency and rounding" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let base = "client_id=&category_id=&notes="
+        let cases: Vec<(str, str)> = [
+            ("name=&billing=hourly&currency=USD&hourly_rate=25&rounding_min=0", "project name"),
+            ("name=X&billing=hourly&currency=USD&hourly_rate=&rounding_min=0", "hourly rate"),
+            ("name=X&billing=hourly&currency=USD&hourly_rate=abc&rounding_min=0", "amount"),
+            ("name=X&billing=hourly&currency=USD&hourly_rate=-1&rounding_min=0", "amount"),
+            ("name=X&billing=fixed&currency=USD&fixed_price=&rounding_min=0", "fixed price"),
+            ("name=X&billing=weekly&currency=USD&hourly_rate=1&rounding_min=0", "hourly or fixed"),
+            ("name=X&billing=hourly&currency=XXX&hourly_rate=1&rounding_min=0", "currency"),
+            ("name=X&billing=hourly&currency=USD&hourly_rate=1&rounding_min=7", "rounding"),
+            ("name=X&billing=hourly&currency=JPY&hourly_rate=1.5&rounding_min=0", "amount"),
+            ("name=X&billing=hourly&currency=USD&hourly_rate=99999999&rounding_min=0", "amount"),
+        ]
+        for (body, says) in cases {
+            let r = post_as("/projects", s, csrf, "$base&$body")
+            assert r.status == 400
+            assert body_text(r).contains(says)
+        }
+        // The rate field of a fixed project is ignored, not stored.
+        let id = new_project(s, csrf, "name=Fx&$base&billing=fixed&currency=USD&hourly_rate=25&fixed_price=10&rounding_min=0")?
+        let page = body_text(get_as("/projects/$id/edit", s))
+        assert page.contains("name=\"hourly_rate\" value=\"\"")
+        assert page.contains("name=\"fixed_price\" value=\"10.00\"")
+    }
+}
+
+test "switching a project to fixed asks before clearing task rates" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let p = new_project(s, csrf, hourly_body("Site", "", ""))?
+        assert post_as("/projects/$p/tasks", s, csrf, "title=Build&rate_override=40").status == 303
+        let to_fixed = "name=Site&client_id=&category_id=&billing=fixed&currency=USD&hourly_rate=&fixed_price=900&rounding_min=0&notes="
+        let ask = post_as("/projects/$p/edit", s, csrf, to_fixed)
+        assert ask.status == 409
+        assert body_text(ask).contains("1 task has its own rate")
+        assert body_text(get_as("/projects/$p", s)).contains("25.00 USD/h")
+
+        let ok = post_as("/projects/$p/edit", s, csrf, "$to_fixed&clear_overrides=1")
+        assert ok.status == 303
+        let page = body_text(get_as("/projects/$p", s))
+        assert page.contains("900.00 USD fixed")
+        assert !page.contains("40.00 USD/h")
+        let t = first_task_id(s, p)?
+        assert !body_text(get_as("/tasks/$t/edit", s)).contains("rate_override")
+        // And the edit form refuses one now.
+        let r = post_as("/tasks/$t/edit", s, csrf, "title=Build&notes=&rate_override=40")
+        assert r.status == 400
+    }
+}
+
+test "task states, edit, and delete via htmx" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let p = new_project(s, csrf, hourly_body("Site", "", ""))?
+
+        let add = htmx_post("/projects/$p/tasks", s, csrf, "title=Design&rate_override=")
+        assert add.status == 200
+        let section = body_text(add)
+        assert section.starts_with("<section id=\"tasks\">") || section.contains("<section id=\"tasks\">")
+        assert !section.contains("<html")
+        assert section.contains("Design")
+        // htmx problems come back inline with 200 so they get swapped in.
+        let empty = htmx_post("/projects/$p/tasks", s, csrf, "title=%20&rate_override=")
+        assert empty.status == 200
+        assert body_text(empty).contains("Enter a task title")
+
+        let t = first_task_id(s, p)?
+        let done = htmx_post("/tasks/$t/status", s, csrf, "status=done")
+        assert done.status == 200
+        assert body_text(done).contains("Done (1)")
+        assert htmx_post("/tasks/$t/status", s, csrf, "status=gone").status == 200
+        assert body_text(htmx_post("/tasks/$t/status", s, csrf, "status=gone")).contains("Unknown task state")
+        let archived = htmx_post("/tasks/$t/status", s, csrf, "status=archived")
+        assert body_text(archived).contains("Archived (1)")
+
+        let edit = post_as("/tasks/$t/edit", s, csrf, "title=Design%202&notes=hi&rate_override=30")
+        assert edit.status == 303
+        assert location(edit) == "/projects/$p"
+        let form = body_text(get_as("/tasks/$t/edit", s))
+        assert form.contains("value=\"Design 2\"") && form.contains("value=\"30.00\"") && form.contains(">hi</textarea>")
+
+        // No entries yet: delete removes it.
+        let del = delete_as("/tasks/$t", s, csrf)
+        assert del.status == 200
+        assert !body_text(del).contains("Design 2")
+        assert get_as("/tasks/$t/edit", s).status == 404
+        assert delete_as("/tasks/$t", s, csrf).status == 404
+        // The plain-form fallback works too.
+        assert post_as("/projects/$p/tasks", s, csrf, "title=Other&rate_override=").status == 303
+        let t2 = first_task_id(s, p)?
+        assert post_as("/tasks/$t2/delete", s, csrf, "").status == 303
+    }
+}
+
+test "archived projects, clients and categories" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let cat = new_category(s, csrf, "Software", "blue")?
+        let acme = new_client(s, csrf, "Acme")?
+        let p = new_project(s, csrf, hourly_body("Site", acme, cat))?
+
+        assert post_as("/clients/$acme/archive", s, csrf, "").status == 303
+        assert post_as("/categories/$cat/archive", s, csrf, "").status == 303
+        assert !body_text(get_as("/clients", s)).contains("Acme")
+        assert body_text(get_as("/clients?archived=1", s)).contains("Acme")
+        // The project keeps its links and can still be saved with them.
+        assert body_text(get_as("/projects/$p", s)).contains("Acme")
+        assert post_as("/projects/$p/edit", s, csrf, hourly_body("Site 2", acme, cat)).status == 303
+        // But new projects can't pick archived ones.
+        let r = post_as("/projects", s, csrf, hourly_body("New", acme, ""))
+        assert r.status == 400
+        assert body_text(r).contains("Unknown client")
+
+        assert post_as("/projects/$p/archive", s, csrf, "").status == 303
+        assert !body_text(get_as("/projects", s)).contains("Site 2")
+        assert body_text(get_as("/projects?archived=1", s)).contains("Site 2")
+        let add = post_as("/projects/$p/tasks", s, csrf, "title=X&rate_override=")
+        assert add.status == 400
+        assert post_as("/projects/$p/unarchive", s, csrf, "").status == 303
+        assert body_text(get_as("/projects", s)).contains("Site 2")
+        assert post_as("/clients/$acme/unarchive", s, csrf, "").status == 303
+        assert body_text(get_as("/clients", s)).contains("Acme")
+    }
+}
+
+test "category and client forms validate" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        assert post_as("/categories", s, csrf, "name=&color=blue").status == 400
+        let bad_color = post_as("/categories", s, csrf, "name=X&color=%23ff0000")
+        assert bad_color.status == 400
+        assert body_text(bad_color).contains("Pick a color")
+        assert post_as("/clients", s, csrf, "name=%20%20&notes=").status == 400
+        let cat = new_category(s, csrf, "Software", "blue")?
+        assert post_as("/categories/$cat/edit", s, csrf, "name=Code&color=teal").status == 303
+        let page = body_text(get_as("/categories", s))
+        assert page.contains("Code") && page.contains("c-teal")
+        // Names are escaped.
+        assert post_as("/clients", s, csrf, "name=%3Cb%3EBold&notes=").status == 303
+        let clients = body_text(get_as("/clients", s))
+        assert clients.contains("&lt;b&gt;Bold") && !clients.contains("<b>Bold")
+    }
+}
+
+// --- Tenancy ----------------------------------------------------------------------------------
+
+test "user B can't read, edit, archive or link user A's categories and clients" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let a = sign_in("sub-a", "a@x.com")?
+        let b = sign_in("sub-b", "b@x.com")?
+        let ca = csrf_of(a)?
+        let cb = csrf_of(b)?
+        let cat = new_category(a, ca, "Software", "blue")?
+        let acme = new_client(a, ca, "Acme")?
+
+        assert get_as("/categories/$cat/edit", b).status == 404
+        assert post_as("/categories/$cat/edit", b, cb, "name=Pwned&color=red").status == 404
+        assert post_as("/categories/$cat/archive", b, cb, "").status == 404
+        assert post_as("/categories/$cat/unarchive", b, cb, "").status == 404
+        assert get_as("/clients/$acme/edit", b).status == 404
+        assert post_as("/clients/$acme/edit", b, cb, "name=Pwned&notes=").status == 404
+        assert post_as("/clients/$acme/archive", b, cb, "").status == 404
+        assert !body_text(get_as("/categories", b)).contains(">Software</span>")
+        assert !body_text(get_as("/clients", b)).contains("Acme")
+
+        let link_client = post_as("/projects", b, cb, hourly_body("Mine", acme, ""))
+        assert link_client.status == 400
+        assert body_text(link_client).contains("Unknown client")
+        let link_cat = post_as("/projects", b, cb, hourly_body("Mine", "", cat))
+        assert link_cat.status == 400
+        assert body_text(link_cat).contains("Unknown category")
+
+        // A's rows are untouched.
+        let pa = body_text(get_as("/categories", a))
+        assert pa.contains("Software") && !pa.contains("Pwned")
+        assert body_text(get_as("/clients", a)).contains("Acme")
+    }
+}
+
+test "user B can't read, edit, archive or add tasks to user A's projects" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let a = sign_in("sub-a", "a@x.com")?
+        let b = sign_in("sub-b", "b@x.com")?
+        let ca = csrf_of(a)?
+        let cb = csrf_of(b)?
+        let p = new_project(a, ca, hourly_body("Secret", "", ""))?
+
+        assert get_as("/projects/$p", b).status == 404
+        assert get_as("/projects/$p/edit", b).status == 404
+        assert post_as("/projects/$p/edit", b, cb, hourly_body("Pwned", "", "")).status == 404
+        assert post_as("/projects/$p/archive", b, cb, "").status == 404
+        assert post_as("/projects/$p/unarchive", b, cb, "").status == 404
+        assert post_as("/projects/$p/tasks", b, cb, "title=Sneaky&rate_override=").status == 404
+        assert htmx_post("/projects/$p/tasks", b, cb, "title=Sneaky&rate_override=").status == 404
+        assert !body_text(get_as("/projects", b)).contains("Secret")
+        let pa = body_text(get_as("/projects/$p", a))
+        assert pa.contains("Secret") && !pa.contains("Sneaky") && !pa.contains("Pwned")
+    }
+}
+
+test "user B can't read, edit, change or delete user A's tasks" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let a = sign_in("sub-a", "a@x.com")?
+        let b = sign_in("sub-b", "b@x.com")?
+        let ca = csrf_of(a)?
+        let cb = csrf_of(b)?
+        let p = new_project(a, ca, hourly_body("Site", "", ""))?
+        assert post_as("/projects/$p/tasks", a, ca, "title=Mine&rate_override=").status == 303
+        let t = first_task_id(a, p)?
+
+        assert get_as("/tasks/$t/edit", b).status == 404
+        assert post_as("/tasks/$t/edit", b, cb, "title=Pwned&notes=&rate_override=").status == 404
+        assert post_as("/tasks/$t/status", b, cb, "status=done").status == 404
+        assert delete_as("/tasks/$t", b, cb).status == 404
+        assert post_as("/tasks/$t/delete", b, cb, "").status == 404
+        let pa = body_text(get_as("/projects/$p", a))
+        assert pa.contains("Mine") && !pa.contains("Pwned") && !pa.contains("Done (1)")
+    }
+}
+
+test "malformed ids are 404s and domain routes need a session and CSRF" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        for path in ["/projects/x", "/projects/..%2F..%2Fetc", "/projects/ABCDEF0123456789ABCDEF0123456789", "/tasks/1/edit", "/clients/%00/edit", "/categories/zz/edit"] {
+            assert get_as(path, s).status == 404
+        }
+        assert get_as("/projects", "bogus").status == 302
+        assert http.call(.Post, "/projects", "Cookie: $SESSION_COOKIE=$s\r\nOrigin: $ORIGIN", "name=X").status == 403
+        assert http.call(.Post, "/categories", "Cookie: $SESSION_COOKIE=$s\r\nOrigin: https://evil.test", "_csrf=$csrf&name=X&color=blue").status == 403
+        verify.property(seed: 21, trials: 120) { mut t =>
+            let raw = std.text.from_utf8_lossy(t.bytes(40))
+            let seg = ""
+            std.url.encode_component(mut seg, raw)
+            let a = get_as("/projects/$seg", s)
+            let b = post_as("/tasks/$seg/status", s, csrf, "status=$seg")
+            let c = post_as("/projects", s, csrf, "name=$seg&billing=$seg&currency=$seg&hourly_rate=$seg&fixed_price=$seg&rounding_min=$seg&client_id=$seg&category_id=$seg")
+            a.status < 500 && b.status < 500 && c.status < 500
+        }
+    }
+}
+
+// --- Settings ---------------------------------------------------------------------------------
+
+test "settings: invalid zones and numbers are refused, ranges clamped" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let page = body_text(get_as("/settings", s))
+        assert page.contains("<option value=\"UTC\" selected>")
+        assert page.contains("name=\"pomo_work_min\" value=\"25\"")
+
+        let nums = "week_start=6&pomo_work_min=25&pomo_short_break_min=5&pomo_long_break_min=15&pomo_cycles_before_long=4&max_timer_min=600"
+        let bad_tz = post_as("/settings", s, csrf, "tz=Nowhere%2FLand&$nums")
+        assert bad_tz.status == 400
+        assert body_text(bad_tz).contains("Unknown time zone")
+        assert post_as("/settings", s, csrf, "tz=..%2F..%2Fetc%2Fpasswd&$nums").status == 400
+        let bad_num = post_as("/settings", s, csrf, "tz=UTC&week_start=1&pomo_work_min=lots&pomo_short_break_min=5&pomo_long_break_min=15&pomo_cycles_before_long=4&max_timer_min=600")
+        assert bad_num.status == 400
+        assert body_text(bad_num).contains("whole numbers")
+        assert body_text(get_as("/settings", s)).contains("<option value=\"UTC\" selected>")
+
+        let ok = post_as("/settings", s, csrf, "tz=Africa%2FCairo&$nums")
+        assert ok.status == 303
+        assert location(ok) == "/settings?saved=1"
+        let saved = body_text(get_as("/settings?saved=1", s))
+        assert saved.contains("Saved.")
+        assert saved.contains("<option value=\"Africa/Cairo\" selected>")
+        assert saved.contains("<option value=\"6\" selected>Saturday")
+        assert body_text(get_as("/settings/account", s)).contains("Africa/Cairo")
+
+        let clamped = post_as("/settings", s, csrf, "tz=UTC&week_start=3&pomo_work_min=0&pomo_short_break_min=999&pomo_long_break_min=-4&pomo_cycles_before_long=50&max_timer_min=5")
+        assert clamped.status == 303
+        let c = body_text(get_as("/settings", s))
+        assert c.contains("name=\"pomo_work_min\" value=\"1\"")
+        assert c.contains("name=\"pomo_short_break_min\" value=\"60\"")
+        assert c.contains("name=\"pomo_long_break_min\" value=\"1\"")
+        assert c.contains("name=\"pomo_cycles_before_long\" value=\"12\"")
+        assert c.contains("name=\"max_timer_min\" value=\"30\"")
+        assert c.contains("<option value=\"1\" selected>Monday")
+    }
+}
