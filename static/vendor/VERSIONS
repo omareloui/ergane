@@ -1,0 +1,9 @@
+# Vendored frontend libraries. Served from /static/vendor/ with immutable caching, so the version
+# is in the file name: to upgrade, add the new file, point src/views/layout.blood at it, delete
+# the old one. Integrity is the npm registry's sha512 of the package tarball.
+htmx.org  2.0.11  dist/htmx.min.js -> htmx-2.0.11.min.js
+          sha512-Thx/WtpeOQqSrqBCw/A1cwGJGg4UrVa3+sW0GmrM3p4gJgO89ecH4qtbnyzDDWFvBTqjnIMCgELTNt636dtamA==
+          file sha256 d6fdc75f204e6bdefa99b69bf1e6d4ac69b8a364f77929f45c13476b4000f717
+alpinejs  3.17.6  dist/cdn.min.js -> alpine-3.17.6.min.js
+          sha512-cUjW/G/rjIUy9o/XKnwHFOeQ3+k00p4gs+coaKMxA68Zhs3ZNpMsjTANA0ibsY3hP+9ZnvGVumQzsO1SUQeTRA==
+          file sha256 ec12bbfe1107631b4947819a300ba3a10d648ce440902b66e791f97c044c23fe

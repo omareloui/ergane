@@ -1,0 +1,18 @@
+namespace ergane.web
+
+/// Vendored third-party files carry their version in the path, so they never change in place.
+const IMMUTABLE: str = "public, max-age=31536000, immutable"
+/// Our own assets keep a stable path; browsers revalidate them by ETag.
+const REVALIDATE: str = "no-cache"
+
+/// `GET /static/*path`: a file under `root`, with traversal and dotfiles refused (404).
+pub fn static_file(root: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let rel = req.param(0) ?? ""
+    let cache = if rel.starts_with("vendor/") { IMMUTABLE } else { REVALIDATE }
+    let options = http.FileOptions {
+        index: .None,
+        cache_control: .Some(cache),
+        redirect_trailing_slash: false,
+    }
+    http.serve_file(std.path.OsPath.from_str(root), "/$rel", req, options)
+}

@@ -1,0 +1,21 @@
+namespace ergane.spike
+
+// Phase 0 spike: outbound HTTPS over AWS-LC TLS through the reactor client, the stack the
+// Google token/userinfo calls (Phase 2) and push sends (Phase 5) will use.
+// Needs the network, so it is tagged: `scripts/blood test --tag net src/spike/`.
+
+@tag("net")
+@timeout(ms: 30_000)
+test "outbound HTTPS to Google works over tls.awslc" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup,
+        tls.awslc.Sys, tls.awslc.Live,
+        http.Client.Reactor(http.ClientReactorConfig.default()),
+    } {
+        let req = http.ClientRequest.get("https://www.googleapis.com/oauth2/v3/certs")
+            .with_timeout(http.ClientTimeout { total_ms: 15_000 })
+        let res = http.Client.execute(req)?.filter_status_ok()?
+        let body = std.text.from_utf8_lossy(res.body)
+        assert body.contains("\"keys\"")
+    }
+}

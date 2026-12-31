@@ -1,0 +1,22 @@
+namespace ergane.web
+
+@derive(std.Json)
+priv struct HealthBody {
+    status: str
+    commit: str
+}
+
+/// `GET /health`: 200 with the deployed commit when the database answers, else 503.
+pub fn health(commit: str) -> http.Response needs { sql.Db, std.Log } {
+    let ok = try { sql"SELECT 1".scalar<i64>()? == 1 } catch {
+        e => {
+            std.Log.error("health: database check failed: $e")
+            false
+        }
+    }
+    if ok {
+        http.Response.json(200, HealthBody { status: "ok", commit: commit.clone() })
+    } else {
+        http.Response.json(503, HealthBody { status: "db_unavailable", commit: commit.clone() })
+    }.with_header("Cache-Control", "no-store")
+}

@@ -1,0 +1,20 @@
+# Blood
+.blood/
+/ergane
+/target/
+
+# Local config and data
+.env
+data/
+*.db
+*.db-*
+*.db.*
+
+# Windows build artifacts (from blood new)
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj

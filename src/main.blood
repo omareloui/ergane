@@ -1,0 +1,83 @@
+namespace ergane
+
+/// Loads config, opens + migrates the database, then serves HTTP until SIGINT/SIGTERM.
+/// FFI-backed layers (AWS-LC) can only be provided from `main`'s own body.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let cfg = try { load_config()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("ergane: bad config: $e")
+                return 2
+            }
+        }
+        let addr = try { parse_addr(cfg.addr)? } catch {
+            BadAddr {} => {
+                std.sys.Stdio.eprintln("ergane: ADDR must be a.b.c.d:port, got ${cfg.addr}")
+                return 2
+            }
+        }
+        let log_spec = log.Filter.Spec.parse(cfg.log)
+        let log_cfg = log.Stderr.Config { format: log_format(cfg.log_format), min_level: .Trace }
+        provide { std.Log.Null, log.Stderr(log_cfg), log.Filter.By(log_spec) } {
+            if !ensure_db_dir(cfg.db_path) { return 1 }
+            let state = ergane.web.AppState { commit: cfg.git_sha.clone(), static_dir: cfg.static_dir.clone() }
+            try {
+                provide {
+                    crypto.awslc.Sys, crypto.awslc.Live,
+                    tls.awslc.Sys, tls.awslc.Live,
+                    sql.sqlite.Open(cfg.db_path, readers: 4, busy_ms: 2_000),
+                    ergane.web.App.Ergane(state),
+                } {
+                    run(cfg, addr)
+                }
+            } catch {
+                e => {
+                    std.Log.error("cannot open database ${cfg.db_path}: $e")
+                    1
+                }
+            }
+        }
+    }
+}
+
+priv fn ensure_db_dir(db_path: str) -> bool needs { std.sys.Fs, std.Log } {
+    let dir = std.path.parent(db_path) ?? ""
+    if dir.is_empty() { return true }
+    try { std.sys.Fs.make_dir_all(dir)? ; true } catch {
+        std.sys.IoError { kind, path } => {
+            std.Log.error("cannot create database directory $path: ${std.text.show(kind)}")
+            false
+        }
+    }
+}
+
+priv fn run(cfg: Config, addr: ListenAddr) -> u8 needs { http.App, sql.Db, std.sys.Host, std.Log } {
+    let applied = try { ergane.store.migrate()? } catch {
+        e => {
+            std.Log.error("migrations failed: $e")
+            return 1
+        }
+    }
+    std.Log.info("migrations applied: $applied")
+    try { serve(cfg, addr)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.Log.error("server stopped: ${std.text.show(kind)} at $path")
+            return 1
+        }
+        e => {
+            std.Log.error("bad route table: $e")
+            return 1
+        }
+    }
+    std.Log.info("shut down cleanly")
+    0
+}
+
+priv fn serve(cfg: Config, addr: ListenAddr) needs { http.App, std.sys.Host, std.Log } fails { std.sys.IoError, http.RouteConflict } {
+    let listener = http.listen_on(addr.ip, addr.port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    std.Log.info("listening on ${cfg.addr} (commit ${cfg.git_sha})")
+    http.serve_on_signals(listener, signals, http.ServeOptions { drain_ms: 5_000 }, { _ => .Continue })?
+}

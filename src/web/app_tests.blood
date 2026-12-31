@@ -1,0 +1,95 @@
+namespace ergane.web
+
+/// A database whose every statement fails, as if the file were gone or locked.
+priv layer DownDb: sql.Db needs { sql.Db } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        fail sql.Error.Connection
+    }
+    ..
+}
+
+/// Hermetic host for app tests: fixed clock/random, in-memory fs + db, logs dropped.
+priv layer TestHost = { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory, std.Log.Null }
+
+priv fn test_state() -> AppState {
+    AppState { commit: "abc123", static_dir: "/srv/static" }
+}
+
+priv fn body_text(r: http.Response) -> str {
+    std.text.from_utf8_lossy(r.body.as_bytes())
+}
+
+priv fn seed_static() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/srv/static/vendor")?
+    std.sys.write_text("/srv/static/app.css", "body{}")?
+    std.sys.write_text("/srv/static/vendor/htmx.min.js", "/*htmx*/")?
+    std.sys.write_text("/srv/package.blood", "secret")?
+    std.sys.write_text("/srv/static/.env", "secret")?
+}
+
+test "health answers 200 with the commit when the database is up" {
+    provide { TestHost, App.Ergane(test_state()) } {
+        let r = http.call(.Get, "/health")
+        assert r.status == 200
+        assert body_text(r) == r#"{"status":"ok","commit":"abc123"}"#
+        assert r.header("Cache-Control") == .Some("no-store")
+    }
+}
+
+test "health answers 503 when the database is down" {
+    provide { TestHost, DownDb, App.Ergane(test_state()) } {
+        let r = http.call(.Get, "/health")
+        assert r.status == 503
+        assert body_text(r).contains("db_unavailable")
+    }
+}
+
+test "home serves the placeholder page" {
+    provide { TestHost, App.Ergane(test_state()) } {
+        let r = http.call(.Get, "/")
+        assert r.status == 200
+        assert r.content_type.starts_with("text/html")
+        assert body_text(r).contains("htmx-2.0.11.min.js")
+    }
+}
+
+test "unknown paths are 404" {
+    provide { TestHost, App.Ergane(test_state()) } {
+        assert http.call(.Get, "/nope").status == 404
+    }
+}
+
+test "static files get content types and cache headers" {
+    provide { TestHost, App.Ergane(test_state()) } {
+        seed_static()?
+        let css = http.call(.Get, "/static/app.css")
+        assert css.status == 200
+        assert css.content_type.starts_with("text/css")
+        assert css.header("Cache-Control") == .Some("no-cache")
+        let js = http.call(.Get, "/static/vendor/htmx.min.js")
+        assert js.status == 200
+        assert js.content_type.starts_with("text/javascript") || js.content_type.starts_with("application/javascript")
+        assert js.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+    }
+}
+
+test "static refuses traversal and dotfiles" {
+    provide { TestHost, App.Ergane(test_state()) } {
+        seed_static()?
+        let targets: Vec<str> = [
+            "/static/../package.blood",
+            "/static/%2e%2e/package.blood",
+            "/static/%2E%2E%2Fpackage.blood",
+            "/static/vendor/../../package.blood",
+            "/static/..%2fpackage.blood",
+            "/static/.env",
+            "/static/missing.css",
+            "/static/",
+        ]
+        for t in targets {
+            let r = http.call(.Get, t)
+            assert r.status == 404 || r.status == 400
+            assert !body_text(r).contains("secret")
+        }
+    }
+}

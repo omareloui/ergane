@@ -1,0 +1,69 @@
+namespace ergane.push
+
+// JWS ES256 (RFC 7518 §3.4) for VAPID. Signing uses `tls.ecdsa_p256_sign` (pure Blood,
+// RFC 6979 nonces, unaudited), which returns DER; JWS wants the fixed 64-byte r‖s form.
+// Phase 0 spike: private until Phase 5 wires VAPID (src/push/vapid.blood) to it.
+
+@derive(Copy, Eq, Show)
+pub struct BadSignature {}
+
+/// Signs `msg` (the JWS signing input) with P-256 private scalar `d`: SHA-256, then ECDSA,
+/// returned as 64-byte r‖s.
+priv fn sign_es256(d: [u8; 32], msg: [u8]) -> [u8; 64] fails { BadSignature } {
+    if !tls.p256_scalar_valid(d) { fail BadSignature {} }
+    let h = std.crypto.Sha256.new()
+    h.update(msg)
+    let digest = h.finish()
+    let der = tls.ecdsa_p256_sign(d, digest)
+    der_to_raw(der)?
+}
+
+/// The 65-byte uncompressed public point (0x04‖X‖Y) for private scalar `d`.
+priv fn public_point(d: [u8; 32]) -> Vec<u8> fails { BadSignature } {
+    if !tls.p256_scalar_valid(d) { fail BadSignature {} }
+    let out = std.bytes.Bytes.new()
+    tls.p256_public(d, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Converts a DER `SEQUENCE { INTEGER r, INTEGER s }` P-256 signature to 64-byte r‖s.
+/// Strict: short-form lengths only (a P-256 signature is at most 72 bytes), no trailing bytes,
+/// each integer positive and at most 32 significant bytes.
+priv fn der_to_raw(der: [u8]) -> [u8; 64] fails { BadSignature } {
+    if der.len() < 8 || der.len() > 72 { fail BadSignature {} }
+    if byte_at(der, 0)? != 0x30 { fail BadSignature {} }
+    let seq_len = byte_at(der, 1)?.to_u64()
+    if seq_len + 2 != der.len() { fail BadSignature {} }
+    let out: [u8; 64] = [0; 64]
+    let after_r = read_int(der, 2, mut out, 0)?
+    let after_s = read_int(der, after_r, mut out, 32)?
+    if after_s != der.len() { fail BadSignature {} }
+    out
+}
+
+/// Reads one DER INTEGER at `at`, right-aligns its value into `out[dst..dst + 32]`, and
+/// returns the offset after it.
+priv fn read_int(der: [u8], at: u64, mut out: [u8; 64], dst: u64) -> u64 fails { BadSignature } {
+    if byte_at(der, at)? != 0x02 { fail BadSignature {} }
+    let len = byte_at(der, at + 1)?.to_u64()
+    if len == 0 || len > 33 { fail BadSignature {} }
+    let start = at + 2
+    let end = start + len
+    if end > der.len() { fail BadSignature {} }
+    let first = byte_at(der, start)?
+    if first & 0x80 != 0 { fail BadSignature {} }
+    let skip: u64 = if first == 0 && len > 1 { 1 } else { 0 }
+    // A leading zero is only allowed to clear the sign bit of the next byte.
+    if skip == 1 && byte_at(der, start + 1)? & 0x80 == 0 { fail BadSignature {} }
+    let n = len - skip
+    if n > 32 { fail BadSignature {} }
+    for i in 0..n {
+        out[dst + 32 - n + i] = byte_at(der, start + skip + i)?
+    }
+    end
+}
+
+priv fn byte_at(b: [u8], i: u64) -> u8 fails { BadSignature } {
+    if i >= b.len() { fail BadSignature {} }
+    b[i]
+}

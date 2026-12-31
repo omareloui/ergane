@@ -1,0 +1,37 @@
+namespace ergane.views
+
+/// Wraps `body` in the HTML shell: meta, stylesheet, vendored htmx + Alpine.
+pub fn page(title: str, body: html.Html) -> html.Html {
+    html"""
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>$title · Ergane</title>
+        <link rel="stylesheet" href="/static/app.css">
+        <script src="/static/vendor/htmx-2.0.11.min.js" defer></script>
+        <script src="/static/vendor/alpine-3.17.6.min.js" defer></script>
+        </head>
+        <body>
+        $body
+        </body>
+        </html>
+        """
+}
+
+/// Placeholder home page until auth lands (Phase 2). Exercises the htmx + Alpine attributes the
+/// app will rely on so a template regression shows up in tests.
+pub fn home() -> html.Html {
+    let body = html"""
+        <main x-data="{ open: false }">
+        <h1>Ergane</h1>
+        <p>Time tracking for freelance work.</p>
+        <button type="button" x-on:click="open = !open" :class="open ? 'on' : 'off'">Toggle</button>
+        <p x-show="open" @click="open = false">Alpine is running.</p>
+        <button type="button" hx-get="/health" hx-target="#health" hx-swap="innerHTML" hx-headers='{"X-Probe": "1"}'>Check health</button>
+        <pre id="health"></pre>
+        </main>
+        """
+    page("Home", body)
+}

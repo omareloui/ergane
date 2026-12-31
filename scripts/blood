@@ -1,0 +1,28 @@
+#!/bin/sh
+# Runs `blood` inside the dev image (scripts/dev.Dockerfile). Usage: scripts/blood <verb> [args]
+# Host networking, so `scripts/blood run` serves on the host's 127.0.0.1:3300.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+image="ergane-dev:$(sha256sum "$root/scripts/dev.Dockerfile" | cut -c1-12)"
+
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+    docker build -t "$image" -f "$root/scripts/dev.Dockerfile" "$root/scripts" >&2
+fi
+
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/ergane-blood"
+mkdir -p "$cache"
+
+case "$PWD/" in
+    "$root"/*) workdir="$PWD" ;;
+    *) workdir="$root" ;;
+esac
+
+tty=""
+if [ -t 0 ] && [ -t 1 ]; then tty="-t"; fi
+
+exec docker run --rm -i $tty --init --network host \
+    --user "$(id -u):$(id -g)" \
+    -v "$cache:/home/dev/.cache" \
+    -v "$root:$root" -w "$workdir" \
+    "$image" blood "$@"

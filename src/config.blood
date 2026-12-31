@@ -1,0 +1,85 @@
+namespace ergane
+
+/// Runtime settings, read from the process environment with an optional `.env` underneath.
+/// Secrets stay `std.Redacted` so they never reach logs or error text.
+@derive(config.Config)
+pub struct Config {
+    @config.Config(key: "ADDR") pub addr: str = "127.0.0.1:3300"
+    @config.Config(key: "DB_PATH") pub db_path: str = "data/ergane.db"
+    @config.Config(key: "STATIC_DIR") pub static_dir: str = "static"
+    @config.Config(key: "ERGANE_ORIGIN") pub origin: str = "http://127.0.0.1:3300"
+    @config.Config(key: "GIT_SHA") pub git_sha: str = "dev"
+    @config.Config(key: "LOG") pub log: str = "info"
+    @config.Config(key: "LOG_FORMAT") pub log_format: str = "json"
+    @config.Config(key: "GOOGLE_CLIENT_ID") pub google_client_id: Option<str>
+    @config.Config(key: "GOOGLE_CLIENT_SECRET") pub google_client_secret: Option<std.Redacted<str>>
+    @config.Config(key: "SESSION_SECRET") pub session_secret: Option<std.Redacted<str>>
+    @config.Config(key: "VAPID_PUBLIC_KEY") pub vapid_public_key: Option<str>
+    @config.Config(key: "VAPID_PRIVATE_KEY") pub vapid_private_key: Option<std.Redacted<str>>
+    @config.Config(key: "VAPID_SUBJECT") pub vapid_subject: Option<str>
+}
+
+/// Every environment key `Config` reads.
+pub const CONFIG_KEYS: [str; 13] = [
+    "ADDR", "DB_PATH", "STATIC_DIR", "ERGANE_ORIGIN", "GIT_SHA", "LOG", "LOG_FORMAT",
+    "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "SESSION_SECRET",
+    "VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "VAPID_SUBJECT",
+]
+
+/// Loads `.env` (if present) and then the environment; the environment wins.
+pub fn load_config() -> Config needs { std.sys.Fs, std.sys.Env } fails { config.Error } {
+    config.Loader.new()
+        .with_dotenv_file(".env", true)
+        .with_env_keys(CONFIG_KEYS)
+        .decode<Config>()?
+}
+
+/// An IPv4 listen address.
+@derive(Copy, Eq, Show)
+pub struct ListenAddr {
+    pub ip: u32
+    pub port: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct BadAddr {}
+
+/// Parses `a.b.c.d:port` (IPv4 only, strict dotted quad, port 1..=65535).
+pub fn parse_addr(s: str) -> ListenAddr fails { BadAddr } {
+    // `:` is ASCII, so both slices start and end on char boundaries.
+    let colon = s.find(":") ?? fail BadAddr {}
+    let host = s[..colon].clone()
+    let port_text = s[colon + 1..].clone()
+    let octets = host.split(".")
+    if octets.len() != 4 { fail BadAddr {} }
+    let ip: u32 = 0
+    for o in octets {
+        let n = parse_small(o, 255) ?? fail BadAddr {}
+        ip = (ip << 8) | n.to_u32()
+    }
+    let port = parse_small(port_text, 65_535) ?? fail BadAddr {}
+    if port == 0 { fail BadAddr {} }
+    ListenAddr { ip, port: port.to_u16() }
+}
+
+/// Parses a decimal with 1..=5 digits, no sign, no leading zero (except `0`), at most `max`.
+priv fn parse_small(s: str, max: u64) -> Option<u64> {
+    if s.is_empty() || s.len() > 5 { return .None }
+    if s.len() > 1 && s.byte(0) == '0' { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n > max { .None } else { .Some(n) }
+}
+
+/// `LOG_FORMAT`: `json` (default, for CloudWatch), `text`, or `pretty` (colored, local dev).
+pub fn log_format(name: str) -> log.Stderr.Format {
+    match name {
+        "text" => .Text
+        "pretty" => .Pretty
+        _ => .Json
+    }
+}

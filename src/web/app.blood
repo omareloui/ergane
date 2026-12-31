@@ -1,0 +1,31 @@
+namespace ergane.web
+
+/// Route ids. One per (method, path); `handle` dispatches on them.
+const ROUTE_HOME: u32 = 0
+const ROUTE_HEALTH: u32 = 1
+const ROUTE_STATIC: u32 = 2
+
+/// What the app needs from config at request time.
+pub struct AppState {
+    pub commit: str
+    pub static_dir: str
+}
+
+/// The Ergane HTTP application.
+pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, std.sys.Fs, std.Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_HOME)?
+        b.add(.Get, "/health", ROUTE_HEALTH)?
+        b.add(.Get, "/static/*path", ROUTE_STATIC)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            ROUTE_HOME => http.Response.html(200, ergane.views.home())
+            ROUTE_HEALTH => health(state.commit)
+            ROUTE_STATIC => static_file(state.static_dir, req)
+            _ => http.Response.status(404)
+        }
+    }
+}

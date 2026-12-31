@@ -1,0 +1,46 @@
+namespace ergane.views
+
+test "home renders htmx and Alpine attributes verbatim" {
+    let out = home().into_str()
+    assert out.contains("<script src=\"/static/vendor/htmx-2.0.11.min.js\" defer>")
+    assert out.contains("<script src=\"/static/vendor/alpine-3.17.6.min.js\" defer>")
+    assert out.contains("x-data=\"{ open: false }\"")
+    assert out.contains("x-on:click=\"open = !open\"")
+    assert out.contains(":class=\"open ? 'on' : 'off'\"")
+    assert out.contains("@click=\"open = false\"")
+    assert out.contains("hx-get=\"/health\"")
+    assert out.contains("hx-target=\"#health\"")
+    assert out.contains("hx-headers='{\"X-Probe\": \"1\"}'")
+}
+
+test "page escapes the title" {
+    let out = page("<b>&", html.Html.empty()).into_str()
+    assert out.contains("<title>&lt;b&gt;&amp; · Ergane</title>")
+}
+
+@derive(std.Json)
+priv struct Probe {
+    id: str
+}
+
+test "html refuses holes only in x-on and @ Alpine attributes" {
+    let v = "open = true"
+    assert (try html.strict"<div x-on:click=\"$v\"></div>").is_err()
+    assert (try html.strict"<div @click=\"$v\"></div>").is_err()
+}
+
+// The html package does NOT treat these Alpine attributes as JS sinks, so a hole there would be
+// evaluated by Alpine. Rule (CLAUDE.md): never interpolate into x-*/:* attributes; pass data via
+// a quoted data-* attribute instead. This test pins the gap so an upgrade that closes it shows up.
+test "html accepts holes in other Alpine expression attributes" {
+    let v = "open = true"
+    assert (try html.strict"<div x-data=\"$v\"></div>").is_ok()
+    assert (try html.strict"<div x-show=\"$v\"></div>").is_ok()
+    assert (try html.strict"<div :class=\"$v\"></div>").is_ok()
+}
+
+test "server data reaches Alpine through a quoted data attribute as Json" {
+    let p = Probe { id: "a\"b" }
+    let out = html.strict"<div data-state=\"${html.json(p)}\" x-data=\"{ s: JSON.parse($$el.dataset.state) }\"></div>"?.into_str()
+    assert out.contains("data-state=\"{&quot;id&quot;:&quot;a\\&quot;b&quot;}\"")
+}

@@ -1,0 +1,120 @@
+namespace ergane.store
+
+/// Every schema migration, oldest first. Never edit an applied one; append a new version.
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "init", up: MIGRATION_0001_INIT },
+    ]
+}
+
+/// Applies pending migrations and returns how many ran.
+pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.migrate(migrations())?
+}
+
+/// Full v1 schema (see .plans/00-architecture.md § Data model). Times are unix ms UTC,
+/// money is integer minor units, ids are client-safe text.
+const MIGRATION_0001_INIT: str = """
+    CREATE TABLE users (
+      id TEXT PRIMARY KEY,
+      google_sub TEXT NOT NULL UNIQUE,
+      email TEXT NOT NULL,
+      name TEXT NOT NULL,
+      avatar_url TEXT,
+      tz TEXT NOT NULL DEFAULT 'UTC',
+      week_start INTEGER NOT NULL DEFAULT 1,
+      pomo_work_min INTEGER NOT NULL DEFAULT 25,
+      pomo_short_break_min INTEGER NOT NULL DEFAULT 5,
+      pomo_long_break_min INTEGER NOT NULL DEFAULT 15,
+      pomo_cycles_before_long INTEGER NOT NULL DEFAULT 4,
+      max_timer_min INTEGER NOT NULL DEFAULT 600,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE sessions (
+      token_hash BLOB PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      csrf_token TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      user_agent TEXT
+    );
+
+    CREATE TABLE categories (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, color TEXT NOT NULL, archived_at INTEGER, created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE clients (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, notes TEXT, archived_at INTEGER, created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE projects (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      client_id TEXT REFERENCES clients(id) ON DELETE SET NULL,
+      category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
+      name TEXT NOT NULL, notes TEXT,
+      billing TEXT NOT NULL CHECK (billing IN ('hourly','fixed')),
+      currency TEXT NOT NULL,
+      hourly_rate INTEGER,
+      fixed_price INTEGER,
+      rounding_min INTEGER NOT NULL DEFAULT 0,
+      archived_at INTEGER, created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE tasks (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      title TEXT NOT NULL, notes TEXT,
+      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','done','archived')),
+      rate_override INTEGER,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE time_entries (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      started_at INTEGER NOT NULL,
+      ended_at INTEGER,
+      source TEXT NOT NULL CHECK (source IN ('timer','manual','pomodoro','countdown')),
+      rate INTEGER,
+      note TEXT,
+      flagged INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      deleted_at INTEGER
+    );
+    CREATE INDEX time_entries_user_started ON time_entries(user_id, started_at);
+    CREATE INDEX time_entries_task ON time_entries(task_id);
+
+    CREATE TABLE timer_sessions (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('pomodoro','countdown')),
+      phase TEXT NOT NULL CHECK (phase IN ('work','short_break','long_break','done')),
+      cycle INTEGER NOT NULL DEFAULT 1,
+      work_min INTEGER, short_break_min INTEGER, long_break_min INTEGER, cycles_before_long INTEGER,
+      phase_started_at INTEGER NOT NULL, phase_ends_at INTEGER NOT NULL,
+      push_sent_at INTEGER, ended_at INTEGER, created_at INTEGER NOT NULL
+    );
+    CREATE INDEX timer_sessions_due ON timer_sessions(phase_ends_at);
+
+    CREATE TABLE push_subscriptions (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      endpoint TEXT NOT NULL UNIQUE, p256dh TEXT, auth TEXT,
+      user_agent TEXT, created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE push_pending (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL, body TEXT NOT NULL, url TEXT NOT NULL,
+      created_at INTEGER NOT NULL, delivered_at INTEGER
+    );
+
+    CREATE TABLE sync_ops (
+      op_id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      applied_at INTEGER NOT NULL
+    );
+    """

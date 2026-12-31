@@ -1,0 +1,45 @@
+namespace ergane.store
+
+@derive(sql.Row)
+priv struct TableName {
+    name: str
+}
+
+@derive(sql.Row)
+priv struct Probe {
+    id: str
+    email: str
+}
+
+test "migrations apply on an empty database and are idempotent" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        assert migrate()? == 1
+        assert migrate()? == 0
+        let tables = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'schema_migrations' ORDER BY name".query_as<TableName>()?
+        let names = [t.name.clone() for t in tables]
+        assert names == [
+            "categories", "clients", "projects", "push_pending", "push_subscriptions",
+            "sessions", "sync_ops", "tasks", "time_entries", "timer_sessions", "users",
+        ]
+    }
+}
+
+test "schema round-trips a row inside a write transaction" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let id = "u1"
+        let found = sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"INSERT INTO users(id, google_sub, email, name, created_at) VALUES($id, ${"sub-1"}, ${"a@example.com"}, ${"A"}, ${0i64})")?
+            tx.query_one<Probe>(sql"SELECT id, email FROM users WHERE id = $id")?
+        }?
+        assert found.email == "a@example.com"
+    }
+}
+
+test "foreign keys are enforced" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let r = try sql"INSERT INTO sessions(token_hash, user_id, csrf_token, created_at, last_seen_at, expires_at) VALUES(${"h"}, ${"nobody"}, ${"c"}, ${0i64}, ${0i64}, ${0i64})".exec()
+        assert r is .Err(sql.Error.ForeignKeyViolation)
+    }
+}
