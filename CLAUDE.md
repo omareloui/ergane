@@ -23,6 +23,8 @@ scripts/blood test src/web/app.blood                 # run only related tests wh
 scripts/blood test --skip-tag net                    # CI/offline; `net` tests need the internet
 ```
 
+`justfile` wraps these plus image and prod ops (`just` lists them; needs casey/just, not justbuild).
+
 `scripts/blood run` serves on `127.0.0.1:3300` (host networking). Copy `.env.example` to `.env`.
 
 ## Layout
@@ -71,5 +73,5 @@ Tests are `*_tests.blood` beside the code.
 
 ## Deploy
 
-See `aws/README.md` (added in Phase 1). Prod: ECS on the pantheon cluster, `127.0.0.1:3300`
+See `aws/README.md`. Prod: ECS on the pantheon cluster, `127.0.0.1:3300`
 behind Caddy, SQLite at `/app/data/ergane.db`, `GET /health` → `{"status":"ok","commit":…}`.

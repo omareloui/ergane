@@ -1,0 +1,43 @@
+{
+  "family": "ergane-task",
+  "requiresCompatibilities": ["EC2"],
+  "networkMode": "host",
+  "runtimePlatform": {
+    "cpuArchitecture": "ARM64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "executionRoleArn": "arn:aws:iam::__ACCOUNT__:role/ecsTaskExecutionRole",
+  "containerDefinitions": [
+    {
+      "name": "ergane-container",
+      "image": "__IMAGE__",
+      "essential": true,
+      "memoryReservation": 64,
+      "stopTimeout": 15,
+      "environment": [
+        { "name": "ADDR", "value": "127.0.0.1:3300" },
+        { "name": "DB_PATH", "value": "/app/data/ergane.db" },
+        { "name": "ERGANE_ORIGIN", "value": "https://ergane.omareloui.com" },
+        { "name": "GOOGLE_CLIENT_ID", "value": "" },
+        { "name": "VAPID_PUBLIC_KEY", "value": "" },
+        { "name": "VAPID_SUBJECT", "value": "" },
+        { "name": "LOG", "value": "info" }
+      ],
+      "secrets": [
+        { "name": "GOOGLE_CLIENT_SECRET", "valueFrom": "arn:aws:ssm:__REGION__:__ACCOUNT__:parameter/ergane/GOOGLE_CLIENT_SECRET" },
+        { "name": "SESSION_SECRET", "valueFrom": "arn:aws:ssm:__REGION__:__ACCOUNT__:parameter/ergane/SESSION_SECRET" },
+        { "name": "VAPID_PRIVATE_KEY", "valueFrom": "arn:aws:ssm:__REGION__:__ACCOUNT__:parameter/ergane/VAPID_PRIVATE_KEY" }
+      ],
+      "mountPoints": [{ "sourceVolume": "data", "containerPath": "/app/data" }],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/ergane",
+          "awslogs-region": "__REGION__",
+          "awslogs-stream-prefix": "ecs"
+        }
+      }
+    }
+  ],
+  "volumes": [{ "name": "data", "host": { "sourcePath": "/srv/pantheon/ergane/data" } }]
+}
