@@ -1,0 +1,194 @@
+namespace ergane.domain
+
+priv const RM: i64 = 60_000
+priv const RHR: i64 = 3_600_000
+
+priv fn proj(id: str, billing: str, currency: str, rounding: i64, price: Option<i64>, cat: Option<str>, client: Option<str>) -> ReportProject {
+    ReportProject {
+        id: id.clone(),
+        name: "P $id",
+        billing: billing.clone(),
+        currency: currency.clone(),
+        rounding_min: rounding,
+        fixed_price: price,
+        category_id: cat.clone(),
+        category_name: match cat { .Some(c) => .Some("Cat $c"), .None => .None },
+        category_color: match cat { .Some(_) => .Some("teal"), .None => .None },
+        client_id: client.clone(),
+        client_name: match client { .Some(c) => .Some("Client $c"), .None => .None },
+    }
+}
+
+priv fn ent(project: str, task: str, start: i64, end: Option<i64>, rate: Option<i64>) -> ReportEntry {
+    ReportEntry { project_id: project.clone(), task_id: task.clone(), task_title: "T $task", started_at: start, ended_at: end, rate }
+}
+
+priv fn mins(m: i64) -> Option<i64> {
+    .Some(m * RM)
+}
+
+test "per-entry rounding and snapshot rates before summing" {
+    let ps: Vec<ReportProject> = [proj("a", "hourly", "USD", 15, .None, .None, .None)]
+    let es: Vec<ReportEntry> = [
+        // Two 1-minute entries bill 15 min each (30 in all), not 15 together.
+        ent("a", "t1", 0, mins(1), .Some(6000)),
+        ent("a", "t1", 10 * RM, .Some(11 * RM), .Some(6000)),
+        // Same task, older snapshot rate: 45 min at 20.00 = 15.00.
+        ent("a", "t2", RHR, .Some(RHR + 40 * RM), .Some(2000)),
+    ]
+    let stats = aggregate(ps, es, 10 * RHR)
+    assert stats.len() == 1
+    let s = stats.get_cloned(0) ?? fail std.NotFound {}
+    assert s.tally.entries == 3
+    assert s.tally.raw_ms == 42 * RM
+    assert s.tally.billable_ms == 75 * RM
+    // 2 × 15 min at 60.00 = 30.00, plus 15.00
+    assert s.tally.earned == 4500 && s.tally.earnings() == .Some(4500)
+    // Tasks: most time first.
+    let t0 = s.tasks.get_cloned(0) ?? fail std.NotFound {}
+    let t1 = s.tasks.get_cloned(1) ?? fail std.NotFound {}
+    assert t0.task_id == "t2" && t0.tally.raw_ms == 40 * RM && t0.tally.earned == 1500
+    assert t1.task_id == "t1" && t1.tally.entries == 2 && t1.tally.billable_ms == 30 * RM
+    assert s.first_at == 0 && s.last_at == RHR
+}
+
+test "a running entry counts up to now; unknown projects are ignored" {
+    let ps: Vec<ReportProject> = [proj("a", "hourly", "USD", 0, .None, .None, .None)]
+    let es: Vec<ReportEntry> = [
+        ent("a", "t1", 0, .None, .Some(3600)),
+        ent("zz", "t9", 0, mins(60), .Some(3600)),
+    ]
+    let s = aggregate(ps, es, 30 * RM).get_cloned(0) ?? fail std.NotFound {}
+    assert s.tally.raw_ms == 30 * RM && s.tally.earned == 1800 && s.tally.entries == 1
+    // Later, more time.
+    let later = aggregate(ps, es, 90 * RM).get_cloned(0) ?? fail std.NotFound {}
+    assert later.tally.raw_ms == 90 * RM
+}
+
+test "unrated hourly entries earn nothing and show no earnings when none are rated" {
+    let ps: Vec<ReportProject> = [proj("a", "hourly", "USD", 0, .None, .None, .None)]
+    let none = aggregate(ps, [ent("a", "t", 0, mins(60), .None)], 0).get_cloned(0) ?? fail std.NotFound {}
+    assert none.tally.unrated == 1 && none.tally.earnings().is_none()
+    let mixed = aggregate(ps, [ent("a", "t", 0, mins(60), .None), ent("a", "t", 0, mins(60), .Some(1000))], 0).get_cloned(0) ?? fail std.NotFound {}
+    assert mixed.tally.earnings() == .Some(1000) && mixed.tally.unrated == 1
+}
+
+test "fixed-price effective rate: — at zero hours, exact to the minor unit" {
+    assert effective_rate(100_000, 0).is_none()
+    assert effective_rate(100_000, -5).is_none()
+    // 1,000.00 over 3h = 333.33/h
+    assert effective_rate(100_000, 3 * RHR) == .Some(33_333)
+    // 1,000.00 over 2h 45m = 363.636… -> 363.64
+    assert effective_rate(100_000, 165 * RM) == .Some(36_364)
+    // Half a minor unit rounds up.
+    assert effective_rate(1, 2 * RHR) == .Some(1)
+    assert effective_rate(MAX_MONEY_MINOR, 1) .is_some()
+    assert effective_rate(std.i64.MAX, RHR).is_none()
+    assert share_pct(1, 3) == 33 && share_pct(2, 3) == 67 && share_pct(5, 0) == 0 && share_pct(3, 3) == 100
+}
+
+test "fixed price counts only when the range covers the whole project" {
+    let ps: Vec<ReportProject> = [proj("f", "fixed", "EUR", 0, .Some(50_000), .None, .None)]
+    let all_es: Vec<ReportEntry> = [
+        ent("f", "t", 0, mins(60), .None),
+        ent("f", "t", 10 * RHR, .Some(12 * RHR), .None),
+    ]
+    let lifetime = aggregate(ps, all_es, 0)
+    // The whole project in range: the price counts, rate over 3 h.
+    let everything = project_reports(lifetime, lifetime, all_time()).get_cloned(0) ?? fail std.NotFound {}
+    assert everything.earned == .Some(50_000) && !everything.price_outside
+    assert everything.effective_rate == effective_rate(50_000, 3 * RHR)
+    // Only the second entry in range: hours shown, price left out, overall rate still.
+    let part = aggregate(ps, [ent("f", "t", 10 * RHR, .Some(12 * RHR), .None)], 0)
+    let r = Range { preset: .Custom, first: .None, last: .None, from_ms: 5 * RHR, to_ms: 20 * RHR }
+    let partial = project_reports(part, lifetime, r).get_cloned(0) ?? fail std.NotFound {}
+    assert partial.stat.tally.raw_ms == 2 * RHR
+    assert partial.earned.is_none() && partial.price_outside
+    assert partial.effective_rate == effective_rate(50_000, 3 * RHR)
+    // A range from the first to the last entry covers it.
+    let exact = Range { preset: .Custom, first: .None, last: .None, from_ms: 0, to_ms: 10 * RHR + 1 }
+    assert (project_reports(lifetime, lifetime, exact).get_cloned(0) ?? fail std.NotFound {}).earned == .Some(50_000)
+}
+
+test "dashboard: currencies never merged; categories and clients grouped" {
+    let ps: Vec<ReportProject> = [
+        proj("u1", "hourly", "USD", 0, .None, .Some("sw"), .Some("acme")),
+        proj("u2", "hourly", "USD", 0, .None, .Some("sw"), .None),
+        proj("e1", "hourly", "EUR", 0, .None, .Some("lt"), .Some("acme")),
+        proj("f1", "fixed", "EUR", 0, .Some(20_000), .None, .None),
+    ]
+    let es: Vec<ReportEntry> = [
+        ent("u1", "a", 0, mins(60), .Some(10_000)),
+        ent("u2", "b", 0, mins(30), .Some(4_000)),
+        ent("e1", "c", 0, mins(120), .Some(5_000)),
+        ent("f1", "d", 0, mins(60), .None),
+    ]
+    let stats = aggregate(ps, es, 0)
+    let d = dashboard(project_reports(stats, stats, all_time()))
+    assert d.tally.raw_ms == 270 * RM && d.tally.entries == 4
+    assert d.currencies.len() == 2
+    let eur = d.currencies.get_cloned(0) ?? fail std.NotFound {}
+    let usd = d.currencies.get_cloned(1) ?? fail std.NotFound {}
+    assert eur.currency == "EUR" && eur.earned == 10_000 + 20_000 && eur.tally.raw_ms == 180 * RM
+    assert usd.currency == "USD" && usd.earned == 10_000 + 2_000 && usd.tally.raw_ms == 90 * RM
+    // Software (90 min, USD) vs Leather (120 min, EUR) vs none (60 min): most time first.
+    let c0 = d.categories.get_cloned(0) ?? fail std.NotFound {}
+    let c1 = d.categories.get_cloned(1) ?? fail std.NotFound {}
+    let c2 = d.categories.get_cloned(2) ?? fail std.NotFound {}
+    assert c0.name == "Cat lt" && c0.tally.raw_ms == 120 * RM
+    assert c1.name == "Cat sw" && c1.earnings == [Money { currency: "USD", amount: 12_000 }]
+    assert c2.id.is_none() && c2.name == "No category"
+    // Client acme has both currencies, each on its own line.
+    let acme = d.clients.get_cloned(0) ?? fail std.NotFound {}
+    assert acme.name == "Client acme"
+    assert acme.earnings == [Money { currency: "EUR", amount: 10_000 }, Money { currency: "USD", amount: 10_000 }]
+    // A partial range leaves the fixed price out and says so.
+    let r = Range { preset: .Custom, first: .None, last: .None, from_ms: 0, to_ms: 1 }
+    let lifetime = aggregate(ps, [ent("f1", "d", 0, mins(60), .None), ent("f1", "d", 5 * RHR, mins(400), .None)], 0)
+    let d2 = dashboard(project_reports(stats, lifetime, r))
+    let eur2 = d2.currencies.get_cloned(0) ?? fail std.NotFound {}
+    assert eur2.earned == 10_000 && eur2.prices_outside == 1
+}
+
+test "chart: days, stacking by category, longer units for long ranges" {
+    let utc = time.TimeZone.utc()
+    let ps: Vec<ReportProject> = [
+        proj("a", "hourly", "USD", 0, .None, .Some("sw"), .None),
+        proj("b", "hourly", "USD", 0, .None, .None, .None),
+        proj("c", "hourly", "USD", 0, .None, .Some("unused"), .None),
+    ]
+    let d0 = parse_date_input("2026-03-30") ?? fail std.NotFound {}
+    let base = day_start_ms(utc, d0)
+    let r = days_range(utc, .Week, d0, add_days(d0, 6))
+    let es: Vec<ReportEntry> = [
+        ent("a", "t", base + 9 * RHR, .Some(base + 11 * RHR), .None),
+        ent("b", "t", base + 12 * RHR, .Some(base + 13 * RHR), .None),
+        // Midnight-spanning: counts on its start day (Tuesday).
+        ent("a", "t", base + 47 * RHR, .Some(base + 49 * RHR), .None),
+    ]
+    let c = chart(utc, 1, r, ps, es, base + 100 * RHR)
+    assert c.unit == .Day && c.bars.len() == 7
+    // Unused category dropped; most time first.
+    assert c.series.len() == 2
+    let s0 = c.series.get_cloned(0) ?? fail std.NotFound {}
+    assert s0.key == "sw" && s0.raw_ms == 4 * RHR
+    let mon = c.bars.get_cloned(0) ?? fail std.NotFound {}
+    assert mon.values == [2 * RHR, RHR] && mon.total == 3 * RHR && mon.label == "30" && mon.title == "Mon 30 Mar 2026"
+    let tue = c.bars.get_cloned(1) ?? fail std.NotFound {}
+    assert tue.values == [2 * RHR, 0]
+    assert (c.bars.get_cloned(2) ?? fail std.NotFound {}).total == 0
+
+    // A year is shown in weeks, all time over years in months, decades in years.
+    assert chart(utc, 1, preset_range(utc, 1, .Year, base), ps, es, base).unit == .Week
+    let old = ent("a", "t", base - 3 * 365 * 24 * RHR, .Some(base - 3 * 365 * 24 * RHR + RHR), .None)
+    let all = chart(utc, 1, all_time(), ps, [old, ent("a", "t", base, .Some(base + RHR), .None)], base)
+    assert all.unit == .Month
+    assert (all.bars.get_cloned(0) ?? fail std.NotFound {}).total == RHR
+    let decade = custom_range(utc, parse_date_input("2010-01-01"), parse_date_input("2026-12-31"))
+    let y = chart(utc, 1, decade, ps, es, base)
+    assert y.unit == .Year && y.bars.len() == 17
+    assert (y.bars.get_cloned(16) ?? fail std.NotFound {}).total == 5 * RHR
+    // No entries, open range: one empty day.
+    let empty = chart(utc, 1, all_time(), ps, [], base)
+    assert empty.bars.len() == 1 && empty.series.is_empty()
+}

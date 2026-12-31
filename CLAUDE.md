@@ -109,6 +109,17 @@ Tests are `*_tests.blood` beside the code.
 - `scripts/vapid-keygen` prints a key pair; without keys push is off and timers still alert in
   the open page.
 
+## Reports (Phase 6)
+
+- Ranges: `ergane.domain.read_range` turns `?range=` (+ `from`/`to`) into local-midnight UTC
+  bounds in the user's zone/week start. Dashboard defaults to this month, project page to all time.
+- Aggregation is in Blood (`src/domain/reports.blood`): fetch flat entry rows with plain joins,
+  round and price each entry, then sum. Money is grouped by currency, never added across.
+- Fixed price counts in a range only when the range holds the project's first and last entry
+  (`Range.covers`); effective rate is always over the whole project.
+- Charts are server-side SVG via `html.Buffer` (`src/views/charts.blood`); fills are `.f-<color>`
+  classes (CSP: no inline styles). Filter forms swap `#report` with `hx-select` + `hx-push-url`.
+
 ## Working rules
 
 - Never commit unless asked. Changes land on `dev`; merging `dev` → `main` deploys.

@@ -1,0 +1,204 @@
+namespace ergane.domain
+
+// Report date ranges: a preset (this week, last month, …) or custom dates, turned into a UTC ms
+// range `[from_ms, to_ms)` that starts and ends at local midnight in the user's zone. Day starts
+// come from `day_start_ms`, so ranges across a DST change are an hour shorter or longer, never
+// off by one. Pure: zone, week start and `now` are passed in.
+
+/// Upper bound for open-ended ranges (year ~2286).
+pub const END_OF_TIME_MS: i64 = 9_999_999_999_999
+
+/// The range choices of the report filters.
+@derive(Copy, Eq, Show)
+pub enum Preset {
+    Week
+    LastWeek
+    Month
+    LastMonth
+    Year
+    All
+    Custom
+}
+
+/// Every preset, in the order the filter offers them.
+pub fn presets() -> Vec<Preset> {
+    [.Week, .LastWeek, .Month, .LastMonth, .Year, .All, .Custom]
+}
+
+/// The `range=` query value.
+pub fn preset_key(p: Preset) -> str {
+    match p {
+        .Week => "week"
+        .LastWeek => "last_week"
+        .Month => "month"
+        .LastMonth => "last_month"
+        .Year => "year"
+        .All => "all"
+        .Custom => "custom"
+    }
+}
+
+pub fn preset_label(p: Preset) -> str {
+    match p {
+        .Week => "This week"
+        .LastWeek => "Last week"
+        .Month => "This month"
+        .LastMonth => "Last month"
+        .Year => "This year"
+        .All => "All time"
+        .Custom => "Custom"
+    }
+}
+
+/// A `range=` value, `None` when it isn't one.
+pub fn parse_preset(raw: str) -> Option<Preset> {
+    match raw.trim() {
+        "week" => .Some(.Week)
+        "last_week" => .Some(.LastWeek)
+        "month" => .Some(.Month)
+        "last_month" => .Some(.LastMonth)
+        "year" => .Some(.Year)
+        "all" => .Some(.All)
+        "custom" => .Some(.Custom)
+        _ => .None
+    }
+}
+
+/// A resolved report range.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub preset: Preset
+    /// First local day; `None` = no lower bound.
+    pub first: Option<std.time.Date>
+    /// Last local day (inclusive); `None` = no upper bound.
+    pub last: Option<std.time.Date>
+    /// UTC ms of the first day's start (0 without a lower bound).
+    pub from_ms: i64
+    /// UTC ms of the day after `last` (`END_OF_TIME_MS` without an upper bound).
+    pub to_ms: i64
+}
+
+/// The first day of `date`'s month.
+pub fn month_start(date: std.time.Date) -> std.time.Date {
+    std.time.add_days(date, 1 - date.day.to_i64())
+}
+
+/// 1 January of `date`'s year.
+pub fn year_start(date: std.time.Date) -> std.time.Date {
+    std.time.add_months(month_start(date), 1 - date.month.to_i64())
+}
+
+/// Local days `first..=last` as a range in `tz`.
+pub fn days_range(tz: time.TimeZone, preset: Preset, first: std.time.Date, last: std.time.Date) -> Range {
+    Range {
+        preset,
+        first: .Some(first),
+        last: .Some(last),
+        from_ms: day_start_ms(tz, first),
+        to_ms: day_start_ms(tz, std.time.add_days(last, 1)),
+    }
+}
+
+/// Everything ever tracked.
+pub fn all_time() -> Range {
+    Range { preset: .All, first: .None, last: .None, from_ms: 0, to_ms: END_OF_TIME_MS }
+}
+
+/// A preset relative to today in `tz` (`week_start` as in settings: 1 Mon, 6 Sat, 0 Sun).
+/// `Custom` without dates is all time.
+pub fn preset_range(tz: time.TimeZone, week_start: i64, p: Preset, now: i64) -> Range {
+    let today = local_date(tz, now)
+    match p {
+        .Week => {
+            let first = week_start_date(today, week_start)
+            days_range(tz, p, first, std.time.add_days(first, 6))
+        }
+        .LastWeek => {
+            let first = std.time.add_days(week_start_date(today, week_start), -7)
+            days_range(tz, p, first, std.time.add_days(first, 6))
+        }
+        .Month => {
+            let first = month_start(today)
+            days_range(tz, p, first, std.time.add_days(std.time.add_months(first, 1), -1))
+        }
+        .LastMonth => {
+            let first = std.time.add_months(month_start(today), -1)
+            days_range(tz, p, first, std.time.add_days(month_start(today), -1))
+        }
+        .Year => {
+            let first = year_start(today)
+            days_range(tz, p, first, std.time.add_days(std.time.add_months(first, 12), -1))
+        }
+        .All | .Custom => all_time()
+    }
+}
+
+/// Custom dates (either may be missing: open on that side). Reversed dates are swapped.
+pub fn custom_range(tz: time.TimeZone, first: Option<std.time.Date>, last: Option<std.time.Date>) -> Range {
+    let (a, b): (Option<std.time.Date>, Option<std.time.Date>) = match (first, last) {
+        (.Some(x), .Some(y)) => if y < x { (.Some(y), .Some(x)) } else { (.Some(x), .Some(y)) }
+        _ => (first, last)
+    }
+    Range {
+        preset: .Custom,
+        first: a,
+        last: b,
+        from_ms: match a { .Some(d) => day_start_ms(tz, d), .None => 0 },
+        to_ms: match b { .Some(d) => day_start_ms(tz, std.time.add_days(d, 1)), .None => END_OF_TIME_MS },
+    }
+}
+
+/// What the filter sent: `range=` (a preset), and `from`/`to` dates for a custom range. Dates
+/// without a preset (or with `custom`) make a custom range; anything unknown falls back to
+/// `fallback`.
+pub fn read_range(tz: time.TimeZone, week_start: i64, range: str, from: str, to: str, fallback: Preset, now: i64) -> Range {
+    let first = parse_date_input(from)
+    let last = parse_date_input(to)
+    let has_dates = first.is_some() || last.is_some()
+    let p: Preset = match parse_preset(range) {
+        .Some(p) => p
+        .None => if has_dates { .Custom } else { fallback }
+    }
+    match p {
+        .Custom => if has_dates { custom_range(tz, first, last) } else { preset_range(tz, week_start, fallback, now) }
+        _ => preset_range(tz, week_start, p, now)
+    }
+}
+
+/// Whether entries started at `first_at` and `last_at` both fall inside `r`.
+pub fn Range.covers(r: Range, first_at: i64, last_at: i64) -> bool {
+    r.from_ms <= first_at && last_at < r.to_ms
+}
+
+/// A short date: `5 Jan 2026`.
+pub fn format_short_date(d: std.time.Date) -> str {
+    let out: str = ""
+    std.text.push_i64(mut out, d.day.to_i64())
+    out.push(" ")
+    out.push(std.time.month_short(d.month))
+    out.push(" ")
+    std.text.push_i64(mut out, d.year.to_i64())
+    out
+}
+
+/// The range for headings: `All time`, `5 Jan 2026 – 11 Jan 2026`, `Since 5 Jan 2026`.
+pub fn range_label(r: Range) -> str {
+    match (r.first, r.last) {
+        (.Some(a), .Some(b)) => if a == b { format_short_date(a) } else { "${format_short_date(a)} – ${format_short_date(b)}" }
+        (.Some(a), .None) => "Since ${format_short_date(a)}"
+        (.None, .Some(b)) => "Until ${format_short_date(b)}"
+        (.None, .None) => "All time"
+    }
+}
+
+/// The range as query parameters (`range=…`, plus `from`/`to` for custom), for links.
+pub fn range_query(r: Range) -> str {
+    let out = "range=${preset_key(r.preset)}"
+    if r.preset == .Custom {
+        out.push("&from=")
+        if r.first is .Some(d) { out.push(format_date(d)) }
+        out.push("&to=")
+        if r.last is .Some(d) { out.push(format_date(d)) }
+    }
+    out
+}

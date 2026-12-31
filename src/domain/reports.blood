@@ -1,0 +1,547 @@
+namespace ergane.domain
+
+// Reports: totals per project and task, the cross-project dashboard (per currency, category,
+// client) and the hours chart. Entries are fetched with plain joins and aggregated here, so each
+// entry is rounded and priced on its own (its snapshot rate, its project's rounding) before
+// anything is summed. Amounts in different currencies are never added together. Pure: `now`
+// (for running entries) and the zone are passed in. Sums saturate instead of trapping.
+
+/// A project as reports see it, with its category and client.
+@derive(Eq, Show)
+pub struct ReportProject {
+    pub id: str
+    pub name: str
+    pub billing: str
+    pub currency: str
+    pub rounding_min: i64
+    pub fixed_price: Option<i64>
+    pub category_id: Option<str>
+    pub category_name: Option<str>
+    pub category_color: Option<str>
+    pub client_id: Option<str>
+    pub client_name: Option<str>
+}
+
+/// One live (not deleted) entry. `ended_at` `None` = running, counted up to `now`.
+@derive(Eq, Show)
+pub struct ReportEntry {
+    pub project_id: str
+    pub task_id: str
+    pub task_title: str
+    pub started_at: i64
+    pub ended_at: Option<i64>
+    pub rate: Option<i64>
+}
+
+/// Counts and sums of a set of entries of projects in one currency.
+@derive(Copy, Eq, Show)
+pub struct Tally {
+    pub entries: i64
+    pub raw_ms: i64
+    /// Rounded per entry with the project's rounding.
+    pub billable_ms: i64
+    /// What the rated entries of hourly projects earned, in minor units.
+    pub earned: i64
+    /// Entries of hourly projects without a rate (not in `earned`).
+    pub unrated: i64
+}
+
+pub fn Tally.zero() -> Tally {
+    Tally { entries: 0, raw_ms: 0, billable_ms: 0, earned: 0, unrated: 0 }
+}
+
+priv fn sat_add(a: i64, b: i64) -> i64 {
+    (try a.checked_add(b)).ok() ?? std.i64.MAX
+}
+
+pub fn Tally.plus(a: Tally, b: Tally) -> Tally {
+    Tally {
+        entries: sat_add(a.entries, b.entries),
+        raw_ms: sat_add(a.raw_ms, b.raw_ms),
+        billable_ms: sat_add(a.billable_ms, b.billable_ms),
+        earned: sat_add(a.earned, b.earned),
+        unrated: sat_add(a.unrated, b.unrated),
+    }
+}
+
+/// Hourly earnings to show: `None` when no entry had a rate.
+pub fn Tally.earnings(t: Tally) -> Option<i64> {
+    if t.entries > 0 && t.unrated >= t.entries { .None } else { .Some(t.earned) }
+}
+
+/// One entry: raw time up to `now`, billable after `p`'s rounding, earnings at its own rate.
+pub fn entry_tally(e: ReportEntry, p: ReportProject, now: i64) -> Tally {
+    let span = Span { started_at: e.started_at, ended_at: e.ended_at, rate: e.rate }
+    let raw = effective_end(span, now) - e.started_at
+    let billable = billable_ms(raw, p.rounding_min)
+    let (earned, unrated): (i64, i64) = if p.billing == "hourly" {
+        match e.rate {
+            .Some(r) => match entry_earnings(r, billable) {
+                .Some(m) => (m, 0)
+                .None => (0, 1)
+            }
+            .None => (0, 1)
+        }
+    } else { (0, 0) }
+    Tally { entries: 1, raw_ms: raw, billable_ms: billable, earned, unrated }
+}
+
+/// A task's share of a project in a range.
+@derive(Eq, Show)
+pub struct TaskStat {
+    pub task_id: str
+    pub title: str
+    pub tally: Tally
+}
+
+/// A project's totals in a range, with its tasks (most time first).
+@derive(Eq, Show)
+pub struct ProjectStat {
+    pub project: ReportProject
+    pub tally: Tally
+    /// Earliest and latest entry start counted.
+    pub first_at: i64
+    pub last_at: i64
+    pub tasks: Vec<TaskStat>
+}
+
+priv fn add_to_task(mut t: TaskStat, x: Tally) {
+    t.tally = t.tally.plus(x)
+}
+
+priv fn add_to_project(mut s: ProjectStat, e: ReportEntry, x: Tally, task_at: Option<u64>) -> u64 {
+    s.tally = s.tally.plus(x)
+    if e.started_at < s.first_at { s.first_at = e.started_at }
+    if e.started_at > s.last_at { s.last_at = e.started_at }
+    let i = match task_at {
+        .Some(i) => i
+        .None => {
+            s.tasks.push(TaskStat { task_id: e.task_id.clone(), title: e.task_title.clone(), tally: Tally.zero() })
+            s.tasks.len() - 1
+        }
+    }
+    if i < s.tasks.len() { add_to_task(mut s.tasks[i], x) }
+    i
+}
+
+/// Totals per project (and task) of `entries`. Projects without entries are left out; the rest
+/// come most time first, tasks likewise. Entries of projects not in `projects` are ignored.
+pub fn aggregate(projects: Vec<ReportProject>, entries: Vec<ReportEntry>, now: i64) -> Vec<ProjectStat> {
+    // Ids are server-made random hex, not user input: an unseeded map is fine.
+    let at: Map<str, u64> = Map.new()
+    let stats: Vec<ProjectStat> = []
+    for p in projects {
+        at.insert(p.id.clone(), stats.len())
+        stats.push(ProjectStat { project: p.clone(), tally: Tally.zero(), first_at: std.i64.MAX, last_at: std.i64.MIN, tasks: [] })
+    }
+    // task id -> index in its project's `tasks`
+    let task_at: Map<str, u64> = Map.new()
+    for e in entries {
+        let .Some(pi) = at.lookup(e.project_id) else { continue }
+        let .Some(p) = projects.get_view(pi) else { continue }
+        let x = entry_tally(e, p, now)
+        if pi >= stats.len() { continue }
+        let known = task_at.lookup(e.task_id)
+        let ti = add_to_project(mut stats[pi], e, x, known)
+        if known.is_none() { task_at.insert(e.task_id.clone(), ti) }
+    }
+    let out: Vec<ProjectStat> = []
+    for s in stats {
+        if s.tally.entries == 0 { continue }
+        let tasks = s.tasks.clone()
+        std.sort.sort_by_key(mut tasks, { t => -t.tally.raw_ms })
+        out.push(ProjectStat { tasks, ..s.clone() })
+    }
+    std.sort.sort_by_key(mut out, { s => -s.tally.raw_ms })
+    out
+}
+
+/// A fixed price per hour of `billable_ms`, rounded half-up to a minor unit; `None` at 0 hours
+/// or on overflow.
+pub fn effective_rate(price: i64, billable: i64) -> Option<i64> {
+    if billable <= 0 || price < 0 { return .None }
+    let scaled: Option<i64> = try price.checked_mul(MS_PER_HOUR)
+    let .Some(n) = scaled else { return .None }
+    let .Some(m) = (try n.checked_add(billable / 2)).ok() else { return .None }
+    .Some(m / billable)
+}
+
+/// `part` as a whole percentage of `total` (rounded half-up; 0 when `total` is 0).
+pub fn share_pct(part: i64, total: i64) -> i64 {
+    if total <= 0 || part <= 0 { return 0 }
+    let .Some(n) = (try part.checked_mul(100)).ok() else { return 100 }
+    (n + total / 2) / total
+}
+
+/// A project's numbers in a range, as reports show them.
+@derive(Eq, Show)
+pub struct ProjectReport {
+    pub stat: ProjectStat
+    /// What it earned in the range: hourly earnings, or a fixed price when the range covers the
+    /// whole project. `None`: nothing to count (an unrated hourly project, or a fixed price whose
+    /// project isn't wholly inside the range).
+    pub earned: Option<i64>
+    /// Fixed price left out because the range doesn't cover every entry of the project.
+    pub price_outside: bool
+    /// Fixed price per billable hour over the whole project; `None` for hourly or at 0 hours.
+    pub effective_rate: Option<i64>
+}
+
+/// Earnings in one currency.
+@derive(Eq, Show)
+pub struct Money {
+    pub currency: str
+    pub amount: i64
+}
+
+/// Adds `amount` to `currency`'s line of `list` (a new line when it has none).
+pub fn add_money(mut list: Vec<Money>, currency: str, amount: i64) {
+    for m in mut list {
+        if m.currency == currency {
+            m.amount = sat_add(m.amount, amount)
+            return
+        }
+    }
+    list.push(Money { currency: currency.clone(), amount })
+}
+
+/// `stats` (a range) as reports, given `lifetime`: the all-time stats of the fixed-price
+/// projects (for their first/last entry and overall rate). A fixed project missing from
+/// `lifetime` uses its range stats.
+pub fn project_reports(stats: Vec<ProjectStat>, lifetime: Vec<ProjectStat>, range: Range) -> Vec<ProjectReport> {
+    let out: Vec<ProjectReport> = []
+    for s in stats {
+        if s.project.billing != "fixed" {
+            out.push(ProjectReport { stat: s.clone(), earned: s.tally.earnings(), price_outside: false, effective_rate: .None })
+            continue
+        }
+        let life: Tally = s.tally
+        let first = s.first_at
+        let last = s.last_at
+        for l in lifetime {
+            if l.project.id == s.project.id {
+                life = l.tally
+                first = l.first_at
+                last = l.last_at
+                break
+            }
+        }
+        let price = s.project.fixed_price ?? 0
+        let covers = range.covers(first, last)
+        out.push(ProjectReport {
+            stat: s.clone(),
+            earned: if covers { .Some(price) } else { .None },
+            price_outside: !covers,
+            effective_rate: effective_rate(price, life.billable_ms),
+        })
+    }
+    out
+}
+
+/// One line of a breakdown by category or by client.
+@derive(Eq, Show)
+pub struct GroupStat {
+    /// The category/client id; `None` for projects without one.
+    pub id: Option<str>
+    pub name: str
+    /// Palette key (categories).
+    pub color: Option<str>
+    pub tally: Tally
+    pub earnings: Vec<Money>
+}
+
+/// Totals in one currency.
+@derive(Eq, Show)
+pub struct CurrencyTotal {
+    pub currency: str
+    pub tally: Tally
+    /// Hourly earnings plus fixed prices whose project the range covers.
+    pub earned: i64
+    /// Fixed-price projects with time in the range whose price isn't counted.
+    pub prices_outside: i64
+}
+
+/// The cross-project overview of a range.
+@derive(Eq, Show)
+pub struct Dashboard {
+    /// Every entry; time adds up across currencies, money doesn't.
+    pub tally: Tally
+    pub currencies: Vec<CurrencyTotal>
+    pub categories: Vec<GroupStat>
+    pub clients: Vec<GroupStat>
+    pub projects: Vec<ProjectReport>
+}
+
+priv fn add_to_group(mut groups: Vec<GroupStat>, id: Option<str>, name: str, color: Option<str>, r: ProjectReport) {
+    let found = for g in mut groups {
+        if g.id == id {
+            g.tally = g.tally.plus(r.stat.tally)
+            if r.earned is .Some(m) { add_money(mut g.earnings, r.stat.project.currency, m) }
+            break true
+        }
+    } else { false }
+    if found { return }
+    let earnings: Vec<Money> = []
+    if r.earned is .Some(m) { add_money(mut earnings, r.stat.project.currency, m) }
+    groups.push(GroupStat { id: id.clone(), name: name.clone(), color: color.clone(), tally: r.stat.tally, earnings })
+}
+
+priv fn sorted_groups(groups: Vec<GroupStat>) -> Vec<GroupStat> {
+    let out: Vec<GroupStat> = []
+    for g in groups {
+        let earnings = g.earnings.clone()
+        std.sort.sort_by_key(mut earnings, { m => m.currency.clone() })
+        out.push(GroupStat { earnings, ..g.clone() })
+    }
+    std.sort.sort_by_key(mut out, { g => -g.tally.raw_ms })
+    out
+}
+
+/// Builds the overview from the range's project reports.
+pub fn dashboard(reports: Vec<ProjectReport>) -> Dashboard {
+    let total = Tally.zero()
+    let currencies: Vec<CurrencyTotal> = []
+    let categories: Vec<GroupStat> = []
+    let clients: Vec<GroupStat> = []
+    for r in reports {
+        let t = r.stat.tally
+        total = total.plus(t)
+        let p = r.stat.project
+        let earned = r.earned ?? 0
+        let outside: i64 = if r.price_outside { 1 } else { 0 }
+        let found = for c in mut currencies {
+            if c.currency == p.currency {
+                c.tally = c.tally.plus(t)
+                c.earned = sat_add(c.earned, earned)
+                c.prices_outside = c.prices_outside + outside
+                break true
+            }
+        } else { false }
+        if !found {
+            currencies.push(CurrencyTotal { currency: p.currency.clone(), tally: t, earned, prices_outside: outside })
+        }
+        add_to_group(mut categories, p.category_id, p.category_name ?? "No category", p.category_color, r)
+        add_to_group(mut clients, p.client_id, p.client_name ?? "No client", .None, r)
+    }
+    std.sort.sort_by_key(mut currencies, { c => c.currency.clone() })
+    Dashboard {
+        tally: total,
+        currencies,
+        categories: sorted_groups(categories),
+        clients: sorted_groups(clients),
+        projects: reports.clone(),
+    }
+}
+
+// --- Chart ----------------------------------------------------------------------------------
+
+/// How much time one bar of the chart covers.
+@derive(Copy, Eq, Show)
+pub enum ChartUnit {
+    Day
+    Week
+    Month
+    Year
+}
+
+/// Most bars of each unit before the next bigger one is used.
+const MAX_DAY_BARS: i64 = 62
+const MAX_WEEK_BARS: i64 = 54
+const MAX_MONTH_BARS: i64 = 60
+
+/// One stacked layer: a category (`key` = its id, `""` = no category).
+@derive(Eq, Show)
+pub struct ChartSeries {
+    pub key: str
+    pub name: str
+    pub color: Option<str>
+    pub raw_ms: i64
+}
+
+/// One bar: raw time per series (same order as `Chart.series`).
+@derive(Eq, Show)
+pub struct ChartBar {
+    pub first: std.time.Date
+    /// Axis label (`5`, `5 Jan`, `Jan`, `2026`).
+    pub label: str
+    /// Full name of the bar (`Mon 5 Jan 2026`, `Week of 5 Jan 2026`, `Jan 2026`, `2026`).
+    pub title: str
+    pub values: Vec<i64>
+    pub total: i64
+}
+
+/// Hours per day (or week/month/year for long ranges), stacked by category.
+@derive(Eq, Show)
+pub struct Chart {
+    pub unit: ChartUnit
+    pub series: Vec<ChartSeries>
+    pub bars: Vec<ChartBar>
+}
+
+priv fn month_number(d: std.time.Date) -> i64 {
+    d.year.to_i64() * 12 + d.month.to_i64() - 1
+}
+
+/// The first day of bar `i` counted from `start` (already aligned to `unit`).
+priv fn bar_first(unit: ChartUnit, start: std.time.Date, i: i64) -> std.time.Date {
+    match unit {
+        .Day => std.time.add_days(start, i)
+        .Week => std.time.add_days(start, 7 * i)
+        .Month => std.time.add_months(start, i)
+        .Year => std.time.add_months(start, 12 * i)
+    }
+}
+
+/// Bar index of `d`, counted from `start` (aligned to `unit`); negative before it.
+priv fn bar_index(unit: ChartUnit, start: std.time.Date, d: std.time.Date) -> i64 {
+    match unit {
+        .Day => std.time.days_from_civil(d) - std.time.days_from_civil(start)
+        .Week => {
+            let n = std.time.days_from_civil(d) - std.time.days_from_civil(start)
+            if n < 0 { -1 } else { n / 7 }
+        }
+        .Month => month_number(d) - month_number(start)
+        .Year => d.year.to_i64() - start.year.to_i64()
+    }
+}
+
+priv fn bar_labels(unit: ChartUnit, d: std.time.Date) -> (str, str) {
+    match unit {
+        .Day => {
+            let l: str = ""
+            std.text.push_i64(mut l, d.day.to_i64())
+            (l, format_day(d))
+        }
+        .Week => {
+            let l: str = ""
+            std.text.push_i64(mut l, d.day.to_i64())
+            l.push(" ")
+            l.push(std.time.month_short(d.month))
+            (l, "Week of ${format_short_date(d)}")
+        }
+        .Month => {
+            let t: str = std.time.month_short(d.month)
+            t.push(" ")
+            std.text.push_i64(mut t, d.year.to_i64())
+            (std.time.month_short(d.month), t)
+        }
+        .Year => {
+            let l: str = ""
+            std.text.push_i64(mut l, d.year.to_i64())
+            (l.clone(), l)
+        }
+    }
+}
+
+/// Adds `d` to `v[i]`; nothing when `i` is out of bounds.
+priv fn bump(mut v: Vec<i64>, i: u64, d: i64) {
+    if i >= v.len() { return }
+    v[i] = sat_add(v[i], d)
+}
+
+/// The chart of `entries` over `range` in `tz`. An open range runs from the first entry to
+/// today. Entries count on the day they started.
+pub fn chart(tz: time.TimeZone, week_start: i64, range: Range, projects: Vec<ReportProject>, entries: Vec<ReportEntry>, now: i64) -> Chart {
+    let today = local_date(tz, now)
+    let earliest: Option<std.time.Date> = .None
+    let latest: Option<std.time.Date> = .None
+    if range.first.is_none() || range.last.is_none() {
+        let lo: i64 = std.i64.MAX
+        let hi: i64 = std.i64.MIN
+        for e in entries {
+            if e.started_at < lo { lo = e.started_at }
+            if e.started_at > hi { hi = e.started_at }
+        }
+        if !entries.is_empty() {
+            earliest = .Some(local_date(tz, lo))
+            latest = .Some(local_date(tz, hi))
+        }
+    }
+    let first: std.time.Date = range.first ?? (earliest ?? today)
+    let last: std.time.Date = match range.last {
+        .Some(d) => d
+        .None => match latest {
+            .Some(l) => if l > today { l } else { today }
+            .None => today
+        }
+    }
+    if last < first { last = first }
+    let days = std.time.days_from_civil(last) - std.time.days_from_civil(first) + 1
+    let months = month_number(last) - month_number(first) + 1
+    let unit: ChartUnit = if days <= MAX_DAY_BARS {
+        .Day
+    } else if days <= MAX_WEEK_BARS * 7 {
+        .Week
+    } else if months <= MAX_MONTH_BARS {
+        .Month
+    } else {
+        .Year
+    }
+    let start: std.time.Date = match unit {
+        .Day => first
+        .Week => week_start_date(first, week_start)
+        .Month => month_start(first)
+        .Year => year_start(first)
+    }
+    let count = bar_index(unit, start, last) + 1
+
+    // Series: every category of `projects` plus "no category"; empty ones dropped below.
+    let series_at: Map<str, u64> = Map.new()
+    let series: Vec<ChartSeries> = []
+    let project_series: Map<str, u64> = Map.new()
+    for p in projects {
+        let key = p.category_id ?? ""
+        let si: u64 = match series_at.lookup(key) {
+            .Some(i) => i
+            .None => {
+                let i = series.len()
+                series_at.insert(key.clone(), i)
+                series.push(ChartSeries { key: key.clone(), name: p.category_name.clone() ?? "No category", color: p.category_color.clone(), raw_ms: 0 })
+                i
+            }
+        }
+        project_series.insert(p.id.clone(), si)
+    }
+    let width = series.len()
+    let cells: Vec<i64> = Vec.filled(count.to_u64() * width, 0)
+    for e in entries {
+        let .Some(si) = project_series.lookup(e.project_id) else { continue }
+        let bi = bar_index(unit, start, local_date(tz, e.started_at))
+        if bi < 0 || bi >= count { continue }
+        let span = Span { started_at: e.started_at, ended_at: e.ended_at, rate: e.rate }
+        let raw = effective_end(span, now) - e.started_at
+        bump(mut cells, bi.to_u64() * width + si, raw)
+    }
+
+    // Series totals, most time first; keep the non-empty ones.
+    let totals: Vec<i64> = Vec.filled(width, 0)
+    for bi in 0..count.to_u64() {
+        for si in 0..width {
+            bump(mut totals, si, cells.get_cloned(bi * width + si) ?? 0)
+        }
+    }
+    let order: Vec<u64> = []
+    for si in 0..width {
+        if (totals.get_cloned(si) ?? 0) > 0 { order.push(si) }
+    }
+    std.sort.sort_by_key(mut order, { si => -(totals.get_cloned(si) ?? 0) })
+    let kept: Vec<ChartSeries> = []
+    for si in order {
+        let .Some(s) = series.get_cloned(si) else { continue }
+        kept.push(ChartSeries { raw_ms: totals.get_cloned(si) ?? 0, ..s })
+    }
+    let bars: Vec<ChartBar> = []
+    for bi in 0..count.to_u64() {
+        let d = bar_first(unit, start, bi.to_i64())
+        let (label, title) = bar_labels(unit, d)
+        let values: Vec<i64> = []
+        let total: i64 = 0
+        for si in order {
+            let v = cells.get_cloned(bi * width + si) ?? 0
+            values.push(v)
+            total = sat_add(total, v)
+        }
+        bars.push(ChartBar { first: d, label, title, values, total })
+    }
+    Chart { unit, series: kept, bars }
+}

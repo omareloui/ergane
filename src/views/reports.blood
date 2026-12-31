@@ -1,0 +1,234 @@
+namespace ergane.views
+
+// Report pages: the range filter, a project's report block and the dashboard. The filter is a
+// plain GET form; with htmx it swaps `#report` on change and pushes the URL, so every range is
+// a shareable link.
+
+/// The range filter. The date inputs show the current range; editing one switches the select
+/// to Custom (`static/app.js`).
+pub fn range_filter(action: str, r: ergane.domain.Range) -> html.Html {
+    let opts: Vec<(str, str, bool)> = []
+    for p in ergane.domain.presets() {
+        opts.push((ergane.domain.preset_key(p), ergane.domain.preset_label(p), p == r.preset))
+    }
+    let from = match r.first { .Some(d) => ergane.domain.format_date(d), .None => "" }
+    let to = match r.last { .Some(d) => ergane.domain.format_date(d), .None => "" }
+    html"""
+        <form method="get" action="$action" class="filters range" data-range-filter
+          hx-get="$action" hx-trigger="change" hx-target="#report" hx-select="#report" hx-swap="outerHTML" hx-push-url="true">
+        <label class="wide">Range <select name="range">${Options { items: opts }}</select></label>
+        <label>From <input type="date" name="from" value="$from"></label>
+        <label>To <input type="date" name="to" value="$to"></label>
+        <button type="submit" class="wide">Show</button>
+        </form>
+        """
+}
+
+priv fn money(amount: i64, currency: str) -> str {
+    ergane.domain.format_money(amount, currency)
+}
+
+/// Money lines (`12.00 USD · 5.00 EUR`), `—` when empty.
+priv fn money_list(list: Vec<ergane.domain.Money>) -> str {
+    if list.is_empty() { return "—" }
+    let parts: Vec<str> = []
+    for m in list { parts.push(money(m.amount, m.currency)) }
+    std.text.join(parts, " · ")
+}
+
+/// What a project earned in a range, as text: amount, `—`, or the fixed price marked as outside
+/// the range.
+pub fn earned_text(r: ergane.domain.ProjectReport) -> str {
+    let p = r.stat.project
+    if r.price_outside { return "${money(p.fixed_price ?? 0, p.currency)} (price not in range)" }
+    match r.earned {
+        .Some(m) => money(m, p.currency)
+        .None => "—"
+    }
+}
+
+/// A fixed project's overall rate: `33.33 USD/h`, or `—` before any time.
+pub fn rate_text(r: ergane.domain.ProjectReport) -> str {
+    match r.effective_rate {
+        .Some(m) => "${money(m, r.stat.project.currency)}/h"
+        .None => "—"
+    }
+}
+
+// --- Project report -----------------------------------------------------------------------------
+
+/// A project's report block for a range.
+pub struct ProjectReportView {
+    pub project_id: str
+    pub range: ergane.domain.Range
+    pub report: ergane.domain.ProjectReport
+    /// `/projects/{id}/entries` for the same days.
+    pub entries_url: str
+}
+
+priv fn task_table(r: ergane.domain.ProjectReport) -> html.Html {
+    let p = r.stat.project
+    let hourly = p.billing == "hourly"
+    let total = r.stat.tally.raw_ms
+    let rows: Vec<html.Html> = []
+    for t in r.stat.tasks {
+        let earned = if hourly {
+            let e = match t.tally.earnings() { .Some(m) => money(m, p.currency), .None => "—" }
+            html"<td class=\"num\">$e</td>"
+        } else { html.Html.empty() }
+        let avg = if t.tally.entries > 0 { t.tally.raw_ms / t.tally.entries } else { 0 }
+        rows.push(html"""
+            <tr><td>${t.title}</td>
+            <td class="num">${ergane.domain.format_duration(t.tally.raw_ms)}</td>
+            <td class="num">${ergane.domain.share_pct(t.tally.raw_ms, total)}%</td>
+            $earned
+            <td class="num">${ergane.domain.format_duration(avg)} <span class="muted">× ${t.tally.entries}</span></td></tr>
+            """)
+    }
+    if rows.is_empty() { return html"<p class=\"empty\">No time in this range.</p>" }
+    let earned_head = if hourly { html"<th class=\"num\">Earned</th>" } else { html.Html.empty() }
+    html"""
+        <div class="table-wrap">
+        <table class="report">
+        <thead><tr><th>Task</th><th class="num">Time</th><th class="num">Share</th>$earned_head<th class="num">Avg / entry</th></tr></thead>
+        <tbody>$rows</tbody>
+        </table>
+        </div>
+        """
+}
+
+/// The report block on a project page (`#report`, swapped by the filter).
+pub fn project_report(v: ProjectReportView) -> html.Html {
+    let r = v.report
+    let t = r.stat.tally
+    let p = r.stat.project
+    let earned = if p.billing == "fixed" {
+        let label = if r.price_outside { "Price" } else { "Earnings" }
+        let price = money(p.fixed_price ?? 0, p.currency)
+        let note = if r.price_outside { html" <span class=\"muted\">not in range</span>" } else { html.Html.empty() }
+        html"<span>$label <strong>$price</strong>$note</span><span>Effective rate <strong>${rate_text(r)}</strong></span>"
+    } else {
+        let amount = match t.earnings() { .Some(m) => money(m, p.currency), .None => "—" }
+        let unrated = if t.unrated > 0 && t.unrated < t.entries {
+            html" <span class=\"muted\">(${t.unrated} without a rate)</span>"
+        } else { html.Html.empty() }
+        html"<span>Earnings <strong>$amount</strong>$unrated</span>"
+    }
+    html"""
+        <section id="report" class="card summary">
+        ${range_filter("/projects/${v.project_id}", v.range)}
+        <h2 class="group">${ergane.domain.range_label(v.range)}</h2>
+        <p class="totals"><span>Tracked <strong>${ergane.domain.format_duration(t.raw_ms)}</strong></span><span>Billable <strong>${ergane.domain.format_duration(t.billable_ms)}</strong></span>$earned</p>
+        ${task_table(r)}
+        <p><a href="${v.entries_url}">Entries in this range →</a></p>
+        </section>
+        """
+}
+
+// --- Dashboard ----------------------------------------------------------------------------------
+
+pub struct DashboardView {
+    pub range: ergane.domain.Range
+    pub dashboard: ergane.domain.Dashboard
+    pub chart: ergane.domain.Chart
+}
+
+priv fn currency_cards(d: ergane.domain.Dashboard) -> html.Html {
+    let cards: Vec<html.Html> = []
+    for c in d.currencies {
+        let outside = if c.prices_outside > 0 {
+            let s = if c.prices_outside == 1 { "" } else { "s" }
+            html"<span class=\"muted small\">${c.prices_outside} fixed price$s not in range</span>"
+        } else { html.Html.empty() }
+        cards.push(html"""
+            <div class="card stat">
+            <span class="muted small">${c.currency}</span>
+            <strong>${money(c.earned, c.currency)}</strong>
+            <span>${ergane.domain.format_duration(c.tally.raw_ms)} <span class="muted">· billable ${ergane.domain.format_duration(c.tally.billable_ms)}</span></span>
+            $outside
+            </div>
+            """)
+    }
+    html"<div class=\"stats\">$cards</div>"
+}
+
+priv fn group_list(title: str, groups: Vec<ergane.domain.GroupStat>, colored: bool) -> html.Html {
+    let max: i64 = 0
+    for g in groups {
+        if g.tally.raw_ms > max { max = g.tally.raw_ms }
+    }
+    let rows: Vec<html.Html> = []
+    for g in groups {
+        let color: Option<str> = if colored { g.color.clone() } else { .Some("accent") }
+        let dot = if colored { color_swatch(g.color) } else { html.Html.empty() }
+        rows.push(html"""
+            <li class="group-row">
+            <span class="tag grow">$dot${g.name}</span>
+            <span class="dur">${ergane.domain.format_duration(g.tally.raw_ms)}</span>
+            ${hbar(g.tally.raw_ms, max, color)}
+            <span class="muted small">${money_list(g.earnings)}</span>
+            </li>
+            """)
+    }
+    html"""
+        <section>
+        <h2>$title</h2>
+        <ul class="list groups">$rows</ul>
+        </section>
+        """
+}
+
+priv fn project_rows(d: ergane.domain.Dashboard, r: ergane.domain.Range) -> html.Html {
+    let q = ergane.domain.range_query(r)
+    let rows: Vec<html.Html> = []
+    for pr in d.projects {
+        let p = pr.stat.project
+        let top: Vec<str> = []
+        for t in pr.stat.tasks {
+            if top.len() >= 3 { break }
+            top.push("${t.title} ${ergane.domain.format_duration(t.tally.raw_ms)}")
+        }
+        let rate = if p.billing == "fixed" { html" <span class=\"muted\">· ${rate_text(pr)}</span>" } else { html.Html.empty() }
+        rows.push(html"""
+            <li class="card project">
+            <a href="/projects/${p.id}?$q"><strong>${p.name}</strong></a>
+            <span class="totals"><span>${ergane.domain.format_duration(pr.stat.tally.raw_ms)}</span><span>${earned_text(pr)}$rate</span></span>
+            <span class="muted small">${std.text.join(top, " · ")}</span>
+            </li>
+            """)
+    }
+    html"""
+        <section>
+        <h2>By project</h2>
+        <ul class="list">$rows</ul>
+        </section>
+        """
+}
+
+/// `/dashboard`.
+pub fn dashboard_page(v: DashboardView, nav: NavUser) -> html.Html {
+    let d = v.dashboard
+    let content = if d.tally.entries == 0 {
+        html"<p class=\"empty\">Nothing tracked in this range.</p>"
+    } else {
+        html"""
+            <p class="totals"><span>Tracked <strong>${ergane.domain.format_duration(d.tally.raw_ms)}</strong></span><span>${d.tally.entries} entries</span></p>
+            ${currency_cards(d)}
+            <section><h2>Hours</h2>${hours_chart(v.chart)}</section>
+            ${group_list("By category", d.categories, true)}
+            ${group_list("By client", d.clients, false)}
+            ${project_rows(d, v.range)}
+            """
+    }
+    let body = html"""
+        <main>
+        <h1>Dashboard</h1>
+        <div id="report">
+        ${range_filter("/dashboard", v.range)}
+        <h2 class="group">${ergane.domain.range_label(v.range)}</h2>
+        $content
+        </div>
+        </main>
+        """
+    page("Dashboard", body, .Some(nav.clone()))
+}

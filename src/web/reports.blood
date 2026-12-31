@@ -1,0 +1,96 @@
+namespace ergane.web
+
+// Reports: the dashboard (`/dashboard`) and the ranged report block of a project page. Both run
+// inside the user's tenant scope, so they can only ever aggregate the caller's own file. Ranges
+// come from `?range=` (+ `from`/`to` for custom) in the user's zone and week start.
+
+const ROUTE_DASHBOARD: u32 = 90
+
+pub fn report_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/dashboard", ROUTE_DASHBOARD)?
+}
+
+pub fn is_report_route(id: u32) -> bool {
+    id == ROUTE_DASHBOARD
+}
+
+/// Answers a report route inside the tenant scope.
+pub fn report_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    match req.route_id {
+        ROUTE_DASHBOARD => dashboard_show(req, nav, now)?
+        _ => not_found()
+    }
+}
+
+/// The range the request asks for (`fallback` when it doesn't say).
+pub fn request_range(req: http.Request, ut: UserTime, fallback: ergane.domain.Preset, now: i64) -> ergane.domain.Range {
+    let q = query_pairs(req)
+    let range = http.Form.get_cloned(q, "range") ?? ""
+    let from = http.Form.get_cloned(q, "from") ?? ""
+    let to = http.Form.get_cloned(q, "to") ?? ""
+    ergane.domain.read_range(ut.tz, ut.week_start, range, from, to, fallback, now)
+}
+
+priv fn is_all_time(r: ergane.domain.Range) -> bool {
+    r.from_ms <= 0 && r.to_ms >= ergane.domain.END_OF_TIME_MS
+}
+
+priv fn has_fixed(stats: Vec<ergane.domain.ProjectStat>) -> bool {
+    for s in stats {
+        if s.project.billing == "fixed" { return true }
+    }
+    false
+}
+
+/// All-time stats of the fixed-price projects, for "does the range cover the whole project" and
+/// the overall effective rate. The range's own stats when it already is all time.
+priv fn fixed_lifetime(
+    r: ergane.domain.Range,
+    stats: Vec<ergane.domain.ProjectStat>,
+    projects: Vec<ergane.domain.ReportProject>,
+    now: i64,
+) -> Vec<ergane.domain.ProjectStat> needs { sql.Db } fails { sql.Error } {
+    if is_all_time(r) || !has_fixed(stats) { return stats.clone() }
+    ergane.domain.aggregate(projects, ergane.store.tenant.fixed_report_entries()?, now)
+}
+
+/// `GET /dashboard`: everything tracked in the range (this month by default).
+priv fn dashboard_show(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let ut = user_time()?
+    let range = request_range(req, ut, .Month, now)
+    let projects = ergane.store.tenant.report_projects()?
+    let entries = ergane.store.tenant.report_entries(range.from_ms, range.to_ms)?
+    let stats = ergane.domain.aggregate(projects, entries, now)
+    let lifetime = fixed_lifetime(range, stats, projects, now)?
+    let d = ergane.domain.dashboard(ergane.domain.project_reports(stats, lifetime, range))
+    let chart = ergane.domain.chart(ut.tz, ut.week_start, range, projects, entries, now)
+    page_response(200, ergane.views.dashboard_page(ergane.views.DashboardView { range, dashboard: d, chart }, nav))
+}
+
+/// A project's report block for `range`.
+pub fn project_report_view(project_id: str, range: ergane.domain.Range, now: i64) -> Option<ergane.views.ProjectReportView> needs { sql.Db } fails { sql.Error } {
+    let .Some(p) = ergane.store.tenant.report_project(project_id)? else { return .None }
+    let ps: Vec<ergane.domain.ReportProject> = [p.clone()]
+    let stats = ergane.domain.aggregate(ps, ergane.store.tenant.project_report_entries(project_id, range.from_ms, range.to_ms)?, now)
+    let lifetime: Vec<ergane.domain.ProjectStat> = if p.billing == "fixed" && !is_all_time(range) {
+        ergane.domain.aggregate(ps, ergane.store.tenant.project_report_entries(project_id, 0, ergane.domain.END_OF_TIME_MS)?, now)
+    } else { stats.clone() }
+    // No time in the range: an empty stat, so the block still shows zeros and the price.
+    let stat: ergane.domain.ProjectStat = stats.get_cloned(0) ?? ergane.domain.ProjectStat {
+        project: p.clone(),
+        tally: ergane.domain.Tally.zero(),
+        first_at: std.i64.MAX,
+        last_at: std.i64.MIN,
+        tasks: [],
+    }
+    let one: Vec<ergane.domain.ProjectStat> = [stat]
+    let .Some(report) = ergane.domain.project_reports(one, lifetime, range).get_cloned(0) else { return .None }
+    let from = match range.first { .Some(d) => ergane.domain.format_date(d), .None => "" }
+    let to = match range.last { .Some(d) => ergane.domain.format_date(d), .None => "" }
+    .Some(ergane.views.ProjectReportView {
+        project_id: project_id.clone(),
+        range,
+        report,
+        entries_url: "/projects/$project_id/entries?from=$from&to=$to",
+    })
+}

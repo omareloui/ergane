@@ -478,36 +478,6 @@ pub fn project_entries_page(v: ProjectEntriesView, nav: NavUser) -> html.Html {
     page("Entries · ${v.project_name}", body, .Some(nav.clone()))
 }
 
-// --- Project summary --------------------------------------------------------------------------
-
-/// The totals card on a project page (all time).
-pub struct ProjectSummary {
-    pub total: str
-    pub billable: str
-    /// Hourly: what the entries earned. Fixed: the price.
-    pub earnings: Option<str>
-    /// Fixed: price / billable hours (`—` at 0 h).
-    pub effective_rate: Option<str>
-    pub entries_url: str
-}
-
-pub fn project_summary(s: ProjectSummary) -> html.Html {
-    let earnings = match s.earnings {
-        .Some(m) => html"<span>Earnings <strong>$m</strong></span>"
-        .None => html.Html.empty()
-    }
-    let rate = match s.effective_rate {
-        .Some(r) => html"<span>Effective rate <strong>$r</strong></span>"
-        .None => html.Html.empty()
-    }
-    html"""
-        <section class="card summary">
-        <p class="totals"><span>Tracked <strong>${s.total}</strong></span><span>Billable <strong>${s.billable}</strong></span>$earnings$rate</p>
-        <p><a href="${s.entries_url}">All entries →</a></p>
-        </section>
-        """
-}
-
 // --- Retro rate choice ------------------------------------------------------------------------
 
 /// Shown when a rate field changes (Alpine `rateChange`/`projectForm`): which existing entries

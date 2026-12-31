@@ -559,30 +559,6 @@ priv fn project_entries(req: http.Request, nav: ergane.views.NavUser, now: i64) 
     page_response(200, ergane.views.project_entries_page(view, nav))
 }
 
-/// The all-time totals card of a project page.
-pub fn project_summary(p: ergane.store.tenant.Project, now: i64) -> ergane.views.ProjectSummary needs { sql.Db } fails { sql.Error } {
-    let t = ergane.domain.sum_spans(ergane.store.tenant.project_spans(p.id, 0, END_OF_TIME)?, p.rounding_min, now)
-    let (earnings, effective): (Option<str>, Option<str>) = if p.billing == "fixed" {
-        let price = p.fixed_price ?? 0
-        let rate = if t.billable_ms <= 0 {
-            "—"
-        } else {
-            let per_hour = price * ergane.domain.MS_PER_HOUR / t.billable_ms
-            "${ergane.domain.format_money(per_hour, p.currency)}/h"
-        }
-        (.Some(ergane.domain.format_money(price, p.currency)), .Some(rate))
-    } else {
-        (.Some(match t.earnings { .Some(m) => ergane.domain.format_money(m, p.currency), .None => "—" }), .None)
-    }
-    ergane.views.ProjectSummary {
-        total: ergane.domain.format_duration(t.raw_ms),
-        billable: ergane.domain.format_duration(t.billable_ms),
-        earnings,
-        effective_rate: effective,
-        entries_url: "/projects/${p.id}/entries",
-    }
-}
-
 // --- Retro rate choice ------------------------------------------------------------------------
 
 /// The `apply` choice of a rate change: `None` = new entries only, else which existing entries.

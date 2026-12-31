@@ -1,0 +1,118 @@
+namespace ergane.store.tenant
+
+// What reports read: projects with their category/client, and live entries started in a range.
+// Plain joins only (bsqlite); aggregation happens in `ergane.domain.reports`. Range filters use
+// the `time_entries(started_at)` index. Runs on the tenant `sql.Db`.
+
+@derive(sql.Row, Eq, Show)
+priv struct ReportProjectRow {
+    id: str
+    name: str
+    billing: str
+    currency: str
+    rounding_min: i64
+    fixed_price: Option<i64>
+    category_id: Option<str>
+    category_name: Option<str>
+    category_color: Option<str>
+    client_id: Option<str>
+    client_name: Option<str>
+}
+
+const REPORT_PROJECT_SELECT: str = """
+    SELECT p.id AS id, p.name AS name, p.billing AS billing, p.currency AS currency,
+      p.rounding_min AS rounding_min, p.fixed_price AS fixed_price,
+      p.category_id AS category_id, g.name AS category_name, g.color AS category_color,
+      p.client_id AS client_id, c.name AS client_name
+    FROM projects p
+    LEFT JOIN categories g ON g.id = p.category_id
+    LEFT JOIN clients c ON c.id = p.client_id
+    """
+
+priv fn to_report_projects(rows: Vec<ReportProjectRow>) -> Vec<ergane.domain.ReportProject> {
+    let out: Vec<ergane.domain.ReportProject> = []
+    for r in rows {
+        out.push(ergane.domain.ReportProject {
+            id: r.id.clone(),
+            name: r.name.clone(),
+            billing: r.billing.clone(),
+            currency: r.currency.clone(),
+            rounding_min: r.rounding_min,
+            fixed_price: r.fixed_price,
+            category_id: r.category_id.clone(),
+            category_name: r.category_name.clone(),
+            category_color: r.category_color.clone(),
+            client_id: r.client_id.clone(),
+            client_name: r.client_name.clone(),
+        })
+    }
+    out
+}
+
+/// Every project (archived ones too: their time still counts), by name.
+pub fn report_projects() -> Vec<ergane.domain.ReportProject> needs { sql.Db } fails { sql.Error } {
+    to_report_projects(sql"${sql.frag(REPORT_PROJECT_SELECT)} ORDER BY p.name COLLATE NOCASE, p.rowid".query_as<ReportProjectRow>()?)
+}
+
+/// One project for its own report.
+pub fn report_project(id: str) -> Option<ergane.domain.ReportProject> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"${sql.frag(REPORT_PROJECT_SELECT)} WHERE p.id = $id".query_as<ReportProjectRow>()?
+    to_report_projects(rows).get_cloned(0)
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct ReportEntryRow {
+    project_id: str
+    task_id: str
+    task_title: str
+    started_at: i64
+    ended_at: Option<i64>
+    rate: Option<i64>
+}
+
+const REPORT_ENTRY_SELECT: str = """
+    SELECT t.project_id AS project_id, e.task_id AS task_id, t.title AS task_title,
+      e.started_at AS started_at, e.ended_at AS ended_at, e.rate AS rate
+    FROM time_entries e
+    JOIN tasks t ON t.id = e.task_id
+    """
+
+priv fn to_report_entries(rows: Vec<ReportEntryRow>) -> Vec<ergane.domain.ReportEntry> {
+    let out: Vec<ergane.domain.ReportEntry> = Vec.with_capacity(rows.len())
+    for r in rows {
+        out.push(ergane.domain.ReportEntry {
+            project_id: r.project_id.clone(),
+            task_id: r.task_id.clone(),
+            task_title: r.task_title.clone(),
+            started_at: r.started_at,
+            ended_at: r.ended_at,
+            rate: r.rate,
+        })
+    }
+    out
+}
+
+/// Live entries of every project that started in `[from, to)`.
+pub fn report_entries(from: i64, to: i64) -> Vec<ergane.domain.ReportEntry> needs { sql.Db } fails { sql.Error } {
+    to_report_entries(sql"""
+        ${sql.frag(REPORT_ENTRY_SELECT)}
+        WHERE e.deleted_at IS NULL AND e.started_at >= $from AND e.started_at < $to
+        """.query_as<ReportEntryRow>()?)
+}
+
+/// Live entries of one project that started in `[from, to)`.
+pub fn project_report_entries(project_id: str, from: i64, to: i64) -> Vec<ergane.domain.ReportEntry> needs { sql.Db } fails { sql.Error } {
+    to_report_entries(sql"""
+        ${sql.frag(REPORT_ENTRY_SELECT)}
+        WHERE t.project_id = $project_id AND e.deleted_at IS NULL AND e.started_at >= $from AND e.started_at < $to
+        """.query_as<ReportEntryRow>()?)
+}
+
+/// Every live entry of the fixed-price projects (their first/last entry and overall rate).
+pub fn fixed_report_entries() -> Vec<ergane.domain.ReportEntry> needs { sql.Db } fails { sql.Error } {
+    to_report_entries(sql"""
+        ${sql.frag(REPORT_ENTRY_SELECT)}
+        JOIN projects p ON p.id = t.project_id
+        WHERE p.billing = 'fixed' AND e.deleted_at IS NULL
+        """.query_as<ReportEntryRow>()?)
+}

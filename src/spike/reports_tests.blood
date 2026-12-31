@@ -1,0 +1,120 @@
+namespace ergane.spike
+
+// Phase 6 spike: report cost on a big tenant. Seeds 50k entries (20 projects × 10 tasks, three
+// years, some fixed-price, some EUR) and times one report "request": tenant open (trusted) +
+// zone load + queries + aggregation + chart + HTML render + close. Target < 200 ms.
+// Tagged `spike`: `scripts/blood test --release --tag spike --show-output src/spike/reports_tests.blood`.
+// Results: .plans/notes/phase-6-reports.md.
+
+priv const R_ENTRIES: i64 = 50_000
+priv const R_ROUNDS: u64 = 20
+/// 2024-01-01T00:00:00Z
+priv const R_START: i64 = 1_704_067_200_000
+/// About three years of entries, 50k of them.
+priv const R_STEP: i64 = 1_900_000
+
+priv fn r_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, busy_ms: 2_000) } {
+        let _ = ergane.store.migrate_tenant()?
+        let _ = sql"INSERT INTO profile(id, email, name, tz, created_at, updated_at) VALUES(1, ${"a@x"}, ${"A"}, ${"Africa/Cairo"}, 0, 0)".exec()?
+        let _ = sql"INSERT INTO categories(id, name, color, created_at) VALUES(${"c0"}, ${"Software"}, ${"blue"}, 0), (${"c1"}, ${"Leather"}, ${"amber"}, 0)".exec()?
+        let _ = sql"INSERT INTO clients(id, name, created_at) VALUES(${"k0"}, ${"Acme"}, 0)".exec()?
+        sql.tx_write { mut tx: sql.Tx =>
+            for p in 0..20i64 {
+                let pid = "p$p"
+                let fixed = p % 5 == 4
+                let billing = if fixed { "fixed" } else { "hourly" }
+                let currency = if p % 3 == 0 { "EUR" } else { "USD" }
+                let rate: Option<i64> = if fixed { .None } else { .Some(5000) }
+                let price: Option<i64> = if fixed { .Some(100_000) } else { .None }
+                let cat = "c${p % 2}"
+                let _ = tx.exec(sql"INSERT INTO projects(id, client_id, category_id, name, billing, currency, hourly_rate, fixed_price, rounding_min, created_at) VALUES($pid, ${"k0"}, $cat, ${"Project $p"}, $billing, $currency, $rate, $price, 15, 0)")?
+                for t in 0..10i64 {
+                    let tid = "p${p}t$t"
+                    let _ = tx.exec(sql"INSERT INTO tasks(id, project_id, title, created_at, updated_at) VALUES($tid, $pid, ${"Task $t"}, 0, 0)")?
+                }
+            }
+            for i in 0..R_ENTRIES {
+                let id = "e$i"
+                let p = i % 20
+                let tid = "p${p}t${i / 20 % 10}"
+                let start = R_START + i * R_STEP
+                let end = start + 1_500_000
+                let rate: Option<i64> = if p % 5 == 4 { .None } else { .Some(5000) }
+                let _ = tx.exec(sql"INSERT INTO time_entries(id, task_id, started_at, ended_at, source, rate, created_at, updated_at) VALUES($id, $tid, $start, $end, ${"timer"}, $rate, $start, $start)")?
+            }
+        }?
+    }
+}
+
+priv fn r_nav() -> ergane.views.NavUser {
+    ergane.views.NavUser { name: "A", avatar_url: .None, csrf: "x", timer: .None, bar: true }
+}
+
+/// One dashboard request for `preset`; returns the page size (so nothing is optimised away).
+priv fn r_dashboard(path: str, preset: ergane.domain.Preset, now: i64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, trusted: true, busy_ms: 2_000) } {
+        let s = ergane.store.tenant.get_settings()? ?? fail sql.Error.Connection
+        let tz = ergane.web.load_zone(s.tz)
+        let range = ergane.domain.preset_range(tz, s.week_start, preset, now)
+        let projects = ergane.store.tenant.report_projects()?
+        let entries = ergane.store.tenant.report_entries(range.from_ms, range.to_ms)?
+        let stats = ergane.domain.aggregate(projects, entries, now)
+        let lifetime = if preset == .All { stats.clone() } else {
+            ergane.domain.aggregate(projects, ergane.store.tenant.fixed_report_entries()?, now)
+        }
+        let d = ergane.domain.dashboard(ergane.domain.project_reports(stats, lifetime, range))
+        let chart = ergane.domain.chart(tz, s.week_start, range, projects, entries, now)
+        let page = ergane.views.dashboard_page(ergane.views.DashboardView { range, dashboard: d, chart }, r_nav())
+        page.as_str().len()
+    }
+}
+
+/// One project page report (all time) for project `p0`.
+priv fn r_project(path: str, now: i64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, trusted: true, busy_ms: 2_000) } {
+        let v = ergane.web.project_report_view("p0", ergane.domain.all_time(), now)? ?? fail sql.Error.Connection
+        ergane.views.project_report(v).as_str().len()
+    }
+}
+
+priv fn r_report(label: str, times: Vec<u64>) needs { std.sys.Stdio } {
+    let sorted = times.clone()
+    sorted.sort()
+    let n = sorted.len()
+    let p50 = sorted.get_cloned(n / 2) ?? 0
+    let max = sorted.get_cloned(n - 1) ?? 0
+    std.sys.Stdio.eprintln("reports $label: p50=${p50 / 1_000_000}ms max=${max / 1_000_000}ms")
+    assert max < 200_000_000
+}
+
+@tag("spike")
+@timeout(ms: 900_000)
+test "reports on a 50k-entry tenant stay under 200 ms" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ergane-spike")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "tenant.db")
+        let t0 = std.sys.Clock.now()
+        r_seed(path)?
+        std.sys.Stdio.eprintln("reports seed: ${(std.sys.Clock.now() - t0) / 1_000_000}ms")
+        let now = R_START + R_ENTRIES * R_STEP
+        let presets: Vec<(str, ergane.domain.Preset)> = [("month", .Month), ("year", .Year), ("all", .All)]
+        for (label, p) in presets {
+            let times: Vec<u64> = []
+            for _ in 0..R_ROUNDS {
+                let a = std.sys.Clock.now()
+                assert r_dashboard(path, p, now)? > 0
+                times.push(std.sys.Clock.now() - a)
+            }
+            r_report("dashboard $label", times)
+        }
+        let times: Vec<u64> = []
+        for _ in 0..R_ROUNDS {
+            let a = std.sys.Clock.now()
+            assert r_project(path, now)? > 0
+            times.push(std.sys.Clock.now() - a)
+        }
+        r_report("project all-time", times)
+    }
+}

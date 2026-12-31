@@ -1,0 +1,162 @@
+namespace ergane.web
+
+// Route-level tests for reports: the dashboard and a project's ranged report. Helpers live in
+// `app_tests.blood`, `domain_tests.blood` and `tracking_tests.blood` (`website`, `to_day0`).
+
+priv fn manual(s: str, csrf: str, task: str, date: str, start: str, end: str) needs { http.App } {
+    let r = post_as("/entries/new", s, csrf, "task_id=$task&date=$date&start=$start&end=$end&duration=&note=")
+    assert r.status == 303
+}
+
+/// A project with one task; returns (project, task).
+priv fn one_task_project(s: str, csrf: str, body: str, task: str) -> (str, str) needs { http.App } fails { std.NotFound } {
+    let p = new_project(s, csrf, body)?
+    assert post_as("/projects/$p/tasks", s, csrf, "title=$task&rate_override=").status == 303
+    (p, first_task_id(s, p)?)
+}
+
+/// Website (hourly USD 25, 15-min rounding), Shop (hourly EUR 40, Leather), Wallet (fixed EUR
+/// 300, Leather) with entries in January, February (last month) and March (this month); today is
+/// Monday 2026-03-30 in UTC (call `to_day0` before signing in). Returns (website, wallet).
+priv fn seed_reports(s: str, csrf: str) -> (str, str) needs { http.App } fails { std.NotFound } {
+    let leather = new_category(s, csrf, "Leather", "amber")?
+    let (website, design, build) = website(s, csrf)?
+    let (_, shop_task) = one_task_project(s, csrf, "name=Shop&client_id=&category_id=$leather&billing=hourly&currency=EUR&hourly_rate=40&fixed_price=&rounding_min=0&notes=", "Listing")?
+    let (wallet, stitch) = one_task_project(s, csrf, "name=Wallet&client_id=&category_id=$leather&billing=fixed&currency=EUR&hourly_rate=&fixed_price=300&rounding_min=0&notes=", "Stitch")?
+    manual(s, csrf, design, "2026-01-15", "10:00", "12:00")
+    manual(s, csrf, design, "2026-02-10", "10:00", "11:00")
+    manual(s, csrf, build, "2026-02-20", "09:00", "09:50")
+    manual(s, csrf, shop_task, "2026-02-11", "10:00", "12:30")
+    manual(s, csrf, stitch, "2026-02-05", "09:00", "11:00")
+    manual(s, csrf, design, "2026-03-02", "14:00", "15:00")
+    manual(s, csrf, stitch, "2026-03-10", "09:00", "10:00")
+    // A deleted February entry never counts.
+    manual(s, csrf, design, "2026-02-25", "10:00", "13:00")
+    let feb = body_text(get_as("/projects/$website/entries?from=2026-02-25&to=2026-02-25", s))
+    let gone = id_after(feb, "id=\"entry-")?
+    assert delete_as("/entries/$gone", s, csrf).status == 200
+    (website, wallet)
+}
+
+test "dashboard: last month matches a manual sum, money per currency" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let _ = seed_reports(s, csrf)?
+        let d = body_text(get_as("/dashboard?range=last_month", s))
+        assert d.contains("1 Feb 2026 – 28 Feb 2026")
+        // 1h + 50m + 2h30m + 2h = 6h 20m; the deleted 3h are not there.
+        assert d.contains("Tracked <strong>6h 20m</strong>")
+        assert d.contains("<span>4 entries</span>")
+        // USD: Website 1h + 50m (billable 2h) at 25 = 50.00. EUR: Shop 2h30m at 40 = 100.00; the
+        // Wallet price isn't counted (its March entry is outside February).
+        assert d.contains("<strong>50.00 USD</strong>")
+        assert d.contains("<strong>100.00 EUR</strong>")
+        assert d.contains("1 fixed price not in range")
+        assert !d.contains("150.00") && !d.contains("400.00 EUR")
+        assert d.contains("300.00 EUR (price not in range)")
+        // Categories and the chart: 28 day bars, Leather in its color.
+        assert d.contains("By category") && d.contains("Leather") && d.contains("No category")
+        assert d.contains("<svg") && d.contains("Hours per day, 6h 20m in all")
+        assert d.contains("class=\"f-amber\"")
+        assert d.contains("<title>Tue 10 Feb 2026: 1h 00m</title>")
+        assert d.split("<g class=\"bar\">").len() == 29
+
+        // This month (the default): March's 2 entries; the Wallet's 3 hours aren't all in March.
+        let m = body_text(get_as("/dashboard", s))
+        assert m.contains("<option value=\"month\" selected>")
+        assert m.contains("Tracked <strong>2h 00m</strong>")
+        // All time: the Wallet price counts and its rate is 300 / 3 h.
+        let all = body_text(get_as("/dashboard?range=all", s))
+        assert all.contains("Tracked <strong>10h 20m</strong>")
+        assert all.contains("<strong>400.00 EUR</strong>")
+        assert all.contains("100.00 EUR/h")
+        assert !all.contains("not in range")
+        // A custom range covering both Wallet entries counts its price too.
+        let custom = body_text(get_as("/dashboard?range=custom&from=2026-02-01&to=2026-03-15", s))
+        assert custom.contains("<option value=\"custom\" selected>")
+        assert custom.contains("<strong>400.00 EUR</strong>")
+        // Junk ranges fall back to this month instead of failing.
+        assert get_as("/dashboard?range=../../x&from=2026-99-99", s).status == 200
+        // htmx swaps the report block.
+        let hx = http.call(.Get, "/dashboard?range=year", "Cookie: $SESSION_COOKIE=$s\r\nHX-Request: true")
+        assert hx.status == 200 && body_text(hx).contains("id=\"report\"")
+    }
+}
+
+test "project report: range, per-task table, fixed price in and out of range" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (website, wallet) = seed_reports(s, csrf)?
+        // All time by default.
+        let p = body_text(get_as("/projects/$website", s))
+        assert p.contains("<option value=\"all\" selected>")
+        assert p.contains("Tracked <strong>4h 50m</strong>")
+        // Last month: Design 1h (55%), Build 50m (45%); billable 2h at 25.
+        let feb = body_text(get_as("/projects/$website?range=last_month", s))
+        assert feb.contains("Tracked <strong>1h 50m</strong>")
+        assert feb.contains("Billable <strong>2h 00m</strong>")
+        assert feb.contains("Earnings <strong>50.00 USD</strong>")
+        assert feb.contains("<td>Design</td>") && feb.contains("55%") && feb.contains("45%")
+        assert feb.contains("/projects/$website/entries?from=2026-02-01&amp;to=2026-02-28")
+        // A range with nothing in it.
+        let empty = body_text(get_as("/projects/$website?range=custom&from=2025-01-01&to=2025-01-31", s))
+        assert empty.contains("Tracked <strong>0m</strong>") && empty.contains("No time in this range.")
+
+        let w = body_text(get_as("/projects/$wallet", s))
+        assert w.contains("Earnings <strong>300.00 EUR</strong>")
+        assert w.contains("Effective rate <strong>100.00 EUR/h</strong>")
+        let wf = body_text(get_as("/projects/$wallet?range=last_month", s))
+        assert wf.contains("Tracked <strong>2h 00m</strong>")
+        assert wf.contains("Price <strong>300.00 EUR</strong> <span class=\"muted\">not in range</span>")
+        assert wf.contains("Effective rate <strong>100.00 EUR/h</strong>")
+    }
+}
+
+test "a running entry counts up to now" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (p, design, _) = website(s, csrf)?
+        assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
+        advance_min(40)
+        let d = body_text(get_as("/dashboard?range=week", s))
+        assert d.contains("Tracked <strong>40m</strong>")
+        // Billable rounds up to 45 min: 18.75 USD.
+        assert d.contains("<strong>18.75 USD</strong>")
+        advance_min(20)
+        assert body_text(get_as("/projects/$p?range=week", s)).contains("Tracked <strong>1h 00m</strong>")
+    }
+}
+
+test "cross-tenant: reports only aggregate the caller's own data" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let a = sign_in("sub-a", "a@x.com")?
+        let csrf_a = csrf_of(a)?
+        let (website, wallet) = seed_reports(a, csrf_a)?
+        let b = sign_in("sub-b", "b@x.com")?
+        let csrf_b = csrf_of(b)?
+        let (_, mine) = one_task_project(b, csrf_b, "name=Mine&client_id=&category_id=&billing=hourly&currency=GBP&hourly_rate=10&fixed_price=&rounding_min=0&notes=", "Solo")?
+        manual(b, csrf_b, mine, "2026-02-12", "10:00", "11:00")
+
+        let db = body_text(get_as("/dashboard?range=all", b))
+        assert db.contains("Tracked <strong>1h 00m</strong>")
+        assert db.contains("<strong>10.00 GBP</strong>")
+        assert !db.contains("Website") && !db.contains("Wallet") && !db.contains("USD") && !db.contains("EUR")
+        // A's projects (with any range) don't exist for B.
+        assert get_as("/projects/$website?range=all", b).status == 404
+        assert get_as("/projects/$wallet?range=last_month", b).status == 404
+        // And A's numbers are unchanged by B.
+        let da = body_text(get_as("/dashboard?range=all", a))
+        assert da.contains("Tracked <strong>10h 20m</strong>") && !da.contains("GBP")
+    }
+}

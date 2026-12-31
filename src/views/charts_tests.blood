@@ -1,0 +1,46 @@
+namespace ergane.views
+
+priv fn chart_of(n: i64, names: Vec<str>) -> ergane.domain.Chart {
+    let d0 = ergane.domain.parse_date_input("2026-03-30") ?? std.time.civil_from_days(0)
+    let bars: Vec<ergane.domain.ChartBar> = []
+    for i in 0..n {
+        let d = ergane.domain.add_days(d0, i)
+        let v = (i % 3) * 3_600_000
+        bars.push(ergane.domain.ChartBar { first: d, label: "L$i", title: ergane.domain.format_day(d), values: [v, 1_800_000], total: v + 1_800_000 })
+    }
+    let series: Vec<ergane.domain.ChartSeries> = []
+    let colors: Vec<Option<str>> = [.Some("teal"), .None]
+    let k: u64 = 0
+    for name in names {
+        series.push(ergane.domain.ChartSeries { key: "k$k", name: name.clone(), color: colors.get_cloned(k) ?? .None, raw_ms: 1 })
+        k = k + 1
+    }
+    ergane.domain.Chart { unit: .Day, series, bars }
+}
+
+test "hours chart: SVG with titles, values, labels, legend and a table" {
+    let c = chart_of(7, ["<b>Soft & ware</b>", "No category"])
+    let out = hours_chart(c).as_str()
+    assert out.contains("<svg viewBox=\"0 0 640 210\" class=\"bars\" role=\"img\"")
+    assert out.contains("<title>Hours per day, 9h 30m in all</title>")
+    assert out.contains("<title>Mon 30 Mar 2026: 30m</title>")
+    assert out.contains("class=\"f-teal\"") && out.contains("class=\"f-none\"")
+    // Values next to bars (7 bars: all labelled), and the axis labels.
+    assert out.contains(">1.5h</text>") && out.contains(">L6</text>")
+    // Names are escaped, in the legend and nowhere raw.
+    assert out.contains("&lt;b&gt;Soft &amp; ware&lt;/b&gt;") && !out.contains("<b>Soft")
+    assert out.contains("<table class=\"report\">")
+    // Many bars: values dropped, every n-th label kept.
+    let wide = hours_chart(chart_of(60, ["A", "B"])).as_str()
+    assert !wide.contains("class=\"val\"")
+    assert wide.contains(">L0</text>") && wide.contains(">L4</text>") && !wide.contains(">L1</text>")
+}
+
+test "hbar and short hours" {
+    let h = hbar(1, 4, .Some("amber")).as_str()
+    assert h.contains("width=\"250\"") && h.contains("class=\"f-amber\"") && h.contains("aria-hidden=\"true\"")
+    assert !hbar(0, 4, .Some("amber")).as_str().contains("f-amber")
+    assert hbar(5, 5, .Some("nope")).as_str().contains("class=\"f-none\"")
+    assert hbar(5, 5, .Some("accent")).as_str().contains("class=\"f-accent\"")
+    assert short_hours(0) == "0h" && short_hours(5_400_000) == "1.5h" && short_hours(3_600_000) == "1h"
+}

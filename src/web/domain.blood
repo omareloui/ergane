@@ -532,8 +532,8 @@ priv fn project_archive(req: http.Request, at: Option<i64>) -> http.Response nee
     see_other("/projects/$id")
 }
 
-/// The full project page, with `error` shown in the tasks section.
-priv fn project_page_response(status: u16, p: ergane.store.tenant.Project, error: Option<str>, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+/// The full project page, with `error` shown in the tasks section and the report for `range`.
+priv fn project_page_response(status: u16, p: ergane.store.tenant.Project, error: Option<str>, nav: ergane.views.NavUser, range: ergane.domain.Range, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
     let client_name: Option<str> = .None
     if p.client_id is .Some(cid) {
         if ergane.store.tenant.get_client(cid)? is .Some(c) { client_name = .Some(c.name.clone()) }
@@ -543,14 +543,19 @@ priv fn project_page_response(status: u16, p: ergane.store.tenant.Project, error
     let tasks = ergane.store.tenant.list_tasks(p.id)?
     let section = ergane.views.tasks_section(p, tasks, error, nav.csrf)
     let view = ergane.views.ProjectView { project: p.clone(), client_name, category }
-    let summary = ergane.views.project_summary(project_summary(p, now)?)
+    let summary = match project_report_view(p.id, range, now)? {
+        .Some(v) => ergane.views.project_report(v)
+        .None => html.Html.empty()
+    }
     page_response(status, ergane.views.project_page(view, summary, section, nav))
 }
 
-priv fn project_show(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+/// `GET /projects/{id}`: the project with its report for `?range=` (all time by default).
+priv fn project_show(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let .Some(id) = path_id(req) else { return not_found() }
     let .Some(p) = ergane.store.tenant.get_project(id)? else { return not_found() }
-    project_page_response(200, p, .None, nav, now)?
+    let range = request_range(req, user_time()?, .All, now)
+    project_page_response(200, p, .None, nav, range, now)?
 }
 
 // --- Tasks ------------------------------------------------------------------------------------
@@ -562,7 +567,7 @@ priv fn tasks_response(req: http.Request, p: ergane.store.tenant.Project, error:
         let tasks = ergane.store.tenant.list_tasks(p.id)?
         return page_response(200, ergane.views.tasks_section(p, tasks, error, nav.csrf))
     }
-    if error.is_some() { return project_page_response(400, p, error, nav, now)? }
+    if error.is_some() { return project_page_response(400, p, error, nav, ergane.domain.all_time(), now)? }
     see_other("/projects/${p.id}")
 }
 

@@ -1,0 +1,181 @@
+namespace ergane.views
+
+// Plain SVG charts rendered on the server (no chart library). The html package refuses `Html`
+// holes inside `<svg>`, so the SVG itself is written with its `Buffer`. Colors are CSS classes
+// (`.f-<palette key>`): the CSP forbids inline styles. Each chart has a `<title>`, per-bar
+// `<title>`s, values next to the bars and a table with the same numbers.
+
+/// SVG user units of the hours chart.
+const CHART_W: i64 = 640
+const CHART_H: i64 = 210
+const PLOT_TOP: i64 = 18
+const PLOT_BASE: i64 = 180
+const LABEL_Y: i64 = 198
+/// Most axis labels drawn; more bars label every n-th one.
+const MAX_LABELS: i64 = 16
+
+/// The fill class for a category palette key (unknown or none: muted).
+pub fn fill_class(color: Option<str>) -> str {
+    match color {
+        .Some(c) => if c == "accent" { "f-accent" } else if ergane.domain.is_category_color(c) { "f-$c" } else { "f-none" }
+        .None => "f-none"
+    }
+}
+
+/// A swatch for a series/group color (`None`: muted).
+pub fn color_swatch(color: Option<str>) -> html.Html {
+    match color {
+        .Some(c) => if ergane.domain.is_category_color(c) { swatch(c) } else { swatch("none") }
+        .None => swatch("none")
+    }
+}
+
+/// `n / 10` with one decimal (`123` -> `12.3`): SVG coordinates in tenths of a unit.
+priv fn tenths(n: i64) -> str {
+    let out: str = ""
+    let v = if n < 0 { 0 } else { n }
+    std.text.push_i64(mut out, v / 10)
+    out.push(".")
+    std.text.push_i64(mut out, v % 10)
+    out
+}
+
+/// Hours with one decimal for chart labels: `3.5h`, `0h`.
+pub fn short_hours(ms: i64) -> str {
+    let tenth_hours = if ms <= 0 { 0 } else { (ms + ergane.domain.MS_PER_HOUR / 20) / (ergane.domain.MS_PER_HOUR / 10) }
+    let out: str = ""
+    std.text.push_i64(mut out, tenth_hours / 10)
+    if tenth_hours % 10 != 0 {
+        out.push(".")
+        std.text.push_i64(mut out, tenth_hours % 10)
+    }
+    out.push("h")
+    out
+}
+
+priv fn unit_word(u: ergane.domain.ChartUnit) -> str {
+    match u {
+        .Day => "day"
+        .Week => "week"
+        .Month => "month"
+        .Year => "year"
+    }
+}
+
+/// `height` scaled to `max` over the plot height, in tenths of a unit.
+priv fn scaled(v: i64, max: i64) -> i64 {
+    if max <= 0 || v <= 0 { return 0 }
+    let plot = (PLOT_BASE - PLOT_TOP) * 10
+    // v ≤ max, and max fits ms of centuries: v * 1600 stays far below i64::MAX.
+    let n: Option<i64> = try v.checked_mul(plot)
+    match n {
+        .Some(x) => x / max
+        .None => plot
+    }
+}
+
+/// The SVG of the stacked hours chart.
+priv fn chart_svg(c: ergane.domain.Chart, summary: str) -> html.Html {
+    let n = c.bars.len().to_i64()
+    let max: i64 = 0
+    for b in c.bars {
+        if b.total > max { max = b.total }
+    }
+    let slot = if n > 0 { CHART_W * 10 / n } else { CHART_W * 10 }
+    let gap = if slot >= 40 { slot / 5 } else { 0 }
+    let every = if n > MAX_LABELS { (n + MAX_LABELS - 1) / MAX_LABELS } else { 1 }
+    let show_values = n <= MAX_LABELS
+    let colors: Vec<str> = []
+    for s in c.series { colors.push(fill_class(s.color)) }
+    let buf = html.Buffer.new()
+    let view_box = "0 0 $CHART_W $CHART_H"
+    buf.element_with("svg", { t =>
+        t.attr("viewBox", view_box)
+        t.attr("class", "bars")
+        t.attr("role", "img")
+        t.attr("aria-label", summary)
+    }) { s =>
+        s.element("title", [], summary)
+        let base = tenths(PLOT_BASE * 10)
+        s.element("line", [("x1", "0"), ("x2", tenths(CHART_W * 10)), ("y1", base.clone()), ("y2", base), ("class", "axis")], "")
+        let i: i64 = 0
+        for b in c.bars {
+            let x = i * slot + gap / 2
+            let w = slot - gap
+            s.element_with("g", { t => t.attr("class", "bar") }) { g =>
+                g.element("title", [], "${b.title}: ${ergane.domain.format_duration(b.total)}")
+                let y = PLOT_BASE * 10
+                let k: u64 = 0
+                for v in b.values {
+                    let h = scaled(v, max)
+                    if h > 0 {
+                        y = y - h
+                        let cls = colors.get_cloned(k) ?? "f-none"
+                        g.element("rect", [("x", tenths(x)), ("y", tenths(y)), ("width", tenths(w)), ("height", tenths(h)), ("class", cls)], "")
+                    }
+                    k = k + 1
+                }
+                if show_values && b.total > 0 {
+                    g.element("text", [("x", tenths(x + w / 2)), ("y", tenths(y - 40)), ("class", "val")], short_hours(b.total))
+                }
+            }
+            if i % every == 0 {
+                s.element("text", [("x", tenths(x + w / 2)), ("y", tenths(LABEL_Y * 10)), ("class", "lbl")], b.label)
+            }
+            i = i + 1
+        }
+    }
+    buf.finish()
+}
+
+/// Hours per day (week/month/year for long ranges), stacked by category, with a legend and the
+/// same numbers as a table.
+pub fn hours_chart(c: ergane.domain.Chart) -> html.Html {
+    let total: i64 = 0
+    for b in c.bars { total = total + b.total }
+    let summary = "Hours per ${unit_word(c.unit)}, ${ergane.domain.format_duration(total)} in all"
+    let legend: Vec<html.Html> = []
+    for s in c.series {
+        legend.push(html"<span class=\"tag\">${color_swatch(s.color)}${s.name} <span class=\"muted\">${ergane.domain.format_duration(s.raw_ms)}</span></span>")
+    }
+    let rows: Vec<html.Html> = []
+    for b in c.bars {
+        if b.total > 0 { rows.push(html"<tr><td>${b.title}</td><td class=\"num\">${ergane.domain.format_duration(b.total)}</td></tr>") }
+    }
+    let table = if rows.is_empty() {
+        html.Html.empty()
+    } else {
+        html"""
+            <details><summary>As a table</summary>
+            <table class="report"><thead><tr><th>${unit_word(c.unit)}</th><th class="num">Time</th></tr></thead>
+            <tbody>$rows</tbody></table>
+            </details>
+            """
+    }
+    html"""
+        <figure class="chart">
+        ${chart_svg(c, summary)}
+        <figcaption class="legend">$legend</figcaption>
+        $table
+        </figure>
+        """
+}
+
+/// A horizontal bar `part / max` wide in a palette color (decorative: the value is printed next
+/// to it).
+pub fn hbar(part: i64, max: i64, color: Option<str>) -> html.Html {
+    let w: i64 = if max <= 0 || part <= 0 { 0 } else { ergane.domain.share_pct(part, max) * 10 }
+    let buf = html.Buffer.new()
+    buf.element_with("svg", { t =>
+        t.attr("viewBox", "0 0 1000 10")
+        t.attr("preserveAspectRatio", "none")
+        t.attr("class", "hbar")
+        t.attr("aria-hidden", "true")
+    }) { s =>
+        s.element("rect", [("x", "0"), ("y", "0"), ("width", "1000"), ("height", "10"), ("class", "track")], "")
+        if w > 0 {
+            s.element("rect", [("x", "0"), ("y", "0"), ("width", "$w"), ("height", "10"), ("class", fill_class(color))], "")
+        }
+    }
+    buf.finish()
+}

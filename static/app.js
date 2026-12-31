@@ -29,6 +29,21 @@ document.addEventListener("click", (ev) => {
   select.value = tz;
 });
 
+// Report filters: editing a date switches the range to Custom. Capture phase, so the select is
+// set before htmx (listening on the form) reads the values.
+document.addEventListener(
+  "change",
+  (ev) => {
+    const input = ev.target;
+    if (!(input instanceof HTMLInputElement) || input.type !== "date") return;
+    const form = input.closest("form[data-range-filter]");
+    if (!form) return;
+    const select = form.querySelector("select[name=range]");
+    if (select) select.value = "custom";
+  },
+  true,
+);
+
 // Service worker (push notifications; offline arrives later). Root scope via /sw.js.
 if ("serviceWorker" in navigator && document.body && document.body.hasAttribute("hx-headers")) {
   navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
