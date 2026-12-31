@@ -1,0 +1,337 @@
+namespace ergane.store.tenant
+
+// Pomodoro and countdown sessions, and the notification outbox (`push_pending`). Runs on the
+// tenant `sql.Db`.
+//
+// One active session (`ended_at IS NULL`) at most, and it shares the one-timer rule with plain
+// timers: starting anything ends the active session and stops the running entry in the same write
+// transaction. A session's work phase is a running entry (`source` = its kind); the scheduler
+// (`advance_due`) stops it when the phase ends and starts the next one after a break.
+//
+// Entry and notification ids derived from the session (`derived_id`) make `advance_due`
+// idempotent: replaying a phase change inserts nothing twice.
+
+/// The active session with its task, for the timer bar and the scheduler.
+@derive(sql.Row, Eq, Show)
+pub struct SessionRow {
+    pub id: str
+    pub task_id: str
+    pub task_title: str
+    pub project_id: str
+    pub project_name: str
+    pub kind: str
+    pub phase: str
+    pub cycle: i64
+    pub work_min: Option<i64>
+    pub short_break_min: Option<i64>
+    pub long_break_min: Option<i64>
+    pub cycles_before_long: Option<i64>
+    pub phase_started_at: i64
+    pub phase_ends_at: i64
+    pub push_sent_at: Option<i64>
+    pub ended_at: Option<i64>
+    pub created_at: i64
+}
+
+const SESSION_SELECT: str = """
+    SELECT s.id AS id, s.task_id AS task_id, t.title AS task_title, p.id AS project_id,
+      p.name AS project_name, s.kind AS kind, s.phase AS phase, s.cycle AS cycle,
+      s.work_min AS work_min, s.short_break_min AS short_break_min,
+      s.long_break_min AS long_break_min, s.cycles_before_long AS cycles_before_long,
+      s.phase_started_at AS phase_started_at, s.phase_ends_at AS phase_ends_at,
+      s.push_sent_at AS push_sent_at, s.ended_at AS ended_at, s.created_at AS created_at
+    FROM timer_sessions s
+    JOIN tasks t ON t.id = s.task_id
+    JOIN projects p ON p.id = t.project_id
+    """
+
+/// The session's kind (`Countdown` for anything unexpected: it ends once and stops).
+pub fn SessionRow.session_kind(r: SessionRow) -> ergane.domain.SessionKind {
+    ergane.domain.parse_session_kind(r.kind) ?? .Countdown
+}
+
+/// The pomodoro lengths it was started with.
+pub fn SessionRow.config(r: SessionRow) -> ergane.domain.PomoConfig {
+    ergane.domain.PomoConfig {
+        work_min: r.work_min ?? 25,
+        short_break_min: r.short_break_min ?? 5,
+        long_break_min: r.long_break_min ?? 15,
+        cycles_before_long: r.cycles_before_long ?? 4,
+    }.clamped()
+}
+
+/// Its current phase.
+pub fn SessionRow.state(r: SessionRow) -> ergane.domain.PhaseState {
+    ergane.domain.PhaseState {
+        phase: ergane.domain.parse_phase(r.phase) ?? .Done,
+        cycle: r.cycle,
+        started_at: r.phase_started_at,
+        ends_at: r.phase_ends_at,
+    }
+}
+
+/// The active session, if any.
+pub fn active_session() -> Option<SessionRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        ${sql.frag(SESSION_SELECT)}
+        WHERE s.ended_at IS NULL
+        ORDER BY s.created_at DESC, s.rowid DESC LIMIT 1
+        """.query_opt<SessionRow>()?
+}
+
+/// A session by id (active or not).
+priv fn get_session(id: str) -> Option<SessionRow> needs { sql.Db } fails { sql.Error } {
+    sql"${sql.frag(SESSION_SELECT)} WHERE s.id = $id".query_opt<SessionRow>()?
+}
+
+/// A stable 32-hex id for something that belongs to session `session_id` (an entry, a
+/// notification), so writing it twice is a no-op.
+pub fn derived_id(session_id: str, what: str, at: i64) -> str {
+    let h = std.crypto.sha256(std.bytes.of_str("$session_id/$what/$at"))
+    std.enc.hex_str(h.to_vec().slice(0, 16))
+}
+
+/// Ends every active session at `now` inside `tx`; how many.
+pub fn end_sessions_in(tx: sql.Tx, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.exec(sql"UPDATE timer_sessions SET ended_at = $now, phase = 'done' WHERE ended_at IS NULL")?
+}
+
+/// A session to start.
+@derive(Copy, Eq, Show)
+pub struct SessionStart {
+    pub kind: ergane.domain.SessionKind
+    pub config: ergane.domain.PomoConfig
+    /// Countdown length.
+    pub minutes: i64
+}
+
+/// The rate a new entry of `task_id` snapshots, inside `tx`.
+priv fn task_rate_in(tx: sql.Tx, task_id: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let info = tx.query_opt<TaskRateInfo>(sql"${sql.frag(TASK_RATE_SELECT)} WHERE t.id = $task_id")?
+    match info {
+        .Some(i) => i.rate()
+        .None => Option.None
+    }
+}
+
+/// Inserts a running entry for a session's work phase (ignored if it already exists).
+priv fn insert_phase_entry(tx: sql.Tx, session_id: str, task_id: str, kind: str, started_at: i64, ended_at: Option<i64>, rate: Option<i64>, now: i64) needs { sql.Db } fails { sql.Error } {
+    let id = derived_id(session_id, "work", started_at)
+    let _ = tx.exec(sql"""
+        INSERT OR IGNORE INTO time_entries(id, task_id, started_at, ended_at, source, rate, note, flagged, created_at, updated_at)
+        VALUES($id, $task_id, $started_at, $ended_at, $kind, $rate, NULL, 0, $now, $now)
+        """)?
+}
+
+/// Starts a pomodoro or countdown `id` on `task_id` at `now`: in one write transaction, ends the
+/// active session, stops the running entry (flagging it past `cap`), inserts the session and
+/// its first work phase's running entry.
+pub fn start_session(id: str, task_id: str, start: SessionStart, now: i64, cap: i64) -> StartResult needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> StartResult {
+        let .Some(info) = tx.query_opt<TaskRateInfo>(sql"${sql.frag(TASK_RATE_SELECT)} WHERE t.id = $task_id")? else {
+            return .Missing
+        }
+        if !info.trackable() { return .Archived }
+        let _ = end_sessions_in(tx, now)?
+        let _ = stop_running_in(tx, now, cap)?
+        let kind = start.kind.as_str()
+        let c = start.config.clamped()
+        let state = match start.kind {
+            .Pomodoro => ergane.domain.pomodoro_start(c, now)
+            .Countdown => ergane.domain.countdown_start(start.minutes, now)
+        }
+        let phase = state.phase.as_str()
+        let ends = state.ends_at
+        let (work, short, long, cycles): (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = match start.kind {
+            .Pomodoro => (.Some(c.work_min), .Some(c.short_break_min), .Some(c.long_break_min), .Some(c.cycles_before_long))
+            .Countdown => (.None, .None, .None, .None)
+        }
+        let _ = tx.exec(sql"""
+            INSERT INTO timer_sessions(id, task_id, kind, phase, cycle, work_min, short_break_min,
+              long_break_min, cycles_before_long, phase_started_at, phase_ends_at, push_sent_at,
+              ended_at, created_at)
+            VALUES($id, $task_id, $kind, $phase, 1, $work, $short, $long, $cycles, $now, $ends, NULL, NULL, $now)
+            """)?
+        insert_phase_entry(tx, id, task_id, kind, now, .None, info.rate(), now)?
+        .Started
+    })?
+}
+
+/// Stops the active session at `now` and its running entry. False when none was active.
+pub fn stop_session(now: i64, cap: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let n = end_sessions_in(tx, now)?
+        if n == 0 { return false }
+        let _ = stop_running_in(tx, now, cap)?
+        true
+    })?
+}
+
+/// What `skip_break` did.
+@derive(Copy, Eq, Show)
+pub enum SkipResult {
+    Skipped
+    /// The active session isn't on a break.
+    NotOnBreak
+    /// No active session.
+    NoSession
+}
+
+/// Ends the active pomodoro's break now and starts its next work phase (and entry).
+pub fn skip_break(now: i64) -> SkipResult needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> SkipResult {
+        let .Some(s) = tx.query_opt<SessionRow>(sql"${sql.frag(SESSION_SELECT)} WHERE s.ended_at IS NULL ORDER BY s.created_at DESC LIMIT 1")? else {
+            return .NoSession
+        }
+        let state = s.state()
+        if !state.phase.is_break() || s.session_kind() != .Pomodoro { return .NotOnBreak }
+        let c = s.config()
+        let cycle = state.cycle + 1
+        let ends = now + c.phase_ms(.Work)
+        let sid = s.id.clone()
+        let _ = tx.exec(sql"""
+            UPDATE timer_sessions SET phase = 'work', cycle = $cycle, phase_started_at = $now,
+              phase_ends_at = $ends
+            WHERE id = $sid
+            """)?
+        let rate = task_rate_in(tx, s.task_id)?
+        insert_phase_entry(tx, s.id, s.task_id, s.kind, now, .None, rate, now)?
+        .Skipped
+    })?
+}
+
+/// Moves every active session whose phase ended at or before `now` forward (`cap`: a session
+/// stops once a phase would start `cap` ms after it began). Work phases that ended become
+/// finished entries, a new work phase starts a running one, and each session that moved queues
+/// one notification for where it is now. Returns how many sessions moved.
+pub fn advance_due(now: i64, cap: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let due = tx.query_as<SessionRow>(sql"""
+            ${sql.frag(SESSION_SELECT)}
+            WHERE s.ended_at IS NULL AND s.phase_ends_at <= $now
+            ORDER BY s.created_at, s.rowid
+            """)?
+        let moved: i64 = 0
+        for s in due {
+            if advance_one(tx, s, now, cap)? { moved = moved + 1 }
+        }
+        moved
+    })?
+}
+
+priv fn advance_one(tx: sql.Tx, s: SessionRow, now: i64, cap: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let kind = s.session_kind()
+    let c = s.config()
+    let before = s.state()
+    let a = match kind {
+        .Pomodoro => ergane.domain.advance_pomodoro(c, before, now, s.created_at + cap)
+        .Countdown => ergane.domain.advance_countdown(before, now)
+    }
+    if a.steps == 0 { return false }
+    let rate = task_rate_in(tx, s.task_id)?
+    let sid = s.id.clone()
+    // Finished work phases: the one in progress has its running entry (stop it at the phase
+    // end); later ones get finished entries.
+    for w in a.work {
+        let entry_id = derived_id(sid, "work", w.started_at)
+        let end = w.ended_at
+        let n = tx.exec(sql"""
+            UPDATE time_entries SET ended_at = $end, updated_at = $now
+            WHERE id = $entry_id AND ended_at IS NULL
+            """)?
+        if n == 0 {
+            insert_phase_entry(tx, sid, s.task_id, s.kind, w.started_at, .Some(w.ended_at), rate, now)?
+        }
+    }
+    let st = a.state
+    if st.phase == .Work {
+        insert_phase_entry(tx, sid, s.task_id, s.kind, st.started_at, .None, rate, now)?
+    }
+    let phase = st.phase.as_str()
+    let cycle = st.cycle
+    let started = st.started_at
+    let ends = st.ends_at
+    let ended: Option<i64> = if st.phase == .Done { .Some(st.ends_at) } else { .None }
+    let _ = tx.exec(sql"""
+        UPDATE timer_sessions SET phase = $phase, cycle = $cycle, phase_started_at = $started,
+          phase_ends_at = $ends, push_sent_at = $now, ended_at = $ended
+        WHERE id = $sid
+        """)?
+    let (title, body) = ergane.domain.phase_message(kind, c, st, s.task_title)
+    let note_id = derived_id(sid, "note", started)
+    let _ = tx.exec(sql"""
+        INSERT OR IGNORE INTO push_pending(id, title, body, url, created_at, delivered_at, sent_at, tag)
+        VALUES($note_id, $title, $body, '/track', $now, NULL, NULL, $sid)
+        """)?
+    true
+}
+
+// --- Notification outbox ----------------------------------------------------------------------
+
+/// Queues a notification that isn't about a session (the settings page's test).
+pub fn queue_notification(id: str, title: str, body: str, url: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO push_pending(id, title, body, url, created_at, delivered_at, sent_at, tag)
+        VALUES($id, $title, $body, $url, $now, NULL, NULL, $id)
+        """.exec()?
+}
+
+/// Marks every queued notification as pushed; how many there were. One push wakes the service
+/// worker, which then reads them all.
+pub fn take_unsent(now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE push_pending SET sent_at = $now WHERE sent_at IS NULL".exec()?
+}
+
+/// When the scheduler next needs this tenant: the earliest active phase end, or the oldest
+/// notification still waiting for its push. `None`: nothing to do.
+pub fn next_due() -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let phase = sql"SELECT MIN(phase_ends_at) FROM timer_sessions WHERE ended_at IS NULL".scalar_opt<Option<i64>>()?
+    let unsent = sql"SELECT MIN(created_at) FROM push_pending WHERE sent_at IS NULL".scalar_opt<Option<i64>>()?
+    let a = phase ?? .None
+    let b = unsent ?? .None
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y))
+        (.Some(x), .None) => .Some(x)
+        (.None, .Some(y)) => .Some(y)
+        (.None, .None) => .None
+    }
+}
+
+/// A notification as the service worker shows it.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Notice {
+    pub id: str
+    pub title: str
+    pub body: str
+    pub url: str
+    /// Notifications with the same tag replace each other (the session id).
+    pub tag: str
+    pub created_at: i64
+}
+
+/// How long a delivered notification is still handed out (another device of the same user may
+/// ask a moment later).
+pub const NOTICE_REPEAT_MS: i64 = 2 * 60_000
+/// Notifications older than this are never shown.
+pub const NOTICE_MAX_AGE_MS: i64 = 60 * 60_000
+
+/// Recent notifications not yet shown (or shown moments ago), newest first, at most 10; marks
+/// them delivered.
+pub fn take_notices(now: i64) -> Vec<Notice> needs { sql.Db } fails { sql.Error } {
+    let repeat = now - NOTICE_REPEAT_MS
+    let oldest = now - NOTICE_MAX_AGE_MS
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<Notice> {
+        let rows = tx.query_as<Notice>(sql"""
+            SELECT id, title, body, url, COALESCE(tag, id) AS tag, created_at FROM push_pending
+            WHERE created_at >= $oldest AND (delivered_at IS NULL OR delivered_at >= $repeat)
+            ORDER BY created_at DESC, rowid DESC LIMIT 10
+            """)?
+        let _ = tx.exec(sql"UPDATE push_pending SET delivered_at = $now WHERE delivered_at IS NULL AND created_at >= $oldest")?
+        rows
+    })?
+}
+
+/// Deletes notifications created before `before` (housekeeping: a week back); how many.
+pub fn purge_notices(before: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM push_pending WHERE created_at < $before".exec()?
+}

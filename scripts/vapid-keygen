@@ -1,0 +1,9 @@
+#!/bin/sh
+# Prints a new VAPID key pair (P-256) as VAPID_PUBLIC_KEY=… / VAPID_PRIVATE_KEY=… lines.
+# Store them in SSM: `just secret VAPID_PRIVATE_KEY` (SecureString) and
+# `aws ssm put-parameter --overwrite --type String --name /ergane/VAPID_PUBLIC_KEY --value …`,
+# then `just restart`. Locally, paste both into .env. Changing the pair invalidates every
+# existing browser subscription (users re-enable notifications).
+set -eu
+cd "$(dirname "$0")/.."
+exec scripts/blood run -- vapid-keygen

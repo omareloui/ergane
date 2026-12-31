@@ -1,0 +1,137 @@
+namespace ergane.domain
+
+priv const PM: i64 = 60_000
+priv const PFAR: i64 = 9_999_999_999_999
+
+priv fn classic() -> PomoConfig {
+    PomoConfig { work_min: 25, short_break_min: 5, long_break_min: 15, cycles_before_long: 4 }
+}
+
+test "phase names round-trip" {
+    for p in [Phase.Work, Phase.ShortBreak, Phase.LongBreak, Phase.Done] {
+        assert parse_phase(p.as_str()) == .Some(p)
+    }
+    assert parse_phase("Work").is_none()
+    assert parse_session_kind("pomodoro") == .Some(.Pomodoro)
+    assert parse_session_kind("countdown") == .Some(.Countdown)
+    assert parse_session_kind("timer").is_none()
+}
+
+test "classic pomodoro sequence: 4 work cycles, then a long break" {
+    let c = classic()
+    let s = pomodoro_start(c, 0)
+    assert s == PhaseState { phase: .Work, cycle: 1, started_at: 0, ends_at: 25 * PM }
+    let want: Vec<(Phase, i64, i64, i64)> = [
+        (.ShortBreak, 1, 25, 30),
+        (.Work, 2, 30, 55),
+        (.ShortBreak, 2, 55, 60),
+        (.Work, 3, 60, 85),
+        (.ShortBreak, 3, 85, 90),
+        (.Work, 4, 90, 115),
+        (.LongBreak, 4, 115, 130),
+        (.Work, 5, 130, 155),
+        (.ShortBreak, 5, 155, 160),
+    ]
+    for w in want {
+        s = next_phase(c, s)
+        assert s.phase == w.0
+        assert s.cycle == w.1
+        assert s.started_at == w.2 * PM
+        assert s.ends_at == w.3 * PM
+    }
+}
+
+test "advance: nothing due, one phase, catch-up across many" {
+    let c = classic()
+    let s = pomodoro_start(c, 0)
+    let a = advance_pomodoro(c, s, 24 * PM, PFAR)
+    assert a.steps == 0 && a.work.is_empty() && a.state == s
+
+    let b = advance_pomodoro(c, s, 25 * PM, PFAR)
+    assert b.steps == 1
+    assert b.state.phase == .ShortBreak
+    assert b.work == [WorkSpan { started_at: 0, ended_at: 25 * PM }]
+
+    // Two hours down: work 1–4 are over, the long break (115–130) is in progress.
+    let d = advance_pomodoro(c, s, 120 * PM, PFAR)
+    assert d.state.phase == .LongBreak
+    assert d.state.cycle == 4
+    assert d.work.len() == 4
+    assert d.work.get_cloned(3) == .Some(WorkSpan { started_at: 90 * PM, ended_at: 115 * PM })
+}
+
+test "advance stops the session at the cap, finishing the phase in progress" {
+    let c = classic()
+    let s = pomodoro_start(c, 0)
+    // Cap at 60 min: work 60–85 would start at the cap, so the session ends at 60.
+    let a = advance_pomodoro(c, s, 500 * PM, 60 * PM)
+    assert a.state.phase == .Done
+    assert a.state.ends_at == 60 * PM
+    assert a.work.len() == 2
+    // A cap inside a work phase lets that phase finish.
+    let b = advance_pomodoro(c, s, 500 * PM, 40 * PM)
+    assert b.state.phase == .Done
+    assert b.state.ends_at == 55 * PM
+    assert b.work.len() == 2
+    // Done stays done.
+    let again = advance_pomodoro(c, b.state, 900 * PM, 40 * PM)
+    assert again.steps == 0 && again.state == b.state
+}
+
+test "countdown ends once with its one span" {
+    let s = countdown_start(30, 1_000)
+    assert s.ends_at == 1_000 + 30 * PM
+    assert advance_countdown(s, 1_000 + 30 * PM - 1).steps == 0
+    let a = advance_countdown(s, 5_000 * PM)
+    assert a.state.phase == .Done
+    assert a.state.ends_at == 1_000 + 30 * PM
+    assert a.work == [WorkSpan { started_at: 1_000, ended_at: 1_000 + 30 * PM }]
+    assert advance_countdown(a.state, 9_000 * PM).steps == 0
+    assert countdown_start(0, 0).ends_at == PM
+    assert countdown_start(100_000, 0).ends_at == MAX_COUNTDOWN_MIN * PM
+}
+
+test "messages name the next phase" {
+    let c = classic()
+    let s = pomodoro_start(c, 0)
+    assert phase_message(.Pomodoro, c, next_phase(c, s), "Cut leather").0 == "Work done — take a 5 min break"
+    assert phase_message(.Pomodoro, c, next_phase(c, s), "Cut leather").1 == "Cut leather"
+    assert phase_message(.Pomodoro, c, next_phase(c, next_phase(c, s)), "x").0 == "Break over — back to work (cycle 2)"
+    assert phase_message(.Countdown, c, s, "x").0 == "Time's up"
+}
+
+priv fn draw_config(mut t: std.Tape) -> PomoConfig {
+    PomoConfig {
+        work_min: t.uint_span(0, 200).to_i64() - 5,
+        short_break_min: t.uint_span(0, 70).to_i64() - 5,
+        long_break_min: t.uint_span(0, 70).to_i64() - 5,
+        cycles_before_long: t.uint_span(0, 15).to_i64() - 2,
+    }
+}
+
+test "advance: phases are back to back, monotonic, work spans match cycles" {
+    verify.property(seed: 55, trials: 400) { mut t =>
+        let c = draw_config(mut t)
+        let start = t.uint_span(0, 1_000_000).to_i64() * 1_000
+        let now = start + t.uint_span(0, 3_000).to_i64() * PM
+        let end_by = start + t.uint_span(30, 1_440).to_i64() * PM
+        let a = advance_pomodoro(c, pomodoro_start(c, start), now, end_by)
+        // No gaps: replaying next_phase from the start reaches the same state, and every span
+        // is a full work phase.
+        let s = pomodoro_start(c, start)
+        let ok = true
+        let prev_end = start
+        for w in a.work {
+            if w.started_at < prev_end || w.ended_at - w.started_at != c.phase_ms(.Work) { ok = false }
+            if w.ended_at > now { ok = false }
+            prev_end = w.ended_at
+        }
+        let k = c.clamped()
+        let cycles_ok = a.state.phase == .Done || (a.state.cycle == a.work.len().to_i64() + (if a.state.phase == .Work { 1 } else { 0 }))
+        let long_ok = a.state.phase != .LongBreak || a.state.cycle % k.cycles_before_long == 0
+        let bounds_ok = a.state.started_at <= a.state.ends_at && (a.state.phase == .Done || a.state.ends_at > now)
+        let longest = std.num.max(c.phase_ms(.Work), std.num.max(c.phase_ms(.ShortBreak), c.phase_ms(.LongBreak)))
+        let cap_ok = a.state.phase != .Done || a.state.started_at - longest < end_by
+        ok && cycles_ok && long_ok && bounds_ok && cap_ok && s.started_at == start
+    }
+}

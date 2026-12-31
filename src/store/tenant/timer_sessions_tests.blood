@@ -1,0 +1,192 @@
+namespace ergane.store.tenant
+
+priv const MIN: i64 = 60_000
+/// 10 h, the default timer cap.
+priv const SCAP: i64 = 600 * 60_000
+
+priv fn pomo() -> SessionStart {
+    SessionStart {
+        kind: .Pomodoro,
+        config: ergane.domain.PomoConfig { work_min: 25, short_break_min: 5, long_break_min: 15, cycles_before_long: 4 },
+        minutes: 0,
+    }
+}
+
+priv fn countdown(m: i64) -> SessionStart {
+    SessionStart { kind: .Countdown, config: pomo().config, minutes: m }
+}
+
+priv fn seed_tasks() needs { sql.Db } fails { sql.Error } {
+    let _ = ergane.store.migrate_tenant()?
+    create_project("p1", ProjectFields {
+        client_id: .None, category_id: .None, name: "Bench", notes: .None, billing: "hourly",
+        currency: "USD", hourly_rate: .Some(2500), fixed_price: .None, rounding_min: 0,
+    }, 0)?
+    create_task("t1", "p1", "Cut leather", .None, 0)?
+    create_task("t2", "p1", "Stitch", .None, 0)?
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct Span {
+    started_at: i64
+    ended_at: Option<i64>
+    source: str
+    rate: Option<i64>
+}
+
+priv fn spans() -> Vec<Span> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT started_at, ended_at, source, rate FROM time_entries WHERE deleted_at IS NULL ORDER BY started_at, rowid".query_as<Span>()?
+}
+
+priv fn notices() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM push_pending".scalar<i64>()?
+}
+
+priv fn running() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM time_entries WHERE ended_at IS NULL AND deleted_at IS NULL".scalar<i64>()?
+}
+
+test "a pomodoro: work entry runs, break isn't tracked, next work starts on time" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_tasks()?
+        assert start_session("s1", "t1", pomo(), 0, SCAP)? == .Started
+        let s = active_session()? ?? fail std.NotFound {}
+        assert s.phase == "work" && s.phase_ends_at == 25 * MIN && s.task_title == "Cut leather"
+        assert spans()? == [Span { started_at: 0, ended_at: .None, source: "pomodoro", rate: .Some(2500) }]
+        assert next_due()? == .Some(25 * MIN)
+
+        // Not due yet: nothing moves.
+        assert advance_due(25 * MIN - 1, SCAP)? == 0
+        assert notices()? == 0
+
+        // Work ends: the entry stops at the phase end (not at the tick), break starts.
+        assert advance_due(25 * MIN + 3_000, SCAP)? == 1
+        let b = active_session()? ?? fail std.NotFound {}
+        assert b.phase == "short_break" && b.phase_started_at == 25 * MIN && b.phase_ends_at == 30 * MIN
+        assert b.push_sent_at == .Some(25 * MIN + 3_000)
+        assert spans()? == [Span { started_at: 0, ended_at: .Some(25 * MIN), source: "pomodoro", rate: .Some(2500) }]
+        assert running()? == 0
+        assert notices()? == 1
+        // Replaying the same tick is a no-op.
+        assert advance_due(25 * MIN + 3_000, SCAP)? == 0
+        assert notices()? == 1
+
+        // Break ends: work cycle 2 starts at the break end with a running entry.
+        assert advance_due(30 * MIN + 1_000, SCAP)? == 1
+        let w = active_session()? ?? fail std.NotFound {}
+        assert w.phase == "work" && w.cycle == 2 && w.phase_started_at == 30 * MIN
+        assert running()? == 1
+        assert notices()? == 2
+    }
+}
+
+test "catch-up after two hours down: entries for each work phase, one notice" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_tasks()?
+        assert start_session("s1", "t1", pomo(), 0, SCAP)? == .Started
+        assert advance_due(120 * MIN, SCAP)? == 1
+        let s = active_session()? ?? fail std.NotFound {}
+        assert s.phase == "long_break" && s.cycle == 4 && s.phase_ends_at == 130 * MIN
+        let got = spans()?
+        assert got.len() == 4
+        for sp in got { assert sp.ended_at.is_some() && sp.source == "pomodoro" }
+        assert got.get_cloned(3) == .Some(Span { started_at: 90 * MIN, ended_at: .Some(115 * MIN), source: "pomodoro", rate: .Some(2500) })
+        assert notices()? == 1
+        assert take_unsent(120 * MIN)? == 1
+        assert take_unsent(120 * MIN)? == 0
+    }
+}
+
+test "a pomodoro past the cap ends by itself" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_tasks()?
+        assert start_session("s1", "t1", pomo(), 0, SCAP)? == .Started
+        assert advance_due(60 * MIN, 60 * MIN)? == 1
+        assert active_session()?.is_none()
+        assert next_due()? == .Some(60 * MIN)
+        let _ = take_unsent(60 * MIN)?
+        assert next_due()?.is_none()
+        assert running()? == 0
+        assert spans()?.len() == 2
+    }
+}
+
+test "countdown: one entry stopped at its end, session done, a notice" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_tasks()?
+        assert start_session("c1", "t2", countdown(15), 1_000, SCAP)? == .Started
+        assert (active_session()? ?? fail std.NotFound {}).kind == "countdown"
+        assert advance_due(900 * MIN, SCAP)? == 1
+        assert active_session()?.is_none()
+        assert spans()? == [Span { started_at: 1_000, ended_at: .Some(1_000 + 15 * MIN), source: "countdown", rate: .Some(2500) }]
+        let s = get_session("c1")? ?? fail std.NotFound {}
+        assert s.phase == "done" && s.ended_at == .Some(1_000 + 15 * MIN)
+        let n = take_notices(900 * MIN)?
+        assert n.len() == 1
+        assert (n.get_cloned(0) ?? fail std.NotFound {}).title == "Time's up"
+    }
+}
+
+test "one-timer rule: a plain timer ends the session; a session stops the plain timer" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_tasks()?
+        assert start_timer("e1", "t2", 0, SCAP)? == .Started
+        assert start_session("s1", "t1", pomo(), 10 * MIN, SCAP)? == .Started
+        assert running()? == 1
+        assert (running_entry()? ?? fail std.NotFound {}).source == "pomodoro"
+        assert start_timer("e2", "t2", 12 * MIN, SCAP)? == .Started
+        assert active_session()?.is_none()
+        assert running()? == 1
+        // The pomodoro entry stopped when the plain timer started.
+        assert spans()?.get_cloned(1) == .Some(Span { started_at: 10 * MIN, ended_at: .Some(12 * MIN), source: "pomodoro", rate: .Some(2500) })
+        // A second session replaces the first.
+        assert start_session("s2", "t1", countdown(30), 13 * MIN, SCAP)? == .Started
+        assert start_session("s3", "t1", pomo(), 14 * MIN, SCAP)? == .Started
+        assert (active_session()? ?? fail std.NotFound {}).id == "s3"
+        assert running()? == 1
+        // Stopping the timer from the bar ends the session too.
+        assert stop_timer(15 * MIN, SCAP)?.is_some()
+        assert active_session()?.is_none()
+        assert next_due()?.is_none()
+    }
+}
+
+test "stop and skip" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_tasks()?
+        assert !stop_session(0, SCAP)?
+        assert skip_break(0)? == .NoSession
+        assert start_session("s1", "t1", pomo(), 0, SCAP)? == .Started
+        assert skip_break(MIN)? == .NotOnBreak
+        assert advance_due(25 * MIN, SCAP)? == 1
+        // Skip the break 1 min in: work 2 starts now.
+        assert skip_break(26 * MIN)? == .Skipped
+        let s = active_session()? ?? fail std.NotFound {}
+        assert s.phase == "work" && s.cycle == 2 && s.phase_started_at == 26 * MIN && s.phase_ends_at == 51 * MIN
+        assert running()? == 1
+        // Stop early: the entry ends now.
+        assert stop_session(40 * MIN, SCAP)?
+        assert running()? == 0
+        assert spans()?.get_cloned(1) == .Some(Span { started_at: 26 * MIN, ended_at: .Some(40 * MIN), source: "pomodoro", rate: .Some(2500) })
+        assert active_session()?.is_none()
+        // Unknown and archived tasks don't start.
+        assert start_session("s2", "nope", pomo(), 41 * MIN, SCAP)? == .Missing
+        assert set_task_status("t1", "archived", 0)?
+        assert start_session("s3", "t1", pomo(), 41 * MIN, SCAP)? == .Archived
+    }
+}
+
+test "notices: handed out once, again within the repeat window, never when stale" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_tasks()?
+        queue_notification("n1", "Test", "Hello", "/settings", 0)?
+        assert next_due()? == .Some(0)
+        assert take_notices(1_000)?.len() == 1
+        // Another device asking a minute later still gets it.
+        assert take_notices(61_000)?.len() == 1
+        assert take_notices(10 * MIN)?.len() == 0
+        queue_notification("n2", "Old", "x", "/", 0)?
+        assert take_notices(2 * 60 * MIN)?.len() == 0
+        assert purge_notices(MIN)? == 2
+    }
+}

@@ -1,0 +1,142 @@
+namespace ergane.push
+
+// Fixture from Node's crypto, signing the way the `web-push` npm package does (jws ES256,
+// ieee-p1363 signature) with the same key as `es256_tests.blood`. See git history of this file
+// for the generator (node:crypto createPrivateKey + sign).
+priv const KAT_PUB: str = "BDra9z4m5OZLs94CslgPIBEMDi9TQSMUswJyDZaS8hIsoqNk7C6wuzIYyhbYsNteJnKT-MZ2pVtLuq6i6RLIfls"
+priv const KAT_PRIV: str = "bB8qkwtEXneBmqO8xd7n8AESIzRFVmd4iZqrvM3e7_E"
+priv const KAT_JWT: str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiJ9.eyJhdWQiOiJodHRwczovL2ZjbS5nb29nbGVhcGlzLmNvbSIsImV4cCI6MTgwMDAwMDAwMCwic3ViIjoibWFpbHRvOnRlc3RAZXhhbXBsZS5jb20ifQ.ucZS3YEA9qi1oiA3IVP1R0xxbdjTRDUZ9E5l0rE3CJCGuUoVQlZ5aMRzD0LIGJlOq9nIas5jGuXOMEjC0VZWsQ"
+priv const KAT_SUB: str = "mailto:test@example.com"
+
+priv fn kat_vapid() -> Vapid fails { BadVapid } {
+    parse_vapid(KAT_PUB, KAT_PRIV, KAT_SUB)?
+}
+
+/// Verifies a compact JWS ES256 token against a b64url public point.
+priv fn jwt_verifies(jwt: str, pub_b64: str) -> bool {
+    let parts = jwt.split(".")
+    if parts.len() != 3 { return false }
+    let input = "${parts.get_cloned(0) ?? ""}.${parts.get_cloned(1) ?? ""}"
+    let sig = std.enc.base64_decode_vec(std.bytes.of_str(parts.get_cloned(2) ?? ""), .UrlNoPad) ?? return false
+    let point = std.enc.base64_decode_vec(std.bytes.of_str(pub_b64), .UrlNoPad) ?? return false
+    let der = raw_to_der(sig) ?? return false
+    let digest = std.crypto.sha256(std.bytes.of_str(input))
+    (try tls.ecdsa_verify(.P256, point, digest.to_vec(), der)).is_ok()
+}
+
+test "keys parse and cross-check; mismatched or malformed keys are refused" {
+    let v = kat_vapid()?
+    assert v.public_b64 == KAT_PUB
+    assert v.subject == KAT_SUB
+    // The other half of another pair.
+    assert (try parse_vapid(KAT_PUB, "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA", KAT_SUB)).is_err()
+    assert (try parse_vapid("", KAT_PRIV, KAT_SUB)).is_err()
+    assert (try parse_vapid(KAT_PUB, "${KAT_PRIV}AA", KAT_SUB)).is_err()
+    assert (try parse_vapid(KAT_PUB, "not base64!", KAT_SUB)).is_err()
+    assert (try parse_vapid(KAT_PUB, KAT_PRIV, "test@example.com")).is_err()
+}
+
+test "the reference JWT verifies, and ours has the same signing input" {
+    assert jwt_verifies(KAT_JWT, KAT_PUB)
+    let ours = vapid_jwt(kat_vapid()?, "https://fcm.googleapis.com", 1_800_000_000)?
+    assert jwt_verifies(ours, KAT_PUB)
+    let ref_parts = KAT_JWT.split(".")
+    let our_parts = ours.split(".")
+    assert our_parts.get_cloned(0) == ref_parts.get_cloned(0)
+    assert our_parts.get_cloned(1) == ref_parts.get_cloned(1)
+    // A tampered claim no longer verifies.
+    assert !jwt_verifies(ours.replace("eyJhdWQi", "eyJhdWRi"), KAT_PUB)
+}
+
+test "authorization header and JWT cache" {
+    let v = kat_vapid()?
+    assert vapid_authorization(v, "a.b.c") == "vapid t=a.b.c, k=$KAT_PUB"
+    let c = JwtCache.new()
+    let a = c.get(v, "https://fcm.googleapis.com", 0)?
+    assert c.get(v, "https://fcm.googleapis.com", 1_000)? == a
+    // Within an hour of expiry it signs a new one (a later exp).
+    let b = c.get(v, "https://fcm.googleapis.com", VAPID_TTL_MS - VAPID_REFRESH_MS + 1)?
+    assert b != a
+    assert jwt_verifies(b, KAT_PUB)
+    assert c.get(v, "https://web.push.apple.com", 0)? != a
+}
+
+test "raw_to_der round-trips with der_to_raw" {
+    verify.property(seed: 11, trials: 500) { mut t =>
+        let raw: Vec<u8> = []
+        for i in 0..64 {
+            // Leading zeros and high bits both show up.
+            let b = if t.pick(4) == 0 { 0u8 } else { t.draw<u8>() }
+            raw.push(b)
+        }
+        // DER INTEGERs here are positive and non-zero in practice; keep one byte set per half.
+        raw[31] = raw[31] | 1
+        raw[63] = raw[63] | 1
+        let der = raw_to_der(raw) ?? return false
+        let back = der_to_raw(der) ?? return false
+        back.to_vec() == raw
+    }
+}
+
+test "endpoint allowlist" {
+    let ok: Vec<str> = [
+        "https://fcm.googleapis.com/fcm/send/abc:APA91b",
+        "https://updates.push.services.mozilla.com/wpush/v2/gAAAA",
+        "https://wns2-db5p.notify.windows.com/w/?token=x",
+        "https://web.push.apple.com/QGuQyavXutnMtE",
+    ]
+    for u in ok { assert endpoint_allowed(u) }
+    let bad: Vec<str> = [
+        "http://fcm.googleapis.com/fcm/send/abc",
+        "https://fcm.googleapis.com.evil.com/x",
+        "https://evil.com/fcm.googleapis.com/",
+        "https://user@fcm.googleapis.com/x",
+        "https://fcm.googleapis.com:8443/x",
+        "https://FCM.googleapis.com/x",
+        "https://push.services.mozilla.com/x",
+        "https://evilpush.services.mozilla.com/x",
+        "https://127.0.0.1/x",
+        "https://localhost/x",
+        "https://fcm.googleapis.com",
+        "https://fcm.googleapis.com/a b",
+        "",
+    ]
+    for u in bad { assert !endpoint_allowed(u) }
+    assert endpoint_audience("https://fcm.googleapis.com/fcm/send/x") == .Some("https://fcm.googleapis.com")
+}
+
+test "endpoint parsing never traps" {
+    verify.property(seed: 3, trials: 2_000) { mut t =>
+        let n = t.uint_span(0, 60)
+        let s = "https://"
+        for _ in 0..n {
+            let c = t.uint_span(0x20, 0x7e).to_u8()
+            let b = std.bytes.Bytes.new()
+            b.push_byte(c)
+            s.push(b.to_str() ?? "")
+        }
+        let _ = endpoint_allowed(s)
+        let _ = endpoint_audience(s)
+        true
+    }
+}
+
+test "push statuses" {
+    assert push_outcome(201) == .Sent
+    assert push_outcome(202) == .Sent
+    assert push_outcome(404) == .Gone
+    assert push_outcome(410) == .Gone
+    assert push_outcome(429) == .Retry { status: 429 }
+    assert push_outcome(503) == .Retry { status: 503 }
+    assert push_outcome(400) == .Failed { status: 400 }
+    assert push_outcome(403) == .Failed { status: 403 }
+}
+
+test "generated key pairs parse back" {
+    provide { std.sys.Random.Live } {
+        let (public, private) = generate_vapid()?
+        let v = parse_vapid(public, private, "mailto:a@b.c")?
+        assert v.public_b64 == public
+        assert jwt_verifies(vapid_jwt(v, "https://web.push.apple.com", 1_800_000_000)?, public)
+    }
+}

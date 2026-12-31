@@ -1,0 +1,163 @@
+namespace ergane.push
+
+// VAPID (RFC 8292): each push request carries `Authorization: vapid t=<JWT>, k=<public key>`.
+// The JWT is ES256 over `{aud: origin of the endpoint, exp, sub: "mailto:…"}`. Keys come from
+// config (`VAPID_PUBLIC_KEY` b64url 65-byte point, `VAPID_PRIVATE_KEY` b64url 32-byte scalar);
+// `scripts/vapid-keygen` makes a pair.
+
+/// JWT lifetime (the spec caps it at 24 h).
+pub const VAPID_TTL_MS: i64 = 12 * 3_600_000
+/// A cached JWT is replaced once it has less than this left.
+pub const VAPID_REFRESH_MS: i64 = 3_600_000
+
+/// Bad VAPID config: wrong encoding or length, or the public key isn't the private key's.
+@derive(Copy, Eq, Show)
+pub struct BadVapid {}
+
+/// A checked VAPID key pair and the `sub` claim.
+pub struct Vapid {
+    pub private: std.Redacted<[u8; 32]>
+    /// b64url (no padding) of the 65-byte uncompressed point, as `pushManager.subscribe` wants.
+    pub public_b64: str
+    /// `mailto:…` or `https://…`
+    pub subject: str
+}
+
+/// Parses and cross-checks the configured keys.
+pub fn parse_vapid(public_b64: str, private_b64: str, subject: str) -> Vapid fails { BadVapid } {
+    let pubkey = b64url_decode(public_b64.trim())?
+    let priv_bytes = b64url_decode(private_b64.trim())?
+    if pubkey.len() != 65 || priv_bytes.len() != 32 { fail BadVapid {} }
+    let d: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        d[i] = priv_bytes.get_cloned(i) ?? fail BadVapid {}
+    }
+    let derived = try { public_point(d)? } catch { _ => fail BadVapid {} }
+    if derived != pubkey { fail BadVapid {} }
+    let sub = subject.trim()
+    if !(sub.starts_with("mailto:") || sub.starts_with("https://")) || sub.len() > 200 { fail BadVapid {} }
+    Vapid { private: std.Redacted.new(d), public_b64: b64url(pubkey), subject: sub }
+}
+
+/// Unpadded base64url.
+pub fn b64url(b: [u8]) -> str {
+    std.enc.base64_str(b, .UrlNoPad)
+}
+
+priv fn b64url_decode(s: str) -> Vec<u8> fails { BadVapid } {
+    if s.is_empty() || s.len() > 200 { fail BadVapid {} }
+    try { std.enc.base64_decode_vec(std.bytes.of_str(s), .UrlNoPad)? } catch { _ => fail BadVapid {} }
+}
+
+@derive(std.Json)
+priv struct JwtHeader {
+    typ: str
+    alg: str
+}
+
+@derive(std.Json)
+priv struct JwtClaims {
+    aud: str
+    exp: i64
+    sub: str
+}
+
+/// The signed JWT for push service origin `aud`, expiring at `exp_s` (unix seconds).
+pub fn vapid_jwt(v: Vapid, aud: str, exp_s: i64) -> str fails { BadSignature } {
+    let header = b64url(std.bytes.of_str(std.json.encode(JwtHeader { typ: "JWT", alg: "ES256" })))
+    let claims = b64url(std.bytes.of_str(std.json.encode(JwtClaims { aud: aud.clone(), exp: exp_s, sub: v.subject.clone() })))
+    let input = "$header.$claims"
+    let sig = sign_es256(v.private.expose(), std.bytes.of_str(input))?
+    "$input.${b64url(sig)}"
+}
+
+/// The `Authorization` header value for a push request.
+pub fn vapid_authorization(v: Vapid, jwt: str) -> str {
+    "vapid t=$jwt, k=${v.public_b64}"
+}
+
+/// Signed JWTs per push service origin, reused until about an hour before they expire.
+pub struct JwtCache {
+    entries: std.Map<str, (str, i64)>
+}
+
+pub fn JwtCache.new() -> JwtCache {
+    JwtCache { entries: std.Map.new<str, (str, i64)>() }
+}
+
+/// The JWT for `aud` at `now` (unix ms), signing a fresh one when needed.
+pub fn JwtCache.get(mut c: JwtCache, v: Vapid, aud: str, now: i64) -> str fails { BadSignature } {
+    if c.entries.lookup(aud) is .Some(hit) {
+        if hit.1 - now > VAPID_REFRESH_MS { return hit.0.clone() }
+    }
+    let exp = now + VAPID_TTL_MS
+    let jwt = vapid_jwt(v, aud, exp / 1000)?
+    // Push origins are a short allowlist, so the map stays tiny.
+    c.entries.insert(aud.clone(), (jwt.clone(), exp))
+    jwt
+}
+
+// --- Endpoint allowlist ---------------------------------------------------------------------
+
+/// Longest endpoint URL accepted.
+pub const MAX_ENDPOINT_LEN: u64 = 1_024
+
+/// The host of an `https://host/…` URL: no userinfo, no port, lowercase ASCII only.
+pub fn endpoint_host(url: str) -> Option<str> {
+    let prefix = "https://"
+    if !url.starts_with(prefix) || url.len() > MAX_ENDPOINT_LEN { return .None }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c < 0x21 || c > 0x7e { return .None }
+    }
+    // Everything is printable ASCII, so these slices sit on char boundaries.
+    let rest = url[prefix.len()..].clone()
+    let end = rest.find("/") ?? return .None
+    if end == 0 { return .None }
+    let host = rest[..end].clone()
+    if host.contains("@") || host.contains(":") || host.contains("?") || host.contains("#") || host.contains("\\") {
+        return .None
+    }
+    if std.text.ascii_lower_str(host) != host { return .None }
+    .Some(host)
+}
+
+/// Whether a host is one of the browser push services: FCM (Chrome, Edge on Android), Mozilla,
+/// Windows (WNS), Apple.
+pub fn push_host_allowed(host: str) -> bool {
+    if host == "fcm.googleapis.com" || host == "web.push.apple.com" { return true }
+    subdomain_of(host, "push.services.mozilla.com") || subdomain_of(host, "notify.windows.com")
+}
+
+priv fn subdomain_of(host: str, parent: str) -> bool {
+    let suffix = ".$parent"
+    host.len() > suffix.len() && host.ends_with(suffix)
+}
+
+/// Whether we may POST to `endpoint`: https, on an allowlisted push host (no SSRF through a
+/// crafted subscription).
+pub fn endpoint_allowed(endpoint: str) -> bool {
+    match endpoint_host(endpoint) {
+        .Some(h) => push_host_allowed(h)
+        .None => false
+    }
+}
+
+/// The JWT audience for an endpoint: its origin.
+pub fn endpoint_audience(endpoint: str) -> Option<str> {
+    let h = endpoint_host(endpoint) ?? return .None
+    .Some("https://$h")
+}
+
+/// A fresh VAPID key pair from the system RNG: (public b64url, private b64url).
+pub fn generate_vapid() -> (str, str) needs { std.sys.Random } fails { std.os.Errno, BadVapid } {
+    for _ in 0..64 {
+        let raw = std.sys.Random.bytes(32)?
+        let d: [u8; 32] = [0; 32]
+        for i in 0..32 { d[i] = raw.get_cloned(i) ?? 0 }
+        if !tls.p256_scalar_valid(d) { continue }
+        let point = try { public_point(d)? } catch { _ => fail BadVapid {} }
+        return (b64url(point), b64url(d))
+    }
+    fail BadVapid {}
+}

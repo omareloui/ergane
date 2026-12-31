@@ -1,0 +1,204 @@
+namespace ergane.domain
+
+// Pomodoro and countdown phase math. Pure: the scheduler and the pages give it a session's stored
+// state and a clock reading; it says where the session is now and which work phases finished on
+// the way (each one becomes a time entry).
+//
+// A pomodoro runs work → short break → work → … and every `cycles_before_long`-th work phase is
+// followed by a long break instead. Phases follow each other back to back on the server clock.
+// A session stops on its own once a phase would start at or after `end_by` (the user's timer
+// cap), so a forgotten pomodoro can't fill the night with entries.
+
+/// Longest countdown (minutes).
+pub const MAX_COUNTDOWN_MIN: i64 = 600
+/// Countdown presets offered (minutes).
+pub const COUNTDOWN_PRESETS: [i64; 4] = [15, 30, 60, 90]
+/// Phases `advance` walks at most in one call (a cap of 24 h at 1-minute phases is 1 440).
+const MAX_STEPS: i64 = 10_000
+
+/// What a timer session is.
+@derive(Copy, Eq, Show)
+pub enum SessionKind { Pomodoro, Countdown }
+
+pub fn SessionKind.as_str(k: SessionKind) -> str {
+    match k {
+        .Pomodoro => "pomodoro"
+        .Countdown => "countdown"
+    }
+}
+
+pub fn parse_session_kind(s: str) -> Option<SessionKind> {
+    if s == "pomodoro" { return .Some(.Pomodoro) }
+    if s == "countdown" { return .Some(.Countdown) }
+    .None
+}
+
+/// Where a session is. A countdown is one `Work` phase, then `Done`.
+@derive(Copy, Eq, Show)
+pub enum Phase { Work, ShortBreak, LongBreak, Done }
+
+/// The stored spelling (`timer_sessions.phase`).
+pub fn Phase.as_str(p: Phase) -> str {
+    match p {
+        .Work => "work"
+        .ShortBreak => "short_break"
+        .LongBreak => "long_break"
+        .Done => "done"
+    }
+}
+
+pub fn parse_phase(s: str) -> Option<Phase> {
+    if s == "work" { return .Some(.Work) }
+    if s == "short_break" { return .Some(.ShortBreak) }
+    if s == "long_break" { return .Some(.LongBreak) }
+    if s == "done" { return .Some(.Done) }
+    .None
+}
+
+pub fn Phase.is_break(p: Phase) -> bool {
+    p == .ShortBreak || p == .LongBreak
+}
+
+/// Pomodoro lengths in minutes, as stored on the session.
+@derive(Copy, Eq, Show)
+pub struct PomoConfig {
+    pub work_min: i64
+    pub short_break_min: i64
+    pub long_break_min: i64
+    pub cycles_before_long: i64
+}
+
+/// The config with every field in its settings range (work 1–180, breaks 1–60, cycles 1–12),
+/// so phase math never sees a zero or negative length.
+pub fn PomoConfig.clamped(c: PomoConfig) -> PomoConfig {
+    PomoConfig {
+        work_min: std.num.clamp(c.work_min, 1, 180),
+        short_break_min: std.num.clamp(c.short_break_min, 1, 60),
+        long_break_min: std.num.clamp(c.long_break_min, 1, 60),
+        cycles_before_long: std.num.clamp(c.cycles_before_long, 1, 12),
+    }
+}
+
+/// Length of `phase` in ms (0 for `Done`).
+pub fn PomoConfig.phase_ms(c: PomoConfig, phase: Phase) -> i64 {
+    let k = c.clamped()
+    match phase {
+        .Work => k.work_min * MS_PER_MIN
+        .ShortBreak => k.short_break_min * MS_PER_MIN
+        .LongBreak => k.long_break_min * MS_PER_MIN
+        .Done => 0
+    }
+}
+
+/// A session's position: phase, 1-based work cycle, and the phase's bounds (unix ms).
+@derive(Copy, Eq, Show)
+pub struct PhaseState {
+    pub phase: Phase
+    pub cycle: i64
+    pub started_at: i64
+    pub ends_at: i64
+}
+
+/// A finished work phase: one pomodoro entry.
+@derive(Copy, Eq, Show)
+pub struct WorkSpan {
+    pub started_at: i64
+    pub ended_at: i64
+}
+
+/// The first phase of a pomodoro started at `now`.
+pub fn pomodoro_start(c: PomoConfig, now: i64) -> PhaseState {
+    PhaseState { phase: .Work, cycle: 1, started_at: now, ends_at: now + c.phase_ms(.Work) }
+}
+
+/// A countdown of `minutes` (clamped to 1..=`MAX_COUNTDOWN_MIN`) started at `now`.
+pub fn countdown_start(minutes: i64, now: i64) -> PhaseState {
+    let m = std.num.clamp(minutes, 1, MAX_COUNTDOWN_MIN)
+    PhaseState { phase: .Work, cycle: 1, started_at: now, ends_at: now + m * MS_PER_MIN }
+}
+
+/// The pomodoro phase after `s`, starting when `s` ends. After work cycle `n` comes a long break
+/// when `n` is a multiple of `cycles_before_long`, else a short one; after a break, work cycle
+/// `n + 1`. `Done` stays `Done`.
+pub fn next_phase(c: PomoConfig, s: PhaseState) -> PhaseState {
+    let k = c.clamped()
+    let start = s.ends_at
+    let (phase, cycle): (Phase, i64) = match s.phase {
+        .Work => if s.cycle % k.cycles_before_long == 0 { (.LongBreak, s.cycle) } else { (.ShortBreak, s.cycle) }
+        .ShortBreak | .LongBreak => (.Work, s.cycle + 1)
+        .Done => return s
+    }
+    PhaseState { phase, cycle, started_at: start, ends_at: start + k.phase_ms(phase) }
+}
+
+/// What `advance` found.
+@derive(Eq, Show)
+pub struct Advanced {
+    /// Where the session is at `now`.
+    pub state: PhaseState
+    /// Work phases that ended on the way, oldest first.
+    pub work: Vec<WorkSpan>
+    /// How many phases ended (0: nothing was due).
+    pub steps: i64
+}
+
+/// Walks a pomodoro forward to `now`: every phase whose end is at or before `now` is over and
+/// the next one starts at that end. A phase that would start at or after `end_by` isn't started:
+/// the session is `Done` at the end of the last phase instead.
+pub fn advance_pomodoro(c: PomoConfig, s: PhaseState, now: i64, end_by: i64) -> Advanced {
+    let state = s
+    let work: Vec<WorkSpan> = []
+    let steps: i64 = 0
+    while state.phase != .Done && state.ends_at <= now && steps < MAX_STEPS {
+        if state.phase == .Work {
+            work.push(WorkSpan { started_at: state.started_at, ended_at: state.ends_at })
+        }
+        steps = steps + 1
+        if state.ends_at >= end_by {
+            state = PhaseState { phase: .Done, cycle: state.cycle, started_at: state.ends_at, ends_at: state.ends_at }
+        } else {
+            state = next_phase(c, state)
+        }
+    }
+    Advanced { state, work, steps }
+}
+
+/// A countdown at `now`: still running, or `Done` with its one work span.
+pub fn advance_countdown(s: PhaseState, now: i64) -> Advanced {
+    if s.phase == .Done || s.ends_at > now {
+        return Advanced { state: s, work: [], steps: 0 }
+    }
+    let span: Vec<WorkSpan> = []
+    if s.phase == .Work { span.push(WorkSpan { started_at: s.started_at, ended_at: s.ends_at }) }
+    Advanced {
+        state: PhaseState { phase: .Done, cycle: s.cycle, started_at: s.ends_at, ends_at: s.ends_at },
+        work: span,
+        steps: 1,
+    }
+}
+
+/// The notification for a session that just reached `s`: title and body (the task).
+pub fn phase_message(kind: SessionKind, c: PomoConfig, s: PhaseState, task_title: str) -> (str, str) {
+    let k = c.clamped()
+    let title = match kind {
+        .Countdown => "Time's up"
+        .Pomodoro => match s.phase {
+            .ShortBreak => "Work done — take a ${k.short_break_min} min break"
+            .LongBreak => "Work done — take a ${k.long_break_min} min long break"
+            .Work => "Break over — back to work (cycle ${s.cycle})"
+            .Done => "Pomodoro finished"
+        }
+    }
+    (title, task_title.clone())
+}
+
+/// What the timer bar says a phase is.
+pub fn phase_label(kind: SessionKind, phase: Phase) -> str {
+    match (kind, phase) {
+        (.Countdown, _) => "Countdown"
+        (_, .Work) => "Focus"
+        (_, .ShortBreak) => "Short break"
+        (_, .LongBreak) => "Long break"
+        (_, .Done) => "Done"
+    }
+}

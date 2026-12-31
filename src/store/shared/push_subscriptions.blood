@@ -1,0 +1,65 @@
+namespace ergane.store.shared
+
+// Web Push subscriptions (shared DB): one row per browser endpoint, owned by one user. An
+// endpoint is globally unique; re-subscribing an endpoint another user owned (a shared device
+// after a sign-out) moves it to the new user. Every function is scoped by `user_id` except the
+// scheduler's delete-by-endpoint after a 404/410.
+
+/// Subscriptions one user may have; the oldest go first past this.
+pub const MAX_SUBSCRIPTIONS: i64 = 20
+
+@derive(sql.Row, Eq, Show)
+pub struct Subscription {
+    pub id: str
+    pub endpoint: str
+    pub user_agent: Option<str>
+    pub created_at: i64
+}
+
+/// Saves `endpoint` for `user_id` (moving it from whoever had it) and trims the user's oldest
+/// subscriptions past `MAX_SUBSCRIPTIONS`.
+pub fn save_subscription(user_id: str, id: str, endpoint: str, p256dh: Option<str>, auth: Option<str>, user_agent: Option<str>, now: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"""
+            INSERT INTO push_subscriptions(id, user_id, endpoint, p256dh, auth, user_agent, created_at)
+            VALUES($id, $user_id, $endpoint, $p256dh, $auth, $user_agent, $now)
+            ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh,
+              auth = excluded.auth, user_agent = excluded.user_agent, created_at = excluded.created_at
+            """)?
+        let ids = tx.query_as<Subscription>(sql"""
+            SELECT id, endpoint, user_agent, created_at FROM push_subscriptions WHERE user_id = $user_id
+            ORDER BY created_at DESC, rowid DESC
+            """)?
+        let kept: i64 = 0
+        for s in ids {
+            kept = kept + 1
+            if kept > MAX_SUBSCRIPTIONS {
+                let old = s.id.clone()
+                let _ = tx.exec(sql"DELETE FROM push_subscriptions WHERE id = $old")?
+            }
+        }
+    })?
+}
+
+/// `user_id`'s subscriptions, newest first.
+pub fn list_subscriptions(user_id: str) -> Vec<Subscription> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, endpoint, user_agent, created_at FROM push_subscriptions WHERE user_id = $user_id
+        ORDER BY created_at DESC, rowid DESC
+        """.query_as<Subscription>()?
+}
+
+/// Removes `user_id`'s subscription with this endpoint; false when it isn't theirs.
+pub fn remove_subscription_endpoint(user_id: str, endpoint: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM push_subscriptions WHERE user_id = $user_id AND endpoint = $endpoint".exec()? > 0
+}
+
+/// Removes `user_id`'s subscription `id`; false when it isn't theirs.
+pub fn remove_subscription(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM push_subscriptions WHERE user_id = $user_id AND id = $id".exec()? > 0
+}
+
+/// The push service said the endpoint is gone (404/410).
+pub fn drop_endpoint(endpoint: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM push_subscriptions WHERE endpoint = $endpoint".exec()?
+}

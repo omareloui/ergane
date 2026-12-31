@@ -42,6 +42,10 @@ ci:
 build:
     {{ blood }} build --release -o target/ergane
 
+# New VAPID key pair for push (see scripts/vapid-keygen)
+vapid-keygen:
+    scripts/vapid-keygen
+
 # Any other blood verb (`just blood pkg why sql`)
 blood *args:
     {{ blood }} {{ args }}

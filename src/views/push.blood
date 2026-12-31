@@ -1,0 +1,66 @@
+namespace ergane.views
+
+// Notifications: the settings card (enable on this device, devices, test) and its device list.
+// Subscribing happens in the browser (Alpine `pushSetup` in static/app.js): the permission prompt
+// must come from a click.
+
+/// A subscribed device.
+pub struct DeviceItem {
+    pub id: str
+    /// A short name from the user agent (`Chrome on Android`).
+    pub name: str
+    /// `Mon 5 Jan 2026`
+    pub added: str
+}
+
+/// The notifications card on /settings. `enabled`: the server has VAPID keys.
+pub fn notifications_card(csrf: str, enabled: bool) -> html.Html {
+    if !enabled {
+        return html"""
+            <section class="card stack" id="notifications">
+            <h2>Notifications</h2>
+            <p class="muted">Push notifications aren't set up on this server. Timers still alert in the open page.</p>
+            </section>
+            """
+    }
+    html"""
+        <section class="card stack" id="notifications" x-data="pushSetup">
+        <h2>Notifications</h2>
+        <p class="muted">Get an alert when a pomodoro phase or countdown ends, even with the screen locked.
+        On iPhone and iPad, add Ergane to the Home Screen first and open it from there.</p>
+        <p class="small" role="status" x-text="status"></p>
+        <div class="actions">
+        <button type="button" class="primary" x-on:click="enable" x-show="canEnable" x-cloak>Enable on this device</button>
+        <button type="button" x-on:click="disable" x-show="subscribed" x-cloak>Turn off on this device</button>
+        </div>
+        <div id="push-devices" hx-get="/push/devices" hx-trigger="load, push-changed from:body" hx-swap="innerHTML"></div>
+        <form method="post" action="/push/test" hx-post="/push/test" hx-target="#toast" hx-swap="innerHTML" class="inline">
+        ${csrf_input(csrf)}<button type="submit">Send a test notification</button>
+        </form>
+        </section>
+        """
+}
+
+/// The device list partial (`GET /push/devices`).
+pub fn device_list(items: Vec<DeviceItem>, csrf: str) -> html.Html {
+    if items.is_empty() {
+        return html"<p class=\"empty\">No devices get notifications yet.</p>"
+    }
+    let rows: Vec<html.Html> = []
+    for d in items {
+        rows.push(html"""
+            <li class="row">
+            <span class="grow">${d.name} <small class="muted">added ${d.added}</small></span>
+            <form method="post" action="/push/devices/${d.id}/delete" hx-post="/push/devices/${d.id}/delete" hx-target="#push-devices" hx-swap="innerHTML" class="inline">
+            ${csrf_input(csrf)}<button type="submit" class="quiet">Remove</button>
+            </form>
+            </li>
+            """)
+    }
+    html"<ul class=\"list\">$rows</ul>"
+}
+
+/// A toast with a line of text.
+pub fn toast_text(text: str) -> html.Html {
+    html"<div class=\"toast\" role=\"status\" x-data=\"toast\"><span>$text</span></div>"
+}

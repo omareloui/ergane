@@ -10,6 +10,8 @@ pub struct NavUser {
     pub timer: Option<TimerBarView>
     /// Whether the page shows the timer bar (`/track` shows the timer itself).
     pub bar: bool
+    /// The server can send push notifications (VAPID keys configured).
+    pub push: bool = false
 }
 
 @derive(std.Json)
@@ -29,6 +31,9 @@ pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
         <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false}'>
         <title>$title · Ergane</title>
         <link rel="stylesheet" href="/static/app.css">
+        <link rel="manifest" href="/manifest.webmanifest">
+        <meta name="theme-color" content="#0f766e">
+        <meta name="apple-mobile-web-app-capable" content="yes">
         <script src="/static/vendor/htmx-2.0.11.min.js" defer></script>
         <script src="/static/app.js" defer></script>
         <script src="/static/vendor/alpine-csp-3.17.6.min.js" defer></script>

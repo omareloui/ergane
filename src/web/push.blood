@@ -1,0 +1,138 @@
+namespace ergane.web
+
+// Push subscription routes. Subscriptions live in the shared DB, so these run on the shared
+// `sql.Db` before any tenant scope, always scoped by the session's user id.
+
+const ROUTE_PUSH_KEY: u32 = 70
+const ROUTE_PUSH_SUBSCRIBE: u32 = 71
+const ROUTE_PUSH_UNSUBSCRIBE: u32 = 72
+const ROUTE_PUSH_DEVICES: u32 = 73
+const ROUTE_PUSH_DEVICE_DELETE: u32 = 74
+
+/// Largest subscription JSON accepted.
+const MAX_SUBSCRIPTION_BYTES: u64 = 4 * 1024
+
+pub fn push_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/push/vapid-key", ROUTE_PUSH_KEY)?
+    b.add(.Post, "/push/subscribe", ROUTE_PUSH_SUBSCRIBE)?
+    b.add(.Post, "/push/unsubscribe", ROUTE_PUSH_UNSUBSCRIBE)?
+    b.add(.Get, "/push/devices", ROUTE_PUSH_DEVICES)?
+    b.add(.Post, "/push/devices/{id}/delete", ROUTE_PUSH_DEVICE_DELETE)?
+}
+
+pub fn is_push_route(id: u32) -> bool {
+    id >= ROUTE_PUSH_KEY && id <= ROUTE_PUSH_DEVICE_DELETE
+}
+
+@derive(std.Json)
+priv struct KeyReply {
+    key: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SubscriptionKeys {
+    pub p256dh: Option<str>
+    pub auth: Option<str>
+}
+
+/// `PushSubscription.toJSON()` as the browser sends it.
+@derive(std.Json, Eq, Show)
+pub struct SubscriptionJson {
+    pub endpoint: str
+    pub keys: Option<SubscriptionKeys>
+}
+
+/// A subscription body that is allowlisted and small, else the problem.
+pub fn read_subscription(body: [u8]) -> Result<SubscriptionJson, str> {
+    if body.len() > MAX_SUBSCRIPTION_BYTES { return .Err("too large") }
+    let text = std.text.from_utf8_slice(body) ?? return .Err("not UTF-8")
+    let sub = std.json.decode<SubscriptionJson>(text) ?? return .Err("not a subscription")
+    if !ergane.push.endpoint_allowed(sub.endpoint) { return .Err("push service not allowed") }
+    if sub.keys is .Some(k) {
+        if (k.p256dh ?? "").len() > 200 || (k.auth ?? "").len() > 64 { return .Err("bad keys") }
+    }
+    .Ok(sub)
+}
+
+/// Answers a push route for `user` on the shared DB.
+pub fn push_page(state: AppState, req: http.Request, user: UserCtx, now: i64) -> http.Response needs { sql.Db, std.sys.Random, std.Log } {
+    let r = try {
+        match req.route_id {
+            ROUTE_PUSH_KEY => match state.push_key {
+                .Some(k) => http.Response.json(200, KeyReply { key: k.clone() }).with_header("Cache-Control", "no-store")
+                .None => http.Response.status(404)
+            }
+            ROUTE_PUSH_SUBSCRIBE => subscribe(req, user, now)?
+            ROUTE_PUSH_UNSUBSCRIBE => {
+                let sub = match read_subscription(req.body_bytes()) {
+                    .Ok(s) => s
+                    .Err(_) => return http.Response.status(400)
+                }
+                let _ = ergane.store.shared.remove_subscription_endpoint(user.user_id, sub.endpoint)?
+                http.Response.empty(204).with_header("HX-Trigger", "push-changed")
+            }
+            ROUTE_PUSH_DEVICES => devices(user, now)?
+            ROUTE_PUSH_DEVICE_DELETE => {
+                let .Some(id) = path_id(req) else { return not_found() }
+                if !ergane.store.shared.remove_subscription(user.user_id, id)? { return not_found() }
+                if is_htmx(req) { devices(user, now)? } else { see_other("/settings") }
+            }
+            _ => not_found()
+        }
+    }
+    match r {
+        .Ok(resp) => resp
+        .Err(e) => {
+            std.Log.error("push route for ${user.user_id}: $e")
+            server_error()
+        }
+    }
+}
+
+priv fn subscribe(req: http.Request, user: UserCtx, now: i64) -> http.Response needs { sql.Db, std.sys.Random, std.Log } fails { sql.Error } {
+    let sub = match read_subscription(req.body_bytes()) {
+        .Ok(s) => s
+        .Err(why) => {
+            std.Log.warn("push subscribe refused: $why")
+            return http.Response.status(400)
+        }
+    }
+    let .Some(id) = fresh_id() else { return server_error() }
+    let (p256dh, auth): (Option<str>, Option<str>) = match sub.keys {
+        .Some(k) => (k.p256dh.clone(), k.auth.clone())
+        .None => (.None, .None)
+    }
+    let ua = device_name(req.header("User-Agent") ?? "")
+    ergane.store.shared.save_subscription(user.user_id, id, sub.endpoint, p256dh, auth, .Some(ua), now)?
+    http.Response.empty(201).with_header("HX-Trigger", "push-changed").with_header("Cache-Control", "no-store")
+}
+
+priv fn devices(user: UserCtx, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let items: Vec<ergane.views.DeviceItem> = []
+    for s in ergane.store.shared.list_subscriptions(user.user_id)? {
+        let day = ergane.domain.local_date(time.TimeZone.utc(), s.created_at)
+        items.push(ergane.views.DeviceItem {
+            id: s.id.clone(),
+            name: s.user_agent.clone() ?? "A browser",
+            added: ergane.domain.format_day(day),
+        })
+    }
+    page_response(200, ergane.views.device_list(items, user.csrf))
+}
+
+/// `Chrome on Android`, `Safari on iPhone`, … from a user agent; never stores the raw string.
+pub fn device_name(ua: str) -> str {
+    let os = if ua.contains("iPhone") { "iPhone" }
+        else if ua.contains("iPad") { "iPad" }
+        else if ua.contains("Android") { "Android" }
+        else if ua.contains("Windows") { "Windows" }
+        else if ua.contains("Mac OS X") || ua.contains("Macintosh") { "Mac" }
+        else if ua.contains("Linux") { "Linux" }
+        else { "" }
+    let browser = if ua.contains("Edg/") { "Edge" }
+        else if ua.contains("Firefox/") || ua.contains("FxiOS") { "Firefox" }
+        else if ua.contains("Chrome/") || ua.contains("CriOS") { "Chrome" }
+        else if ua.contains("Safari/") { "Safari" }
+        else { "Browser" }
+    if os.is_empty() { browser } else { "$browser on $os" }
+}

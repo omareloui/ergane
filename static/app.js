@@ -29,6 +29,55 @@ document.addEventListener("click", (ev) => {
   select.value = tz;
 });
 
+// Service worker (push notifications; offline arrives later). Root scope via /sw.js.
+if ("serviceWorker" in navigator && document.body && document.body.hasAttribute("hx-headers")) {
+  navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+}
+
+function csrfToken() {
+  try {
+    return JSON.parse(document.body.getAttribute("hx-headers") || "{}")["X-CSRF-Token"] || "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function b64urlToBytes(s) {
+  const pad = "=".repeat((4 - (s.length % 4)) % 4);
+  const raw = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+
+function postJson(url, body) {
+  return fetch(url, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() },
+    body: JSON.stringify(body),
+  });
+}
+
+// A short beep and a buzz when a phase ends while the page is open.
+function chime() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (Ctx) {
+      const ctx = new Ctx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.frequency.value = 880;
+      gain.gain.setValueAtTime(0.2, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.6);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.6);
+    }
+  } catch (_) {}
+  try {
+    if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+  } catch (_) {}
+}
+
 // Alpine components (CSP build: no inline expressions beyond property access and method names).
 document.addEventListener("alpine:init", () => {
   // Typing a rate different from the saved one reveals "apply to which entries" (retro rates).
@@ -110,6 +159,139 @@ document.addEventListener("alpine:init", () => {
     },
     get cls() {
       return { warn: this.over };
+    },
+  }));
+
+  // /track start form: the countdown length shows only for countdowns.
+  window.Alpine.data("startMode", () => ({
+    mode: "timer",
+    pick(ev) {
+      this.mode = ev.target.value;
+    },
+    get countdown() {
+      return this.mode === "countdown";
+    },
+  }));
+
+  // Pomodoro/countdown phase: time left. At zero it alerts in the page (sound, vibration and,
+  // with permission, a notification tagged with the session so the push replaces it), then asks
+  // the bar to refresh once the scheduler (5 s tick) has moved the session on.
+  window.Alpine.data("countdown", () => ({
+    ends: 0,
+    skew: 0,
+    now: Date.now(),
+    handle: null,
+    fired: false,
+    init() {
+      const d = this.$el.dataset;
+      this.ends = Number(d.ends) || 0;
+      const serverNow = Number(d.now) || Date.now();
+      this.skew = serverNow - Date.now();
+      // Already over when rendered: just wait for the scheduler, don't alert again.
+      this.fired = this.ends <= serverNow;
+      if (this.fired) this.refreshSoon(4000);
+      this.tick();
+      this.handle = setInterval(() => this.tick(), 1000);
+    },
+    destroy() {
+      clearInterval(this.handle);
+    },
+    tick() {
+      this.now = Date.now() + this.skew;
+      if (!this.fired && this.now >= this.ends) {
+        this.fired = true;
+        this.alert();
+        this.refreshSoon(6000);
+      }
+    },
+    refreshSoon(ms) {
+      setTimeout(() => {
+        if (window.htmx) window.htmx.trigger(document.body, "timer-changed");
+      }, ms);
+    },
+    alert() {
+      chime();
+      const d = this.$el.dataset;
+      if (!("Notification" in window) || Notification.permission !== "granted") return;
+      const opts = { body: d.body || "", tag: d.session || "ergane", renotify: true, data: { url: "/track" } };
+      if (navigator.serviceWorker) {
+        navigator.serviceWorker.ready.then((reg) => reg.showNotification(d.title || "Ergane", opts)).catch(() => {});
+      }
+    },
+    get label() {
+      const s = Math.max(0, Math.ceil((this.ends - this.now) / 1000));
+      const pad = (n) => String(n).padStart(2, "0");
+      const h = Math.floor(s / 3600);
+      const m = Math.floor(s / 60) % 60;
+      return (h > 0 ? h + ":" + pad(m) : String(m)) + ":" + pad(s % 60);
+    },
+  }));
+
+  // Settings: subscribe this device to push. Permission must be asked from a click.
+  window.Alpine.data("pushSetup", () => ({
+    status: "",
+    supported: false,
+    subscribed: false,
+    permission: "default",
+    async init() {
+      this.supported = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+      if (!this.supported) {
+        this.status = /iPhone|iPad/.test(navigator.userAgent)
+          ? "Add Ergane to the Home Screen and open it from there to turn on notifications."
+          : "This browser can't receive push notifications.";
+        return;
+      }
+      this.permission = Notification.permission;
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        this.subscribed = !!(await reg.pushManager.getSubscription());
+      } catch (_) {}
+      this.describe();
+    },
+    describe() {
+      if (this.permission === "denied") this.status = "Notifications are blocked for this site in the browser settings.";
+      else if (this.subscribed) this.status = "This device gets notifications.";
+      else this.status = "This device doesn't get notifications yet.";
+    },
+    get canEnable() {
+      return this.supported && !this.subscribed && this.permission !== "denied";
+    },
+    async enable() {
+      try {
+        this.permission = await Notification.requestPermission();
+        if (this.permission !== "granted") return this.describe();
+        const keyRes = await fetch("/push/vapid-key", { credentials: "same-origin" });
+        if (!keyRes.ok) throw new Error("no key");
+        const { key } = await keyRes.json();
+        const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+        await navigator.serviceWorker.ready;
+        let sub = await reg.pushManager.getSubscription();
+        if (!sub) {
+          sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64urlToBytes(key) });
+        }
+        const res = await postJson("/push/subscribe", sub.toJSON());
+        if (!res.ok) throw new Error("subscribe " + res.status);
+        this.subscribed = true;
+        this.describe();
+        if (window.htmx) window.htmx.trigger(document.body, "push-changed");
+      } catch (_) {
+        this.status = "Couldn't turn on notifications. Try again.";
+      }
+    },
+    async disable() {
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        const sub = await reg.pushManager.getSubscription();
+        if (sub) {
+          await postJson("/push/unsubscribe", { endpoint: sub.endpoint });
+          await sub.unsubscribe();
+        }
+        this.subscribed = false;
+        this.describe();
+        if (window.htmx) window.htmx.trigger(document.body, "push-changed");
+      } catch (_) {
+        this.status = "Couldn't turn off notifications. Try again.";
+      }
     },
   }));
 

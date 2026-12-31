@@ -1,0 +1,170 @@
+namespace ergane.web
+
+// Pomodoro and countdown routes (tenant scope), the service worker's notification feed and the
+// test push. Every route here (and the timer routes) can change when the scheduler next needs
+// this user: `touches_timer` tells `in_tenant` to rewrite `timer_due` after the tenant commit.
+
+const ROUTE_TASK_POMODORO: u32 = 60
+const ROUTE_TASK_COUNTDOWN: u32 = 61
+const ROUTE_SESSION_STOP: u32 = 62
+const ROUTE_SESSION_SKIP: u32 = 63
+const ROUTE_SESSION_CURRENT: u32 = 64
+const ROUTE_PUSH_PENDING: u32 = 65
+const ROUTE_PUSH_TEST: u32 = 66
+
+pub fn session_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Post, "/tasks/{id}/pomodoro", ROUTE_TASK_POMODORO)?
+    b.add(.Post, "/tasks/{id}/countdown", ROUTE_TASK_COUNTDOWN)?
+    b.add(.Post, "/sessions/stop", ROUTE_SESSION_STOP)?
+    b.add(.Post, "/sessions/skip", ROUTE_SESSION_SKIP)?
+    b.add(.Get, "/sessions/current", ROUTE_SESSION_CURRENT)?
+    b.add(.Get, "/api/push/pending", ROUTE_PUSH_PENDING)?
+    b.add(.Post, "/push/test", ROUTE_PUSH_TEST)?
+}
+
+pub fn is_session_route(id: u32) -> bool {
+    id >= ROUTE_TASK_POMODORO && id <= ROUTE_PUSH_TEST
+}
+
+/// Routes after which `timer_due` is rewritten from the tenant.
+pub fn touches_timer(id: u32) -> bool {
+    id == ROUTE_TASK_POMODORO || id == ROUTE_TASK_COUNTDOWN || id == ROUTE_SESSION_STOP
+        || id == ROUTE_SESSION_SKIP || id == ROUTE_PUSH_TEST || is_timer_route(id)
+}
+
+/// Answers a session route inside the tenant scope.
+pub fn session_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    match req.route_id {
+        ROUTE_TASK_POMODORO => {
+            let .Some(id) = path_id(req) else { return not_found() }
+            start_mode(req, id, "pomodoro", now)?
+        }
+        ROUTE_TASK_COUNTDOWN => {
+            let .Some(id) = path_id(req) else { return not_found() }
+            start_mode(req, id, "countdown", now)?
+        }
+        ROUTE_SESSION_STOP => {
+            let _ = ergane.store.tenant.stop_session(now, user_cap()?)?
+            changed(req, "/track")
+        }
+        ROUTE_SESSION_SKIP => match ergane.store.tenant.skip_break(now)? {
+            .Skipped => changed(req, "/track")
+            .NotOnBreak | .NoSession => {
+                if is_htmx(req) { changed(req, "/track") } else { see_other("/track") }
+            }
+        }
+        ROUTE_SESSION_CURRENT => page_response(200, ergane.views.timer_bar(nav.timer, nav.csrf))
+        ROUTE_PUSH_PENDING => pending_notices(now)?
+        ROUTE_PUSH_TEST => push_test(req, now)?
+        _ => not_found()
+    }
+}
+
+// --- Starting ---------------------------------------------------------------------------------
+
+/// The user's pomodoro defaults, overridden by any valid fields in `f` (`work_min`,
+/// `short_break_min`, `long_break_min`, `cycles_before_long`).
+priv fn pomo_config(f: Vec<(str, str)>) -> ergane.domain.PomoConfig needs { sql.Db } fails { sql.Error } {
+    let base = match ergane.store.tenant.get_settings()? {
+        .Some(s) => ergane.domain.PomoConfig {
+            work_min: s.pomo_work_min,
+            short_break_min: s.pomo_short_break_min,
+            long_break_min: s.pomo_long_break_min,
+            cycles_before_long: s.pomo_cycles_before_long,
+        }
+        .None => ergane.domain.PomoConfig { work_min: 25, short_break_min: 5, long_break_min: 15, cycles_before_long: 4 }
+    }
+    ergane.domain.PomoConfig {
+        work_min: int_field(f, "work_min") ?? base.work_min,
+        short_break_min: int_field(f, "short_break_min") ?? base.short_break_min,
+        long_break_min: int_field(f, "long_break_min") ?? base.long_break_min,
+        cycles_before_long: int_field(f, "cycles_before_long") ?? base.cycles_before_long,
+    }.clamped()
+}
+
+/// A small whole number from a form field (1..=10 000), else `None`.
+priv fn int_field(f: Vec<(str, str)>, name: str) -> Option<i64> {
+    let raw = field(f, name).trim()
+    if raw.is_empty() || raw.len() > 5 { return .None }
+    let n = std.num.parse_i64(raw) ?? return .None
+    if n < 1 || n > 10_000 { .None } else { .Some(n) }
+}
+
+/// Countdown minutes: `custom_minutes` when filled in, else `minutes`; 1..=600.
+pub fn countdown_minutes(f: Vec<(str, str)>) -> Option<i64> {
+    let m = int_field(f, "custom_minutes") ?? (int_field(f, "minutes") ?? return .None)
+    if m > ergane.domain.MAX_COUNTDOWN_MIN { .None } else { .Some(m) }
+}
+
+/// Starts `mode` (`timer`, `pomodoro`, `countdown`) on `task_id`.
+pub fn start_mode(req: http.Request, task_id: str, mode: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if mode == "timer" || mode.is_empty() { return start(req, task_id, now)? }
+    if !ergane.store.valid_id(task_id) { return not_found() }
+    let f = form_pairs(req)
+    let kind = ergane.domain.parse_session_kind(mode) ?? return message(400, "Unknown mode", "Pick a timer, a pomodoro or a countdown.")
+    let minutes: i64 = match kind {
+        .Countdown => countdown_minutes(f) ?? return message(400, "How long?", "Pick a countdown length between 1 and ${ergane.domain.MAX_COUNTDOWN_MIN} minutes.")
+        .Pomodoro => 0
+    }
+    let start = ergane.store.tenant.SessionStart { kind, config: pomo_config(f)?, minutes }
+    let .Some(id) = fresh_id() else { return server_error() }
+    match ergane.store.tenant.start_session(id, task_id, start, now, user_cap()?)? {
+        .Missing => not_found()
+        .Archived => message(409, "Archived", "This task or its project is archived. Restore it to track time on it.")
+        .Started => changed(req, safe_back(field(f, "back")))
+    }
+}
+
+// --- Timer bar --------------------------------------------------------------------------------
+
+/// The active session as the bar shows it.
+pub fn session_bar_view(s: ergane.store.tenant.SessionRow, now: i64, cap: i64) -> ergane.views.TimerBarView {
+    let kind = s.session_kind()
+    let c = s.config()
+    let state = s.state()
+    let next = match kind {
+        .Pomodoro => ergane.domain.next_phase(c, state)
+        .Countdown => ergane.domain.PhaseState { phase: .Done, cycle: state.cycle, started_at: state.ends_at, ends_at: state.ends_at }
+    }
+    ergane.views.TimerBarView {
+        task_id: s.task_id.clone(),
+        task_title: s.task_title.clone(),
+        project_id: s.project_id.clone(),
+        project_name: s.project_name.clone(),
+        started_at: s.phase_started_at,
+        now,
+        cap_ms: cap,
+        session: .Some(ergane.views.SessionBar {
+            id: s.id.clone(),
+            label: ergane.domain.phase_label(kind, state.phase),
+            pomodoro: kind == .Pomodoro,
+            on_break: state.phase.is_break(),
+            cycle: state.cycle,
+            ends_at: s.phase_ends_at,
+            next_title: ergane.domain.phase_message(kind, c, next, s.task_title).0,
+        }),
+    }
+}
+
+// --- Notifications ----------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct NoticesReply {
+    notices: Vec<ergane.store.tenant.Notice>
+}
+
+/// `GET /api/push/pending`: what the service worker shows after a push. Marks them delivered.
+priv fn pending_notices(now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let notices = ergane.store.tenant.take_notices(now)?
+    http.Response.json(200, NoticesReply { notices }).with_header("Cache-Control", "no-store")
+}
+
+/// `POST /push/test`: queues a notification; the scheduler pushes it within a tick.
+priv fn push_test(req: http.Request, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let .Some(id) = fresh_id() else { return server_error() }
+    ergane.store.tenant.queue_notification(id, "Test notification", "Notifications work on this device.", "/settings", now)?
+    if is_htmx(req) {
+        return page_response(200, ergane.views.toast_text("Test sent. It should arrive within a few seconds."))
+    }
+    see_other("/settings")
+}

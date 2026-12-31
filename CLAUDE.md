@@ -40,7 +40,7 @@ src/store/            migrations (shared + tenant sets), tenant.blood (ids, path
 src/store/shared/     shared-DB tables (users, sessions, …): fns take user_id
 src/store/tenant/     tenant-DB tables (profile, …): no user_id, run inside the user's tenant scope
 src/domain/           pure logic (money, rounding, rates, …) — most tests live here
-src/push/             VAPID/ES256, sender, scheduler
+src/push/             VAPID/ES256, sender, scheduler (runs on the server's 5 s tick, see below)
 src/spike/            spike tests (`net`- and `spike`-tagged, not run in CI)
 static/               app.css, app.js, vendor/ (versioned file names, see vendor/VERSIONS)
 ```
@@ -92,6 +92,22 @@ Tests are `*_tests.blood` beside the code.
   components with `Alpine.data` in `static/app.js`; inline expressions are limited.
 - Every non-GET route needs a session CSRF token (`X-CSRF-Token` from `<body hx-headers>`, or a
   `_csrf` hidden field) and a same-origin `Origin`/`Sec-Fetch-Site`.
+
+## Timers and push (Phase 5)
+
+- Pomodoro/countdown sessions live in the tenant (`timer_sessions`); a work phase is a running
+  entry with `source` = kind. Starting/stopping anything ends the active session in the same tx.
+- `timer_due` (shared) = when a tenant next needs the scheduler. `in_tenant` rewrites it after any
+  route in `touches_timer` (from `ergane.store.tenant.next_due`, outside the tenant scope);
+  startup rebuilds it from every tenant.
+- `ergane.push.Scheduler.tick` runs from `serve`'s `on_tick` (`sql.Db` isn't shareable across
+  tasks): advances due sessions, pushes (payload-less, VAPID) to the user's devices. Each send
+  can block the reactor up to its 3 s client timeout (one per device per phase change).
+- Notifications are queued in tenant `push_pending` (`sent_at` = pushed, `delivered_at` = read by
+  the service worker via `/api/push/pending`); `tag` = session id dedupes with the in-page alert.
+- Push endpoints must pass `ergane.push.endpoint_allowed` (https + known push hosts: no SSRF).
+- `scripts/vapid-keygen` prints a key pair; without keys push is off and timers still alert in
+  the open page.
 
 ## Working rules
 

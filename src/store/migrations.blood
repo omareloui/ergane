@@ -18,6 +18,7 @@ pub fn tenant_migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 1, name: "tenant_init", up: TENANT_0001_INIT },
         sql.Migration { version: 2, name: "tenant_avatar", up: TENANT_0002_AVATAR },
         sql.Migration { version: 3, name: "tenant_entries_ended", up: TENANT_0003_ENTRIES_ENDED },
+        sql.Migration { version: 4, name: "tenant_push_sent", up: TENANT_0004_PUSH_SENT },
     ]
 }
 
@@ -172,4 +173,14 @@ const TENANT_0002_AVATAR: str = """
 /// on every page.
 const TENANT_0003_ENTRIES_ENDED: str = """
     CREATE INDEX time_entries_ended ON time_entries(ended_at);
+    """
+
+/// Which notifications already went out as a push (`sent_at`), so a test push and a phase change
+/// share one outbox; `tag` (the session id) lets an in-page alert and the push replace each
+/// other on the device. Active sessions are looked up on every page.
+const TENANT_0004_PUSH_SENT: str = """
+    ALTER TABLE push_pending ADD COLUMN sent_at INTEGER;
+    ALTER TABLE push_pending ADD COLUMN tag TEXT;
+    CREATE INDEX push_pending_sent ON push_pending(sent_at);
+    CREATE INDEX timer_sessions_ended ON timer_sessions(ended_at);
     """

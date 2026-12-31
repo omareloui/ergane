@@ -1,0 +1,41 @@
+namespace ergane.store.shared
+
+// The scheduler's index (shared DB): when each user's tenant next needs a scheduler visit (a
+// phase ends, a notification waits for its push). One row per user at most. Written after every
+// tenant commit that changes a session or queues a notification, never inside a tenant tx; the
+// startup rebuild repairs a crash in between.
+
+/// Sets `user_id`'s due time, or removes it when `due` is `None`.
+pub fn set_timer_due(user_id: str, due: Option<i64>) needs { sql.Db } fails { sql.Error } {
+    match due {
+        .Some(at) => {
+            let _ = sql"""
+                INSERT INTO timer_due(user_id, due_at) VALUES($user_id, $at)
+                ON CONFLICT(user_id) DO UPDATE SET due_at = excluded.due_at
+                """.exec()?
+        }
+        .None => {
+            let _ = sql"DELETE FROM timer_due WHERE user_id = $user_id".exec()?
+        }
+    }
+}
+
+/// A user whose tenant is due.
+@derive(sql.Row, Eq, Show)
+pub struct DueUser {
+    pub user_id: str
+    pub due_at: i64
+}
+
+/// Users due at or before `now`, earliest first, at most `limit`.
+pub fn due_users(now: i64, limit: i64) -> Vec<DueUser> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT user_id, due_at FROM timer_due WHERE due_at <= $now ORDER BY due_at, user_id LIMIT $limit".query_as<DueUser>()?
+}
+
+/// Every user id (the startup rebuild walks tenants of known users only).
+pub fn all_user_ids() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id AS user_id, 0 AS due_at FROM users ORDER BY id".query_as<DueUser>()?
+    let out: Vec<str> = []
+    for r in rows { out.push(r.user_id.clone()) }
+    out
+}

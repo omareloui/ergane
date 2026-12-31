@@ -1,0 +1,266 @@
+namespace ergane.push
+
+// The timer scheduler. `main` calls `Scheduler.tick` from the server's 5 s tick on the reactor
+// thread (`sql.Db` isn't shareable across tasks, and the work is a few small transactions, like
+// a request). Each tick:
+//
+// 1. resends pushes that got a 429/5xx last tick (once),
+// 2. reads shared `timer_due` rows that are due; for each user, in their tenant DB: moves due
+//    sessions forward (entries, notifications), marks queued notifications as pushed, and reads
+//    when the tenant is next due,
+// 3. back on the shared DB: updates or deletes `timer_due`, then pushes to the user's devices
+//    (404/410 drops the subscription).
+//
+// Startup rebuilds `timer_due` from every tenant, which also repairs a crash between a tenant
+// commit and the shared write. Once a day it does housekeeping.
+
+/// Seconds between ticks (`ServeOptions.tick_ms`).
+pub const TICK_MS: u64 = 5_000
+/// Users handled per tick; the rest wait for the next one.
+const USERS_PER_TICK: i64 = 50
+/// A tenant that failed to open is retried this much later.
+const ERROR_BACKOFF_MS: i64 = 60_000
+/// Housekeeping period.
+pub const HOUSEKEEPING_MS: i64 = 24 * 3_600_000
+/// Notifications kept this long.
+const NOTICE_KEEP_MS: i64 = 7 * 24 * 3_600_000
+
+/// A push to try again on the next tick.
+@derive(Eq, Show)
+priv struct RetryPush {
+    endpoint: str
+}
+
+/// Scheduler state kept between ticks.
+pub struct Scheduler {
+    tenants_dir: str
+    vapid: Option<Vapid>
+    jwts: JwtCache
+    retries: Vec<RetryPush>
+    next_housekeeping: i64
+}
+
+pub fn Scheduler.new(tenants_dir: str, move vapid: Option<Vapid>, now: i64) -> Scheduler {
+    Scheduler {
+        tenants_dir: tenants_dir.clone(),
+        vapid,
+        jwts: JwtCache.new(),
+        retries: [],
+        next_housekeeping: now + HOUSEKEEPING_MS,
+    }
+}
+
+/// What one tick did (for tests and logs).
+@derive(Copy, Eq, Show)
+pub struct TickReport {
+    /// Users whose tenant was visited.
+    pub users: i64
+    /// Sessions that moved to a new phase.
+    pub advanced: i64
+    /// Push requests the push services accepted.
+    pub pushed: i64
+    /// Subscriptions dropped (404/410).
+    pub dropped: i64
+}
+
+/// What a tenant visit found.
+@derive(Copy, Eq, Show)
+priv struct Visit {
+    advanced: i64
+    notify: bool
+    next_due: Option<i64>
+}
+
+/// One scheduler pass at wall-clock `now` (unix ms). Failures are logged, never raised: the
+/// server keeps serving.
+pub fn Scheduler.tick(mut s: Scheduler, now: i64) -> TickReport needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.Log } {
+    let report = TickReport { users: 0, advanced: 0, pushed: 0, dropped: 0 }
+    s.resend(mut report, now)
+    let due = try { ergane.store.shared.due_users(now, USERS_PER_TICK)? } catch {
+        e => {
+            std.Log.error("scheduler: reading timer_due failed: $e")
+            return report
+        }
+    }
+    for d in due {
+        report.users = report.users + 1
+        let visit = visit_tenant(s.tenants_dir, d.user_id, now)
+        let .Some(v) = visit else {
+            // Couldn't open the tenant: try again later rather than every tick.
+            set_due(d.user_id, .Some(now + ERROR_BACKOFF_MS))
+            continue
+        }
+        report.advanced = report.advanced + v.advanced
+        set_due(d.user_id, v.next_due)
+        if v.notify { s.push_user(d.user_id, mut report, now) }
+    }
+    if now >= s.next_housekeeping {
+        s.next_housekeeping = now + HOUSEKEEPING_MS
+        housekeeping(s.tenants_dir, now)
+    }
+    report
+}
+
+priv fn set_due(user_id: str, due: Option<i64>) needs { sql.Db, std.Log } {
+    try { ergane.store.shared.set_timer_due(user_id, due)? } catch {
+        e => std.Log.error("scheduler: timer_due for $user_id: $e")
+    }
+}
+
+/// Opens `user_id`'s tenant, moves due sessions, takes queued notifications. `None` on errors
+/// (logged).
+priv fn visit_tenant(dir: str, user_id: str, now: i64) -> Option<Visit> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let .Some(path) = (try ergane.store.tenant_path(dir, user_id)).ok() else {
+        std.Log.error("scheduler: bad user id in timer_due")
+        return .None
+    }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        // Account deleted mid-flight: nothing to schedule.
+        return .Some(Visit { advanced: 0, notify: false, next_due: .None })
+    }
+    let r = try {
+        provide { sql.sqlite.Open(path, trusted: true, busy_ms: ergane.store.TENANT_BUSY_MS) } {
+            let _ = ergane.store.migrate_tenant()?
+            let cap = match ergane.store.tenant.get_settings()? {
+                .Some(st) => ergane.domain.cap_ms(st.max_timer_min)
+                .None => ergane.domain.cap_ms(600)
+            }
+            let advanced = ergane.store.tenant.advance_due(now, cap)?
+            let unsent = ergane.store.tenant.take_unsent(now)?
+            Visit { advanced, notify: unsent > 0, next_due: ergane.store.tenant.next_due()? }
+        }
+    }
+    match r {
+        .Ok(v) => .Some(v)
+        .Err(e) => {
+            std.Log.error("scheduler: tenant $user_id: $e")
+            .None
+        }
+    }
+}
+
+/// Pushes to every device of `user_id`.
+priv fn Scheduler.push_user(mut s: Scheduler, user_id: str, mut report: TickReport, now: i64) needs { sql.Db, http.Client, std.Log } {
+    let .Some(v) = s.vapid else { return }
+    let subs = try { ergane.store.shared.list_subscriptions(user_id)? } catch {
+        e => {
+            std.Log.error("scheduler: subscriptions of $user_id: $e")
+            return
+        }
+    }
+    for sub in subs {
+        let outcome = send_push(v, mut s.jwts, sub.endpoint, now)
+        s.record(sub.endpoint, outcome, true, mut report)
+    }
+}
+
+/// Resends last tick's 429/5xx pushes, once.
+priv fn Scheduler.resend(mut s: Scheduler, mut report: TickReport, now: i64) needs { sql.Db, http.Client, std.Log } {
+    if s.retries.is_empty() { return }
+    let .Some(v) = s.vapid else {
+        s.retries.clear()
+        return
+    }
+    for r in move std.mem.take(mut s.retries) {
+        let outcome = send_push(v, mut s.jwts, r.endpoint, now)
+        s.record(r.endpoint, outcome, false, mut report)
+    }
+}
+
+priv fn Scheduler.record(mut s: Scheduler, endpoint: str, outcome: PushOutcome, may_retry: bool, mut report: TickReport) needs { sql.Db, std.Log } {
+    match outcome {
+        .Sent => report.pushed = report.pushed + 1
+        .Gone => {
+            report.dropped = report.dropped + 1
+            try { ergane.store.shared.drop_endpoint(endpoint)? } catch {
+                e => std.Log.error("scheduler: dropping a gone subscription: $e")
+            }
+        }
+        .Retry { status } => {
+            std.Log.warn("push: status $status from ${endpoint_audience(endpoint) ?? "?"}${if may_retry { ", retrying next tick" } else { "" }}")
+            if may_retry { s.retries.push(RetryPush { endpoint: endpoint.clone() }) }
+        }
+        .Failed { status } => std.Log.warn("push: refused with status $status by ${endpoint_audience(endpoint) ?? "?"}")
+        .Refused => std.Log.warn("push: endpoint not on the allowlist")
+    }
+}
+
+// --- Startup and housekeeping -----------------------------------------------------------------
+
+/// Rewrites `timer_due` from every user's tenant (startup). Returns how many users are due.
+pub fn rebuild_timer_due(dir: str) -> i64 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let ids = try { ergane.store.shared.all_user_ids()? } catch {
+        e => {
+            std.Log.error("scheduler: rebuild: listing users failed: $e")
+            return 0
+        }
+    }
+    let n: i64 = 0
+    for id in ids {
+        let .Some(due) = tenant_next_due(dir, id) else { continue }
+        set_due(id, due)
+        if due.is_some() { n = n + 1 }
+    }
+    n
+}
+
+/// `Some(next due)` for a tenant (`Some(None)`: nothing scheduled), `None` on errors.
+priv fn tenant_next_due(dir: str, user_id: str) -> Option<Option<i64>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let .Some(path) = (try ergane.store.tenant_path(dir, user_id)).ok() else { return .None }
+    if !(std.sys.Fs.exists(path) ?? false) { return .Some(.None) }
+    let r = try {
+        provide { sql.sqlite.Open(path, trusted: true, busy_ms: ergane.store.TENANT_BUSY_MS) } {
+            let _ = ergane.store.migrate_tenant()?
+            ergane.store.tenant.next_due()?
+        }
+    }
+    match r {
+        .Ok(d) => .Some(d)
+        .Err(e) => {
+            std.Log.error("scheduler: rebuild: tenant $user_id: $e")
+            .None
+        }
+    }
+}
+
+/// Daily: expired sessions (shared), week-old notifications and a WAL checkpoint per tenant, and
+/// a checkpoint of the shared DB.
+pub fn housekeeping(dir: str, now: i64) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    try {
+        let n = ergane.store.shared.purge_expired_sessions(now)?
+        std.Log.info("housekeeping: expired sessions purged: $n")
+    } catch {
+        e => std.Log.error("housekeeping: session purge failed: $e")
+    }
+    let ids = try { ergane.store.shared.all_user_ids()? } catch {
+        e => {
+            std.Log.error("housekeeping: listing users failed: $e")
+            return
+        }
+    }
+    let purged: i64 = 0
+    for id in ids {
+        purged = purged + tenant_housekeeping(dir, id, now)
+    }
+    std.Log.info("housekeeping: old notifications purged: $purged")
+}
+
+priv fn tenant_housekeeping(dir: str, user_id: str, now: i64) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let .Some(path) = (try ergane.store.tenant_path(dir, user_id)).ok() else { return 0 }
+    if !(std.sys.Fs.exists(path) ?? false) { return 0 }
+    let r = try {
+        provide { sql.sqlite.Open(path, trusted: true, busy_ms: ergane.store.TENANT_BUSY_MS) } {
+            let _ = ergane.store.migrate_tenant()?
+            let n = ergane.store.tenant.purge_notices(now - NOTICE_KEEP_MS)?
+            let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
+            n
+        }
+    }
+    match r {
+        .Ok(n) => n
+        .Err(e) => {
+            std.Log.error("housekeeping: tenant $user_id: $e")
+            0
+        }
+    }
+}

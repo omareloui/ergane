@@ -1,0 +1,341 @@
+namespace ergane.web
+
+// Pomodoro/countdown routes, push subscriptions and the scheduler, end to end: requests through
+// `App.Ergane`, ticks through `ergane.push.Scheduler` against the same shared DB, push services
+// stubbed (`http.Client.Stub`). Helpers come from app_tests/domain_tests/tracking_tests.
+
+priv const PUSH_PUB: str = "BDra9z4m5OZLs94CslgPIBEMDi9TQSMUswJyDZaS8hIsoqNk7C6wuzIYyhbYsNteJnKT-MZ2pVtLuq6i6RLIfls"
+priv const PUSH_PRIV: str = "bB8qkwtEXneBmqO8xd7n8AESIzRFVmd4iZqrvM3e7_E"
+priv const MIN_MS: i64 = 60_000
+
+priv fn push_state() -> AppState {
+    AppState { push_key: .Some(PUSH_PUB), ..test_state() }
+}
+
+priv fn scheduler() -> ergane.push.Scheduler needs { std.sys.Clock } fails { ergane.push.BadVapid } {
+    let v = ergane.push.parse_vapid(PUSH_PUB, PUSH_PRIV, "mailto:ops@example.com")?
+    ergane.push.Scheduler.new(TENANTS, .Some(v), ergane.store.now_ms())
+}
+
+/// The push service answers `status` at `/fcm/send/<name>`.
+priv fn push_service_says(name: str, status: u16) needs { http.ClientStubCtrl } {
+    let body: Vec<u8> = []
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, http.StubMatch.Exact { path: "/fcm/send/$name" }, status, http.ClientHeaders.new(), move body))
+}
+
+priv fn endpoint(name: str) -> str {
+    "https://fcm.googleapis.com/fcm/send/$name"
+}
+
+priv fn subscribe_as(s: str, csrf: str, url: str) -> http.Response needs { http.App } {
+    let body = "{\"endpoint\":\"$url\",\"expirationTime\":null,\"keys\":{\"p256dh\":\"BPk\",\"auth\":\"au\"}}"
+    http.call(.Post, "/push/subscribe", "Cookie: $SESSION_COOKIE=$s\r\nOrigin: $ORIGIN\r\nX-CSRF-Token: $csrf\r\nContent-Type: application/json\r\nUser-Agent: Mozilla/5.0 (Linux; Android 14) Chrome/130.0", body)
+}
+
+/// Push requests sent to `url`.
+priv fn pushes_to(url: str) -> u64 needs { http.ClientStubCtrl } {
+    let n: u64 = 0
+    for r in http.ClientStubCtrl.requests() {
+        if r.url == url { n = n + 1 }
+    }
+    n
+}
+
+priv fn user_of(s: str) -> str needs { sql.Db } fails { sql.Error, std.NotFound } {
+    let hash = ergane.store.shared.token_hash(s)
+    sql"SELECT user_id FROM sessions WHERE token_hash = $hash".scalar_opt<str>()? ?? fail std.NotFound {}
+}
+
+priv fn due_of(s: str) -> Option<i64> needs { sql.Db } fails { sql.Error, std.NotFound } {
+    let id = user_of(s)?
+    sql"SELECT due_at FROM timer_due WHERE user_id = $id".scalar_opt<i64>()?
+}
+
+priv fn pending_json(s: str) -> str needs { http.App } {
+    let r = get_as("/api/push/pending", s)
+    assert r.status == 200
+    body_text(r)
+}
+
+test "pomodoro end to end: start, phase ends, one push, the service worker reads the text" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(push_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, _) = website(s, csrf)?
+        assert subscribe_as(s, csrf, endpoint("dev-a")).status == 201
+        push_service_says("dev-a", 201)
+        let sched = scheduler()?
+        let t0 = ergane.store.now_ms()
+
+        let r = htmx_post("/tasks/$design/pomodoro", s, csrf, "back=/track")
+        assert r.status == 200
+        assert r.header("HX-Trigger") == .Some("timer-changed")
+        assert due_of(s)? == .Some(t0 + 25 * MIN_MS)
+        let bar = body_text(get_as("/timer/bar", s))
+        assert bar.contains("Focus · cycle 1") && bar.contains("x-data=\"countdown\"") && bar.contains("/sessions/stop")
+        assert !bar.contains("Skip break")
+        assert body_text(get_as("/track", s)).contains("Focus · cycle 1")
+
+        // Nothing due yet.
+        assert sched.tick(ergane.store.now_ms()).users == 0
+        advance_min(25)
+        std.sys.Clock.Test.advance(std.time.seconds(3))
+        let rep = sched.tick(ergane.store.now_ms())
+        assert rep.users == 1 && rep.advanced == 1 && rep.pushed == 1
+        assert pushes_to(endpoint("dev-a")) == 1
+        // VAPID auth on the push request.
+        for q in http.ClientStubCtrl.requests() {
+            if q.url == endpoint("dev-a") {
+                let auth = q.headers.get("Authorization") ?? ""
+                assert auth.starts_with("vapid t=ey") && auth.ends_with(", k=$PUSH_PUB")
+                assert q.headers.get("TTL") == .Some("600")
+                assert q.headers.get("Urgency") == .Some("high")
+            }
+        }
+        // Next due: the break end. No second push for the same phase.
+        assert due_of(s)? == .Some(t0 + 30 * MIN_MS)
+        assert sched.tick(ergane.store.now_ms()).pushed == 0
+        assert pushes_to(endpoint("dev-a")) == 1
+
+        let j = pending_json(s)
+        assert j.contains("Work done — take a 5 min break")
+        assert j.contains("\"body\":\"Design\"")
+        let bar2 = body_text(get_as("/timer/bar", s))
+        assert bar2.contains("Short break") && bar2.contains("Skip break")
+
+        // The work phase is one pomodoro entry, stopped at the phase end.
+        let page = body_text(get_as("/track", s))
+        assert page.contains("0:25") || page.contains("25m")
+
+        // Skip the break: work cycle 2 runs.
+        assert htmx_post("/sessions/skip", s, csrf, "").status == 200
+        assert body_text(get_as("/timer/bar", s)).contains("Focus · cycle 2")
+        assert due_of(s)? == .Some(ergane.store.now_ms() + 25 * MIN_MS)
+        // Stop: session over, nothing scheduled.
+        assert htmx_post("/sessions/stop", s, csrf, "").status == 200
+        assert !body_text(get_as("/timer/bar", s)).contains("countdown")
+        assert due_of(s)?.is_none()
+    }
+}
+
+test "countdown: minutes validated; ends with a push; a plain timer ends a session" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(push_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, build) = website(s, csrf)?
+        assert htmx_post("/tasks/$design/countdown", s, csrf, "minutes=0").status == 400
+        assert htmx_post("/tasks/$design/countdown", s, csrf, "minutes=601").status == 400
+        assert htmx_post("/tasks/$design/countdown", s, csrf, "minutes=abc").status == 400
+        // The /track form: mode + preset, custom minutes win.
+        assert htmx_post("/timer/start", s, csrf, "task_id=$design&mode=countdown&minutes=30&custom_minutes=1").status == 200
+        assert due_of(s)? == .Some(ergane.store.now_ms() + MIN_MS)
+        assert body_text(get_as("/timer/bar", s)).contains("Countdown")
+        let sched = scheduler()?
+        advance_min(2)
+        let rep = sched.tick(ergane.store.now_ms())
+        assert rep.advanced == 1
+        assert due_of(s)?.is_none()
+        assert pending_json(s).contains("Time's up")
+        assert tenant_running_of(s)? == 0
+
+        // A plain timer started during a pomodoro ends it.
+        assert htmx_post("/tasks/$design/pomodoro", s, csrf, "").status == 200
+        assert due_of(s)?.is_some()
+        assert htmx_post("/tasks/$build/start", s, csrf, "").status == 200
+        assert due_of(s)?.is_none()
+        assert !body_text(get_as("/timer/bar", s)).contains("x-data=\"countdown\"")
+        // Archived and unknown tasks don't start.
+        assert htmx_post("/tasks/00000000000000000000000000000000/pomodoro", s, csrf, "").status == 404
+    }
+}
+
+priv fn tenant_running_of(s: str) -> i64 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.NotFound, ergane.store.BadTenantId } {
+    let path = ergane.store.tenant_path(TENANTS, user_of(s)?)?
+    provide { sql.sqlite.Open(path, trusted: true, busy_ms: 100) } {
+        tenant_running()?
+    }
+}
+
+priv fn tenant_pomodoro_entries(s: str) -> i64 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.NotFound, ergane.store.BadTenantId } {
+    let path = ergane.store.tenant_path(TENANTS, user_of(s)?)?
+    provide { sql.sqlite.Open(path, trusted: true, busy_ms: 100) } {
+        sql"SELECT COUNT(*) FROM time_entries WHERE source = 'pomodoro'".scalar<i64>()?
+    }
+}
+
+test "scheduler: catch-up after two hours down, two users on one tick, crash repair" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(push_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let a = sign_in("sub-a", "a@x.com")?
+        let ca = csrf_of(a)?
+        let (_, da, _) = website(a, ca)?
+        let b = sign_in("sub-b", "b@x.com")?
+        let cb = csrf_of(b)?
+        let (_, db, _) = website(b, cb)?
+        assert subscribe_as(a, ca, endpoint("dev-a")).status == 201
+        assert subscribe_as(b, cb, endpoint("dev-b")).status == 201
+        push_service_says("dev-a", 201)
+        push_service_says("dev-b", 202)
+        assert htmx_post("/tasks/$da/pomodoro", a, ca, "").status == 200
+        assert htmx_post("/tasks/$db/pomodoro", b, cb, "").status == 200
+
+        // Crash between A's tenant commit and the shared write: the row is gone.
+        let ua = user_of(a)?
+        ergane.store.shared.set_timer_due(ua, .None)?
+        // Restart: the rebuild finds both.
+        assert ergane.push.rebuild_timer_due(TENANTS) == 2
+
+        // Two hours down, then one tick: both advance, one push each.
+        advance_min(120)
+        let sched = scheduler()?
+        let rep = sched.tick(ergane.store.now_ms())
+        assert rep.users == 2 && rep.advanced == 2 && rep.pushed == 2
+        assert pushes_to(endpoint("dev-a")) == 1 && pushes_to(endpoint("dev-b")) == 1
+        assert tenant_pomodoro_entries(a)? == 4
+        assert tenant_pomodoro_entries(b)? == 4
+        assert body_text(get_as("/timer/bar", a)).contains("Long break")
+        // A replayed rebuild + tick changes nothing.
+        let _ = ergane.push.rebuild_timer_due(TENANTS)
+        assert sched.tick(ergane.store.now_ms()).advanced == 0
+        assert tenant_pomodoro_entries(a)? == 4
+    }
+}
+
+test "push: 410 drops the subscription, 5xx retries once, test push goes through the scheduler" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(push_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        assert subscribe_as(s, csrf, endpoint("gone")).status == 201
+        assert subscribe_as(s, csrf, endpoint("busy")).status == 201
+        push_service_says("gone", 410)
+        push_service_says("busy", 503)
+        let devices = body_text(get_as("/push/devices", s))
+        assert devices.contains("Chrome on Android")
+
+        let r = htmx_post("/push/test", s, csrf, "")
+        assert r.status == 200
+        assert body_text(r).contains("Test sent")
+        assert due_of(s)?.is_some()
+        let sched = scheduler()?
+        let rep = sched.tick(ergane.store.now_ms())
+        assert rep.dropped == 1 && rep.pushed == 0
+        assert pushes_to(endpoint("busy")) == 1
+        assert due_of(s)?.is_none()
+        // The busy one is retried once on the next tick, then given up.
+        let _ = sched.tick(ergane.store.now_ms())
+        assert pushes_to(endpoint("busy")) == 2
+        let _ = sched.tick(ergane.store.now_ms())
+        assert pushes_to(endpoint("busy")) == 2
+        let left = ergane.store.shared.list_subscriptions(user_of(s)?)?
+        assert left.len() == 1
+        assert pending_json(s).contains("Test notification")
+    }
+}
+
+test "push: subscriptions are allowlisted, per user, and move between users" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(push_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let a = sign_in("sub-a", "a@x.com")?
+        let ca = csrf_of(a)?
+        let b = sign_in("sub-b", "b@x.com")?
+        let cb = csrf_of(b)?
+        let k = get_as("/push/vapid-key", a)
+        assert k.status == 200 && body_text(k).contains(PUSH_PUB)
+
+        // Not a push service: refused (no SSRF through a crafted subscription).
+        assert subscribe_as(a, ca, "https://169.254.169.254/latest/meta-data/").status == 400
+        assert subscribe_as(a, ca, "http://fcm.googleapis.com/fcm/send/x").status == 400
+        let bad = http.call(.Post, "/push/subscribe", "Cookie: $SESSION_COOKIE=$a\r\nOrigin: $ORIGIN\r\nX-CSRF-Token: $ca\r\nContent-Type: application/json", "{nope")
+        assert bad.status == 400
+        // CSRF and origin are required.
+        let no_csrf = http.call(.Post, "/push/subscribe", "Cookie: $SESSION_COOKIE=$a\r\nOrigin: $ORIGIN", "{\"endpoint\":\"${endpoint("x")}\"}")
+        assert no_csrf.status == 403
+        assert subscribe_as(a, ca, endpoint("shared-phone")).status == 201
+
+        let ua = user_of(a)?
+        let ub = user_of(b)?
+        let mine = ergane.store.shared.list_subscriptions(ua)?
+        assert mine.len() == 1
+        let id_a = (mine.get_cloned(0) ?? fail std.NotFound {}).id
+        // B can't remove A's device, by id or by endpoint.
+        assert post_as("/push/devices/$id_a/delete", b, cb, "").status == 404
+        let un = http.call(.Post, "/push/unsubscribe", "Cookie: $SESSION_COOKIE=$b\r\nOrigin: $ORIGIN\r\nX-CSRF-Token: $cb\r\nContent-Type: application/json", "{\"endpoint\":\"${endpoint("shared-phone")}\"}")
+        assert un.status == 204
+        assert ergane.store.shared.list_subscriptions(ua)?.len() == 1
+        assert !body_text(get_as("/push/devices", b)).contains("Android")
+
+        // B signs in on the same phone: the endpoint moves to B.
+        assert subscribe_as(b, cb, endpoint("shared-phone")).status == 201
+        assert ergane.store.shared.list_subscriptions(ua)?.is_empty()
+        assert ergane.store.shared.list_subscriptions(ub)?.len() == 1
+        assert post_as("/push/devices/${(ergane.store.shared.list_subscriptions(ub)?.get_cloned(0) ?? fail std.NotFound {}).id}/delete", b, cb, "").status == 303
+        assert ergane.store.shared.list_subscriptions(ub)?.is_empty()
+    }
+}
+
+test "cross-tenant: notifications and sessions stay in their own tenant" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(push_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let a = sign_in("sub-a", "a@x.com")?
+        let ca = csrf_of(a)?
+        let (_, da, _) = website(a, ca)?
+        let b = sign_in("sub-b", "b@x.com")?
+        let cb = csrf_of(b)?
+        assert htmx_post("/push/test", a, ca, "").status == 200
+        assert htmx_post("/tasks/$da/pomodoro", a, ca, "").status == 200
+        // B can't start a session on A's task, reads none of A's notifications, and stopping
+        // B's (absent) session leaves A's alone.
+        assert htmx_post("/tasks/$da/pomodoro", b, cb, "").status == 404
+        assert htmx_post("/tasks/$da/countdown", b, cb, "minutes=5").status == 404
+        assert !pending_json(b).contains("Test notification")
+        assert htmx_post("/sessions/stop", b, cb, "").status == 200
+        assert htmx_post("/sessions/skip", b, cb, "").status == 200
+        assert body_text(get_as("/timer/bar", a)).contains("Focus · cycle 1")
+        assert pending_json(a).contains("Test notification")
+        // Signed out: no feed.
+        assert http.call(.Get, "/api/push/pending").status == 302
+    }
+}
+
+test "service worker, manifest and the settings card" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(push_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        std.sys.Fs.make_dir_all("/srv/static")?
+        std.sys.write_text("/srv/static/sw.js", "self.addEventListener('push', () => {})")?
+        let sw = http.call(.Get, "/sw.js")
+        assert sw.status == 200
+        assert sw.header("Service-Worker-Allowed") == .Some("/")
+        assert sw.header("Cache-Control") == .Some("no-cache")
+        let m = http.call(.Get, "/manifest.webmanifest")
+        assert m.status == 200 && m.content_type.starts_with("application/manifest+json")
+        assert body_text(m).contains("\"display\":\"standalone\"")
+        let s = sign_in("sub-a", "a@x.com")?
+        let page = body_text(get_as("/settings", s))
+        assert page.contains("x-data=\"pushSetup\"") && page.contains("/push/test")
+    }
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s = sign_in("sub-a", "a@x.com")?
+        assert body_text(get_as("/settings", s)).contains("aren't set up")
+        assert get_as("/push/vapid-key", s).status == 404
+    }
+}
+
+test "subscription bodies never trap" {
+    verify.property(seed: 9, trials: 1_000) { mut t =>
+        let n = t.uint_span(0, 300)
+        let b: Vec<u8> = []
+        for _ in 0..n { b.push(t.draw<u8>()) }
+        let _ = read_subscription(b)
+        let _ = device_name(std.text.from_utf8_lossy(b))
+        true
+    }
+}

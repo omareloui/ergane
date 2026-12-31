@@ -1,0 +1,70 @@
+namespace ergane.push
+
+// Sends one payload-less Web Push message (RFC 8030 + VAPID): an empty POST to the subscription
+// endpoint. The service worker wakes up and fetches the text from `/api/push/pending`. Runs from
+// the scheduler, never inside a request handler.
+
+/// How long the push service keeps an undelivered message (s): a phase change is stale after
+/// ten minutes.
+pub const PUSH_TTL_S: str = "600"
+
+/// Per-request ceiling: the scheduler runs on the reactor thread, so a slow push service must
+/// not hold it long.
+const PUSH_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 2_000, headers_ms: 2_500, total_ms: 3_000, idle_ms: 1_000 }
+/// Push services answer with tiny bodies.
+const PUSH_MAX_BYTES: u64 = 16 * 1024
+
+/// What the push service said.
+@derive(Copy, Eq, Show)
+pub enum PushOutcome {
+    /// 201/202: queued for delivery.
+    Sent
+    /// 404/410: the subscription is gone; delete it.
+    Gone
+    /// 429/5xx or no answer: try once more on the next tick.
+    Retry { status: u16 }
+    /// Any other answer (400/401/403/413…): log it and drop this message.
+    Failed { status: u16 }
+    /// Not on the allowlist (never sent).
+    Refused
+}
+
+/// What a push status means.
+pub fn push_outcome(status: u16) -> PushOutcome {
+    if status == 201 || status == 202 || status == 200 { return .Sent }
+    if status == 404 || status == 410 { return .Gone }
+    if status == 429 || status >= 500 { return .Retry { status } }
+    .Failed { status }
+}
+
+/// POSTs an empty push message to `endpoint`, authorised with a (cached) VAPID JWT.
+pub fn send_push(v: Vapid, mut jwts: JwtCache, endpoint: str, now: i64) -> PushOutcome needs { http.Client } {
+    if !endpoint_allowed(endpoint) { return .Refused }
+    let .Some(aud) = endpoint_audience(endpoint) else { return .Refused }
+    let jwt = try { jwts.get(v, aud, now)? } catch { BadSignature {} => return .Failed { status: 0 } }
+    let req = try {
+        http.ClientRequest.post(endpoint)
+            .with_header("TTL", PUSH_TTL_S)?
+            .with_header("Urgency", "high")?
+            .with_header("Authorization", vapid_authorization(v, jwt))?
+            .with_bytes_body([])
+            .with_timeout(PUSH_TIMEOUT)
+            .with_max_response_bytes(PUSH_MAX_BYTES)
+    } catch {
+        e => return .Failed { status: header_status(e) }
+    }
+    let res = try { http.Client.execute(req)? } catch { e => return .Retry { status: network_status(e) } }
+    push_outcome(res.status)
+}
+
+/// Transport failures count as status 0 (no answer).
+priv fn network_status(e: http.ClientError) -> u16 {
+    let _ = e
+    0
+}
+
+/// A header we built was refused (can't happen with our fixed values): no status.
+priv fn header_status(e: http.InvalidHeader) -> u16 {
+    let _ = e
+    0
+}

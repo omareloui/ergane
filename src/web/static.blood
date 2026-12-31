@@ -16,3 +16,24 @@ pub fn static_file(root: str, req: http.Request) -> http.Response needs { std.sy
     }
     http.serve_file(std.path.OsPath.from_str(root), "/$rel", req, options)
 }
+
+/// `GET /sw.js`: the service worker, served from the root so it controls every page.
+pub fn service_worker(root: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let options = http.FileOptions {
+        index: .None,
+        cache_control: .Some(REVALIDATE),
+        redirect_trailing_slash: false,
+    }
+    http.serve_file(std.path.OsPath.from_str(root), "/sw.js", req, options)
+        .with_header("Service-Worker-Allowed", "/")
+}
+
+/// The web app manifest: installing Ergane (Add to Home Screen) is what lets iOS deliver push.
+/// Icons arrive with the offline phase.
+pub const MANIFEST: str = "{\"name\":\"Ergane\",\"short_name\":\"Ergane\",\"start_url\":\"/track\",\"scope\":\"/\",\"display\":\"standalone\",\"background_color\":\"#1c1917\",\"theme_color\":\"#0f766e\"}"
+
+pub fn manifest() -> http.Response {
+    http.Response.bytes(200, std.bytes.of_str(MANIFEST))
+        .with_content_type("application/manifest+json")
+        .with_header("Cache-Control", "no-cache")
+}

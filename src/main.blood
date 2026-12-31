@@ -4,6 +4,7 @@ namespace ergane
 /// FFI-backed layers (AWS-LC) can only be provided from `main`'s own body.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        if std.os.args().get_cloned(0) == .Some("vapid-keygen") { return vapid_keygen() }
         let cfg = try { load_config()? } catch {
             e => {
                 std.sys.Stdio.eprintln("ergane: bad config: $e")
@@ -47,6 +48,23 @@ pub fn main() -> u8 {
     }
 }
 
+/// `ergane vapid-keygen`: prints a new VAPID key pair (scripts/vapid-keygen).
+priv fn vapid_keygen() -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    let (public, private) = try { ergane.push.generate_vapid()? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("ergane: no randomness for a key")
+            return 1
+        }
+    }
+    let out = "VAPID_PUBLIC_KEY=$public\nVAPID_PRIVATE_KEY=$private\n"
+    try { std.sys.Stdio.write_out(std.bytes.of_str(out))? ; 0 } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("ergane: cannot write the keys: ${std.text.show(kind)}")
+            1
+        }
+    }
+}
+
 priv fn ensure_dir(dir: str) -> bool needs { std.sys.Fs, std.Log } {
     if dir.is_empty() { return true }
     try { std.sys.Fs.make_dir_all(dir)? ; true } catch {
@@ -77,7 +95,12 @@ priv fn app_state(cfg: Config, tenants_dir: str) -> ergane.web.AppState needs { 
     } else if (cfg.session_secret ?? std.Redacted.new("")).expose().len() < 32 {
         std.Log.warn("SESSION_SECRET is shorter than 32 bytes")
     }
+    let push_key: Option<str> = match vapid_of(cfg) {
+        .Some(v) => .Some(v.public_b64.clone())
+        .None => .None
+    }
     ergane.web.AppState {
+        push_key,
         commit: cfg.git_sha.clone(),
         static_dir: cfg.static_dir.clone(),
         origin,
@@ -88,7 +111,30 @@ priv fn app_state(cfg: Config, tenants_dir: str) -> ergane.web.AppState needs { 
     }
 }
 
-priv fn run(cfg: Config, addr: ListenAddr) -> u8 needs { http.App, sql.Db, std.sys.Host, std.Log } {
+/// The VAPID keys when all three settings are present and agree; else push is off (logged).
+priv fn vapid_of(cfg: Config) -> Option<ergane.push.Vapid> needs { std.Log } {
+    let .Some(public) = cfg.vapid_public_key else {
+        std.Log.warn("push disabled: VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are needed")
+        return .None
+    }
+    let .Some(private) = cfg.vapid_private_key else {
+        std.Log.warn("push disabled: VAPID_PRIVATE_KEY is needed")
+        return .None
+    }
+    let subject = cfg.vapid_subject.clone() ?? match cfg.contact_email {
+        .Some(e) => "mailto:$e"
+        .None => ""
+    }
+    match try ergane.push.parse_vapid(public, private.expose(), subject) {
+        .Ok(v) => .Some(v)
+        .Err(_) => {
+            std.Log.error("push disabled: VAPID keys don't match, or VAPID_SUBJECT isn't mailto:/https:")
+            .None
+        }
+    }
+}
+
+priv fn run(cfg: Config, addr: ListenAddr) -> u8 needs { http.App, http.Client, sql.Db, std.sys.Host, std.Log } {
     let applied = try { ergane.store.migrate_shared()? } catch {
         e => {
             std.Log.error("migrations failed: $e")
@@ -97,7 +143,10 @@ priv fn run(cfg: Config, addr: ListenAddr) -> u8 needs { http.App, sql.Db, std.s
     }
     std.Log.info("migrations applied: $applied")
     housekeeping(cfg.tenants_dir())
-    try { serve(cfg, addr)? } catch {
+    let due = ergane.push.rebuild_timer_due(cfg.tenants_dir())
+    std.Log.info("timers scheduled: $due")
+    let sched = ergane.push.Scheduler.new(cfg.tenants_dir(), vapid_of(cfg), ergane.store.now_ms())
+    try { serve(cfg, addr, mut sched)? } catch {
         std.sys.IoError { kind, path } => {
             std.Log.error("server stopped: ${std.text.show(kind)} at $path")
             return 1
@@ -130,11 +179,19 @@ priv fn housekeeping(tenants_dir: str) needs { sql.Db, std.sys.Host, std.Log } {
     }
 }
 
-priv fn serve(cfg: Config, addr: ListenAddr) needs { http.App, std.sys.Host, std.Log } fails { std.sys.IoError, http.RouteConflict } {
+/// Serves until SIGINT/SIGTERM; every `TICK_MS` the scheduler moves due timers and pushes.
+priv fn serve(cfg: Config, addr: ListenAddr, mut sched: ergane.push.Scheduler) needs { http.App, http.Client, sql.Db, std.sys.Host, std.Log } fails { std.sys.IoError, http.RouteConflict } {
     let listener = http.listen_on(addr.ip, addr.port)?
     defer { std.sys.Net.close(move listener) ?? () }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
     std.Log.info("listening on ${cfg.addr} (commit ${cfg.git_sha})")
-    http.serve_on_signals(listener, signals, http.ServeOptions { drain_ms: 5_000 }, { _ => .Continue })?
+    let options = http.ServeOptions { drain_ms: 5_000, tick_ms: .Some(ergane.push.TICK_MS) }
+    http.serve_on_signals(listener, signals, options, { _ =>
+        let report = sched.tick(ergane.store.now_ms())
+        if report.advanced > 0 || report.pushed > 0 || report.dropped > 0 {
+            std.Log.info("scheduler: users=${report.users} advanced=${report.advanced} pushed=${report.pushed} dropped=${report.dropped}")
+        }
+        .Continue
+    })?
 }

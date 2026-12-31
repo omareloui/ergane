@@ -14,6 +14,21 @@ pub struct TimerBarView {
     /// Server clock when the page was rendered (the client computes its skew from it).
     pub now: i64
     pub cap_ms: i64
+    /// The pomodoro/countdown this belongs to, if any.
+    pub session: Option<SessionBar>
+}
+
+/// An active pomodoro or countdown as the bar shows it.
+pub struct SessionBar {
+    pub id: str
+    /// `Focus`, `Short break`, `Long break`, `Countdown`
+    pub label: str
+    pub pomodoro: bool
+    pub on_break: bool
+    pub cycle: i64
+    pub ends_at: i64
+    /// What the device says when the phase ends (the in-page alert).
+    pub next_title: str
 }
 
 priv fn timer_label(t: TimerBarView) -> str {
@@ -46,17 +61,67 @@ priv fn stop_form(csrf: str, class: str) -> html.Html {
 /// `/timer/bar` whenever a response says `timer-changed`.
 pub fn timer_bar(t: Option<TimerBarView>, csrf: str) -> html.Html {
     let inner = match t {
-        .Some(r) => html"""
-            <div class="timer-bar">
-            <a class="grow" href="/projects/${r.project_id}"><strong>${r.task_title}</strong> <small class="muted">${r.project_name}</small></a>
-            ${timer_clock(r, "elapsed")}
-            ${stop_form(csrf, "primary")}
-            </div>
-            """
+        .Some(r) => match r.session {
+            .Some(s) => html"""
+                <div class="timer-bar session">
+                <a class="grow" href="/projects/${r.project_id}"><strong>${r.task_title}</strong> <small class="muted">${session_caption(s)}</small></a>
+                ${session_clock(s, r.task_title, r.now, "elapsed")}
+                ${session_actions(s, csrf, "primary")}
+                </div>
+                """
+            .None => html"""
+                <div class="timer-bar">
+                <a class="grow" href="/projects/${r.project_id}"><strong>${r.task_title}</strong> <small class="muted">${r.project_name}</small></a>
+                ${timer_clock(r, "elapsed")}
+                ${stop_form(csrf, "primary")}
+                </div>
+                """
+        }
         .None => html.Html.empty()
     }
     html"""
         <div id="timer-bar" hx-get="/timer/bar" hx-trigger="timer-changed from:body" hx-swap="outerHTML">$inner</div>
+        """
+}
+
+/// `Focus · cycle 2`, `Short break`, `Countdown`.
+priv fn session_caption(s: SessionBar) -> str {
+    if s.pomodoro && !s.on_break { "${s.label} · cycle ${s.cycle}" } else { s.label.clone() }
+}
+
+/// Time left in the phase, counting down on the client (Alpine `countdown`), which also alerts
+/// in the page when it reaches zero and then asks the bar to refresh.
+priv fn session_clock(s: SessionBar, task: str, now: i64, class: str) -> html.Html {
+    let left = std.num.max(0i64, s.ends_at - now)
+    html"""
+        <span class="$class" x-data="countdown" data-ends="${s.ends_at}" data-now="$now" data-session="${s.id}" data-title="${s.next_title}" data-body="$task" x-text="label" role="timer">${ergane.domain.format_elapsed(left)}</span>
+        """
+}
+
+/// Stop (and Skip on a break).
+priv fn session_actions(s: SessionBar, csrf: str, class: str) -> html.Html {
+    let skip = if s.on_break {
+        html"""
+            <form method="post" action="/sessions/skip" hx-post="/sessions/skip" hx-swap="none" class="inline">
+            ${csrf_input(csrf)}<button type="submit">Skip break</button>
+            </form>
+            """
+    } else { html.Html.empty() }
+    html"""
+        $skip
+        <form method="post" action="/sessions/stop" hx-post="/sessions/stop" hx-swap="none" class="inline">
+        ${csrf_input(csrf)}<button type="submit" class="$class">Stop</button>
+        </form>
+        """
+}
+
+/// A pomodoro button for a task (the user's default lengths).
+pub fn pomodoro_button(task_id: str, csrf: str, back: str) -> html.Html {
+    html"""
+        <form method="post" action="/tasks/$task_id/pomodoro" hx-post="/tasks/$task_id/pomodoro" hx-swap="none" class="inline">
+        ${csrf_input(csrf)}<input type="hidden" name="back" value="$back">
+        <button type="submit" class="icon" title="Start a pomodoro" aria-label="Start a pomodoro">🍅</button>
+        </form>
         """
 }
 
@@ -206,21 +271,31 @@ pub struct TrackView {
 pub fn track_page(v: TrackView, nav: NavUser) -> html.Html {
     let csrf = nav.csrf.clone()
     let running = match v.running {
-        .Some(r) => html"""
-            <section class="card running">
-            <p class="muted">Running</p>
-            <p class="task"><strong>${r.task_title}</strong> <a class="muted" href="/projects/${r.project_id}">${r.project_name}</a></p>
-            ${timer_clock(r, "big-clock")}
-            ${stop_form(csrf, "primary wide")}
-            </section>
-            """
+        .Some(r) => match r.session {
+            .Some(s) => html"""
+                <section class="card running session">
+                <p class="muted">${session_caption(s)}</p>
+                <p class="task"><strong>${r.task_title}</strong> <a class="muted" href="/projects/${r.project_id}">${r.project_name}</a></p>
+                ${session_clock(s, r.task_title, r.now, "big-clock")}
+                <div class="actions">${session_actions(s, csrf, "primary wide")}</div>
+                </section>
+                """
+            .None => html"""
+                <section class="card running">
+                <p class="muted">Running</p>
+                <p class="task"><strong>${r.task_title}</strong> <a class="muted" href="/projects/${r.project_id}">${r.project_name}</a></p>
+                ${timer_clock(r, "big-clock")}
+                ${stop_form(csrf, "primary wide")}
+                </section>
+                """
+        }
         .None => html.Html.empty()
     }
     let recent: Vec<html.Html> = []
     for t in v.recent {
         if v.running_task_id == .Some(t.id.clone()) { continue }
         recent.push(html"""
-            <li class="row">${start_button(t.id, csrf, "/track", "▶")}<span class="grow">${t.title} <small class="muted">${t.project_name}</small></span></li>
+            <li class="row">${start_button(t.id, csrf, "/track", "▶")}${pomodoro_button(t.id, csrf, "/track")}<span class="grow">${t.title} <small class="muted">${t.project_name}</small></span></li>
             """)
     }
     let recent_block = if recent.is_empty() {
@@ -235,10 +310,23 @@ pub fn track_page(v: TrackView, nav: NavUser) -> html.Html {
         for t in v.tasks {
             opts.push((t.id.clone(), "${t.project_name} · ${t.title}", false))
         }
+        let minutes: Vec<(str, str, bool)> = []
+        for m in ergane.domain.COUNTDOWN_PRESETS {
+            minutes.push(("$m", "$m min", m == 30))
+        }
         html"""
-            <form method="post" action="/timer/start" hx-post="/timer/start" hx-swap="none" class="start-any">
+            <form method="post" action="/timer/start" hx-post="/timer/start" hx-swap="none" class="start-any stack" x-data="startMode">
             ${csrf_input(csrf)}
             <select name="task_id" aria-label="Task">${Options { items: opts }}</select>
+            <div class="segmented" role="radiogroup" aria-label="Mode">
+            <label><input type="radio" name="mode" value="timer" checked x-on:change="pick"> Timer</label>
+            <label><input type="radio" name="mode" value="pomodoro" x-on:change="pick"> Pomodoro</label>
+            <label><input type="radio" name="mode" value="countdown" x-on:change="pick"> Countdown</label>
+            </div>
+            <div class="inline-field" x-show="countdown" x-cloak>
+            <select name="minutes" aria-label="Countdown length">${Options { items: minutes }}</select>
+            <input type="number" name="custom_minutes" min="1" max="${ergane.domain.MAX_COUNTDOWN_MIN}" inputmode="numeric" placeholder="or minutes" aria-label="Custom minutes" class="narrow">
+            </div>
             <button type="submit" class="primary">Start</button>
             </form>
             """

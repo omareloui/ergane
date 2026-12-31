@@ -45,6 +45,11 @@ pub fn tracking_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/entries/{id}/review", ROUTE_ENTRY_REVIEW)?
 }
 
+/// Routes that start or stop the plain timer (and so end any session).
+pub fn is_timer_route(id: u32) -> bool {
+    id == ROUTE_TIMER_STOP || id == ROUTE_TIMER_START || id == ROUTE_TASK_START
+}
+
 pub fn is_tracking_route(id: u32) -> bool {
     id == ROUTE_TRACK || (id >= ROUTE_TIMER_BAR && id <= ROUTE_ENTRY_REVIEW)
 }
@@ -56,8 +61,9 @@ pub fn tracking_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> 
         ROUTE_TIMER_BAR => page_response(200, ergane.views.timer_bar(nav.timer, nav.csrf))
         ROUTE_TIMER_STOP => timer_stop(req, now)?
         ROUTE_TIMER_START => {
-            let id = opt_field(form_pairs(req), "task_id") ?? ""
-            start(req, id, now)?
+            let f = form_pairs(req)
+            let id = opt_field(f, "task_id") ?? ""
+            start_mode(req, id, field(f, "mode"), now)?
         }
         ROUTE_TASK_START => {
             let .Some(id) = path_id(req) else { return not_found() }
@@ -119,11 +125,13 @@ pub fn bar_view(r: ergane.store.tenant.EntryRow, now: i64, cap: i64) -> ergane.v
         started_at: r.started_at,
         now,
         cap_ms: cap,
+        session: .None,
     }
 }
 
-/// The running timer for the bar, if any.
+/// The active pomodoro/countdown or else the running timer, for the bar.
 pub fn running_bar(now: i64) -> Option<ergane.views.TimerBarView> needs { sql.Db } fails { sql.Error } {
+    if ergane.store.tenant.active_session()? is .Some(s) { return .Some(session_bar_view(s, now, user_cap()?)) }
     let .Some(r) = ergane.store.tenant.running_entry()? else { return .None }
     .Some(bar_view(r, now, user_cap()?))
 }
@@ -264,9 +272,12 @@ priv fn track(nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.
         .Some(r) => .Some(r.task_id.clone())
         .None => .None
     }
-    let running_view: Option<ergane.views.TimerBarView> = match running {
-        .Some(r) => .Some(bar_view(r, now, ut.cap_ms))
-        .None => .None
+    let running_view: Option<ergane.views.TimerBarView> = match ergane.store.tenant.active_session()? {
+        .Some(s) => .Some(session_bar_view(s, now, ut.cap_ms))
+        .None => match running {
+            .Some(r) => .Some(bar_view(r, now, ut.cap_ms))
+            .None => .None
+        }
     }
     let view = ergane.views.TrackView {
         running: running_view,

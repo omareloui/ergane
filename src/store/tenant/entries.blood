@@ -91,7 +91,7 @@ pub enum StartResult {
 }
 
 /// Stops every running entry at `now` (flagging those past `cap`) inside `tx`; how many.
-priv fn stop_running_in(tx: sql.Tx, now: i64, cap: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn stop_running_in(tx: sql.Tx, now: i64, cap: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     tx.exec(sql"""
         UPDATE time_entries SET ended_at = $now, updated_at = $now,
           flagged = CASE WHEN $now - started_at > $cap THEN 1 ELSE flagged END
@@ -99,8 +99,8 @@ priv fn stop_running_in(tx: sql.Tx, now: i64, cap: i64) -> i64 needs { sql.Db } 
         """)?
 }
 
-/// Starts a timer on `task_id`: in one write transaction, stops the running entry (if any) at
-/// `now` and inserts a running entry `id` with the task's current rate. Connections to the same
+/// Starts a timer on `task_id`: in one write transaction, ends the active pomodoro/countdown
+/// session, stops the running entry (if any) at `now` and inserts a running entry `id` with the task's current rate. Connections to the same
 /// tenant file serialize on the write lock, so at most one entry is ever left running.
 pub fn start_timer(id: str, task_id: str, now: i64, cap: i64) -> StartResult needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> StartResult {
@@ -108,6 +108,7 @@ pub fn start_timer(id: str, task_id: str, now: i64, cap: i64) -> StartResult nee
             return .Missing
         }
         if !info.trackable() { return .Archived }
+        let _ = end_sessions_in(tx, now)?
         let _ = stop_running_in(tx, now, cap)?
         let rate = info.rate()
         let _ = tx.exec(sql"""
@@ -125,10 +126,11 @@ pub struct Stopped {
     pub flagged: bool
 }
 
-/// Stops the running entry at `now`; past `cap` it is flagged for review. `None` when nothing
-/// was running.
+/// Stops the running entry at `now` (and the active session, whose entry it is); past `cap` it
+/// is flagged for review. `None` when nothing was running.
 pub fn stop_timer(now: i64, cap: i64) -> Option<Stopped> needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> Option<Stopped> {
+        let _ = end_sessions_in(tx, now)?
         let running = tx.query_opt<EntryRow>(sql"""
             ${sql.frag(ENTRY_SELECT)}
             WHERE e.ended_at IS NULL AND e.deleted_at IS NULL

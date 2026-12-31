@@ -700,6 +700,7 @@ priv fn settings_show(req: http.Request, nav: ergane.views.NavUser) -> http.Resp
         max_timer_min: num_text(s.max_timer_min),
         error: .None,
         saved: query_flag(req, "saved"),
+        push: nav.push,
     }
     page_response(200, ergane.views.settings_page(view, nav))
 }
@@ -747,6 +748,7 @@ priv fn settings_save(req: http.Request, nav: ergane.views.NavUser, now: i64) ->
             max_timer_min: field(f, "max_timer_min"),
             error,
             saved: false,
+            push: nav.push,
         }
         return page_response(400, ergane.views.settings_page(view, nav))
     }

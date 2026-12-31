@@ -11,6 +11,8 @@ pub struct SettingsView {
     pub max_timer_min: str
     pub error: Option<str>
     pub saved: bool
+    /// The server can send push notifications.
+    pub push: bool
 }
 
 priv fn number_field(name: str, label: str, value: str, min: i64, max: i64) -> html.Html {
@@ -52,6 +54,7 @@ pub fn settings_page(s: SettingsView, nav: NavUser) -> html.Html {
         ${number_field("max_timer_min", "Flag timers running longer than (minutes)", s.max_timer_min, 30, 1440)}
         <button type="submit" class="primary">Save settings</button>
         </form>
+        ${notifications_card(nav.csrf, s.push)}
         <p><a href="/settings/account">Account and data</a></p>
         </main>
         """

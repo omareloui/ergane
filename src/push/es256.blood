@@ -2,14 +2,14 @@ namespace ergane.push
 
 // JWS ES256 (RFC 7518 §3.4) for VAPID. Signing uses `tls.ecdsa_p256_sign` (pure Blood,
 // RFC 6979 nonces, unaudited), which returns DER; JWS wants the fixed 64-byte r‖s form.
-// Phase 0 spike: private until Phase 5 wires VAPID (src/push/vapid.blood) to it.
+// Used by VAPID (src/push/vapid.blood).
 
 @derive(Copy, Eq, Show)
 pub struct BadSignature {}
 
 /// Signs `msg` (the JWS signing input) with P-256 private scalar `d`: SHA-256, then ECDSA,
 /// returned as 64-byte r‖s.
-priv fn sign_es256(d: [u8; 32], msg: [u8]) -> [u8; 64] fails { BadSignature } {
+pub fn sign_es256(d: [u8; 32], msg: [u8]) -> [u8; 64] fails { BadSignature } {
     if !tls.p256_scalar_valid(d) { fail BadSignature {} }
     let h = std.crypto.Sha256.new()
     h.update(msg)
@@ -19,7 +19,7 @@ priv fn sign_es256(d: [u8; 32], msg: [u8]) -> [u8; 64] fails { BadSignature } {
 }
 
 /// The 65-byte uncompressed public point (0x04‖X‖Y) for private scalar `d`.
-priv fn public_point(d: [u8; 32]) -> Vec<u8> fails { BadSignature } {
+pub fn public_point(d: [u8; 32]) -> Vec<u8> fails { BadSignature } {
     if !tls.p256_scalar_valid(d) { fail BadSignature {} }
     let out = std.bytes.Bytes.new()
     tls.p256_public(d, mut out)
@@ -66,4 +66,28 @@ priv fn read_int(der: [u8], at: u64, mut out: [u8; 64], dst: u64) -> u64 fails {
 priv fn byte_at(b: [u8], i: u64) -> u8 fails { BadSignature } {
     if i >= b.len() { fail BadSignature {} }
     b[i]
+}
+
+/// Converts a 64-byte JWS r‖s signature back to DER (minimal positive INTEGERs), for verifying
+/// with `tls.ecdsa_verify`.
+priv fn raw_to_der(raw: [u8]) -> Vec<u8> fails { BadSignature } {
+    if raw.len() != 64 { fail BadSignature {} }
+    let r = der_int(raw, 0)
+    let s = der_int(raw, 32)
+    let out: Vec<u8> = [0x30, (r.len() + s.len()).to_u8()]
+    for b in r { out.push(b) }
+    for b in s { out.push(b) }
+    out
+}
+
+/// One 32-byte big-endian half of `raw` (at `at`) as a DER INTEGER.
+priv fn der_int(raw: [u8], at: u64) -> Vec<u8> {
+    let start = at
+    while start < at + 31 && raw[start] == 0 { start = start + 1 }
+    let body: Vec<u8> = []
+    if raw[start] & 0x80 != 0 { body.push(0) }
+    for i in start..at + 32 { body.push(raw[i]) }
+    let out: Vec<u8> = [0x02, body.len().to_u8()]
+    for b in body { out.push(b) }
+    out
 }

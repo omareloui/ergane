@@ -13,6 +13,8 @@ const ROUTE_TRACK: u32 = 8
 const ROUTE_ACCOUNT: u32 = 9
 const ROUTE_ACCOUNT_DELETE: u32 = 10
 const ROUTE_AVATAR: u32 = 11
+const ROUTE_SW: u32 = 80
+const ROUTE_MANIFEST: u32 = 81
 
 /// What the app needs from config at request time.
 pub struct AppState {
@@ -27,6 +29,9 @@ pub struct AppState {
     /// Signs the OAuth state cookie. `None` turns sign-in off.
     pub session_secret: Option<std.Redacted<str>>
     pub contact_email: Option<str>
+    /// VAPID public key (b64url) when push is configured; the private half stays with the
+    /// scheduler.
+    pub push_key: Option<str> = Option.None
 }
 
 /// Whether cookies get `Secure` and responses HSTS.
@@ -60,8 +65,12 @@ pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, http.Client
         b.add(.Get, "/settings/account", ROUTE_ACCOUNT)?
         b.add(.Post, "/settings/account/delete", ROUTE_ACCOUNT_DELETE)?
         b.add(.Get, "/avatar", ROUTE_AVATAR)?
+        b.add(.Get, "/sw.js", ROUTE_SW)?
+        b.add(.Get, "/manifest.webmanifest", ROUTE_MANIFEST)?
         domain_routes(mut b)?
         tracking_routes(mut b)?
+        session_routes(mut b)?
+        push_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -71,6 +80,8 @@ pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, http.Client
         let r = match req.route_id {
             ROUTE_HEALTH => health(state.commit)
             ROUTE_STATIC => static_file(state.static_dir, req)
+            ROUTE_SW => service_worker(state.static_dir, req)
+            ROUTE_MANIFEST => manifest()
             ROUTE_PRIVACY => http.Response.html(200, ergane.views.privacy(state.contact_email))
             ROUTE_TERMS => http.Response.html(200, ergane.views.terms(state.contact_email))
             ROUTE_HOME => home(state, req, now)
@@ -354,6 +365,7 @@ priv fn user_route(
     let .Some(session) = current_session(req, now) else { return unauthenticated(req) }
     if writes && !csrf_ok(req, session.csrf_token) { return forbidden() }
     let user = UserCtx { user_id: session.user_id.clone(), csrf: session.csrf_token.clone() }
+    if is_push_route(req.route_id) { return push_page(state, req, user, now) }
     match req.route_id {
         ROUTE_LOGOUT => logout(state, req)
         ROUTE_ACCOUNT_DELETE => delete_account(state, migrated, req, user, now)
@@ -369,24 +381,38 @@ priv fn in_tenant(
     user: UserCtx,
     error: Option<str>,
     now: i64,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     let .Some(path) = (try ergane.store.tenant_path(state.tenants_dir, user.user_id)).ok() else {
         return server_error()
     }
-    try {
+    let touches = touches_timer(req.route_id)
+    let push = state.push_key.is_some()
+    let r = try {
         provide { sql.sqlite.Open(path, trusted: true, busy_ms: ergane.store.TENANT_BUSY_MS) } {
             ensure_migrated(migrated, user.user_id)?
-            tenant_page(req, user, error, now)?
-        }
-    } catch {
-        e => {
-            std.Log.error("tenant ${user.user_id}: $e")
-            server_error()
+            let resp = tenant_page(req, user, error, push, now)?
+            let due: Option<Option<i64>> = if touches { .Some(ergane.store.tenant.next_due()?) } else { .None }
+            (resp, due)
         }
     }
+    let (resp, due) = match r {
+        .Ok(x) => x
+        .Err(e) => {
+            std.Log.error("tenant ${user.user_id}: $e")
+            return server_error()
+        }
+    }
+    // Back on the shared DB, after the tenant commit: tell the scheduler. A crash in between is
+    // repaired by the startup rebuild.
+    if due is .Some(d) {
+        try { ergane.store.shared.set_timer_due(user.user_id, d)? } catch {
+            e => std.Log.error("timer_due for ${user.user_id}: $e")
+        }
+    }
+    resp
 }
 
-priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>, now: i64) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error } {
+priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>, push: bool, now: i64) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error } {
     if req.route_id == ROUTE_AVATAR { return avatar_response()? }
     let p = ergane.store.tenant.get_profile()?
     let (name, email, tz): (str, str, str) = match p {
@@ -396,10 +422,11 @@ priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>, now: i
     let avatar: Option<str> = if ergane.store.tenant.has_avatar()? { .Some(AVATAR_PATH) } else { .None }
     // `/track` shows the running timer itself; `/timer/bar` is the bar alone.
     let bar = req.route_id != ROUTE_TRACK
-    let timer: Option<ergane.views.TimerBarView> = if bar { running_bar(now)? } else { .None }
-    let nav = ergane.views.NavUser { name: name.clone(), avatar_url: avatar, csrf: user.csrf.clone(), timer, bar }
+    let timer: Option<ergane.views.TimerBarView> = if bar || req.route_id == ROUTE_SESSION_CURRENT { running_bar(now)? } else { .None }
+    let nav = ergane.views.NavUser { name: name.clone(), avatar_url: avatar, csrf: user.csrf.clone(), timer, bar, push }
     if is_domain_route(req.route_id) { return domain_page(req, nav, now)? }
     if is_tracking_route(req.route_id) { return tracking_page(req, nav, now)? }
+    if is_session_route(req.route_id) { return session_page(req, nav, now)? }
     match req.route_id {
         ROUTE_ACCOUNT | ROUTE_ACCOUNT_DELETE => {
             let status: u16 = if error.is_some() { 400 } else { 200 }
