@@ -1,0 +1,650 @@
+{
+ "advance": [
+  {
+   "name": "nothing due yet",
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "work",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774830300000
+   },
+   "now": 1774829400000,
+   "end_by": 1774864800000,
+   "expect": {
+    "state": {
+     "phase": "work",
+     "cycle": 1,
+     "started_at": 1774828800000,
+     "ends_at": 1774830300000
+    },
+    "work": [],
+    "steps": 0
+   }
+  },
+  {
+   "name": "exactly at the end of work",
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "work",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774830300000
+   },
+   "now": 1774830300000,
+   "end_by": 1774864800000,
+   "expect": {
+    "state": {
+     "phase": "short_break",
+     "cycle": 1,
+     "started_at": 1774830300000,
+     "ends_at": 1774830600000
+    },
+    "work": [
+     {
+      "started_at": 1774828800000,
+      "ended_at": 1774830300000
+     }
+    ],
+    "steps": 1
+   }
+  },
+  {
+   "name": "one full cycle",
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "work",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774830300000
+   },
+   "now": 1774830600000,
+   "end_by": 1774864800000,
+   "expect": {
+    "state": {
+     "phase": "work",
+     "cycle": 2,
+     "started_at": 1774830600000,
+     "ends_at": 1774832100000
+    },
+    "work": [
+     {
+      "started_at": 1774828800000,
+      "ended_at": 1774830300000
+     }
+    ],
+    "steps": 2
+   }
+  },
+  {
+   "name": "long break after 4 cycles",
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "work",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774830300000
+   },
+   "now": 1774835700001,
+   "end_by": 1774864800000,
+   "expect": {
+    "state": {
+     "phase": "long_break",
+     "cycle": 4,
+     "started_at": 1774835700000,
+     "ends_at": 1774836600000
+    },
+    "work": [
+     {
+      "started_at": 1774828800000,
+      "ended_at": 1774830300000
+     },
+     {
+      "started_at": 1774830600000,
+      "ended_at": 1774832100000
+     },
+     {
+      "started_at": 1774832400000,
+      "ended_at": 1774833900000
+     },
+     {
+      "started_at": 1774834200000,
+      "ended_at": 1774835700000
+     }
+    ],
+    "steps": 7
+   }
+  },
+  {
+   "name": "two hours offline",
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "work",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774830300000
+   },
+   "now": 1774836000000,
+   "end_by": 1774864800000,
+   "expect": {
+    "state": {
+     "phase": "long_break",
+     "cycle": 4,
+     "started_at": 1774835700000,
+     "ends_at": 1774836600000
+    },
+    "work": [
+     {
+      "started_at": 1774828800000,
+      "ended_at": 1774830300000
+     },
+     {
+      "started_at": 1774830600000,
+      "ended_at": 1774832100000
+     },
+     {
+      "started_at": 1774832400000,
+      "ended_at": 1774833900000
+     },
+     {
+      "started_at": 1774834200000,
+      "ended_at": 1774835700000
+     }
+    ],
+    "steps": 7
+   }
+  },
+  {
+   "name": "cap stops the session",
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "work",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774830300000
+   },
+   "now": 1774864800000,
+   "end_by": 1774832400000,
+   "expect": {
+    "state": {
+     "phase": "done",
+     "cycle": 2,
+     "started_at": 1774832400000,
+     "ends_at": 1774832400000
+    },
+    "work": [
+     {
+      "started_at": 1774828800000,
+      "ended_at": 1774830300000
+     },
+     {
+      "started_at": 1774830600000,
+      "ended_at": 1774832100000
+     }
+    ],
+    "steps": 4
+   }
+  },
+  {
+   "name": "cap mid-break",
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 1,
+    "short_break_min": 1,
+    "long_break_min": 2,
+    "cycles_before_long": 2
+   },
+   "state": {
+    "phase": "work",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774828860000
+   },
+   "now": 1774830600000,
+   "end_by": 1774829100000,
+   "expect": {
+    "state": {
+     "phase": "done",
+     "cycle": 2,
+     "started_at": 1774829100000,
+     "ends_at": 1774829100000
+    },
+    "work": [
+     {
+      "started_at": 1774828800000,
+      "ended_at": 1774828860000
+     },
+     {
+      "started_at": 1774828920000,
+      "ended_at": 1774828980000
+     }
+    ],
+    "steps": 4
+   }
+  },
+  {
+   "name": "quick config, long breaks every 2",
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 1,
+    "short_break_min": 1,
+    "long_break_min": 2,
+    "cycles_before_long": 2
+   },
+   "state": {
+    "phase": "work",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774828860000
+   },
+   "now": 1774829340000,
+   "end_by": 1774864800000,
+   "expect": {
+    "state": {
+     "phase": "long_break",
+     "cycle": 4,
+     "started_at": 1774829280000,
+     "ends_at": 1774829400000
+    },
+    "work": [
+     {
+      "started_at": 1774828800000,
+      "ended_at": 1774828860000
+     },
+     {
+      "started_at": 1774828920000,
+      "ended_at": 1774828980000
+     },
+     {
+      "started_at": 1774829100000,
+      "ended_at": 1774829160000
+     },
+     {
+      "started_at": 1774829220000,
+      "ended_at": 1774829280000
+     }
+    ],
+    "steps": 7
+   }
+  },
+  {
+   "name": "from a short break",
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "short_break",
+    "cycle": 2,
+    "started_at": 1774828800000,
+    "ends_at": 1774829100000
+   },
+   "now": 1774829100000,
+   "end_by": 1774864800000,
+   "expect": {
+    "state": {
+     "phase": "work",
+     "cycle": 3,
+     "started_at": 1774829100000,
+     "ends_at": 1774830600000
+    },
+    "work": [],
+    "steps": 1
+   }
+  },
+  {
+   "name": "done stays done",
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "done",
+    "cycle": 3,
+    "started_at": 1774828800000,
+    "ends_at": 1774828800000
+   },
+   "now": 1774864800000,
+   "end_by": 1774864800000,
+   "expect": {
+    "state": {
+     "phase": "done",
+     "cycle": 3,
+     "started_at": 1774828800000,
+     "ends_at": 1774828800000
+    },
+    "work": [],
+    "steps": 0
+   }
+  },
+  {
+   "name": "out-of-range config is clamped",
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 0,
+    "short_break_min": 999,
+    "long_break_min": -3,
+    "cycles_before_long": 50
+   },
+   "state": {
+    "phase": "work",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774828860000
+   },
+   "now": 1774840800000,
+   "end_by": 1774864800000,
+   "expect": {
+    "state": {
+     "phase": "short_break",
+     "cycle": 4,
+     "started_at": 1774839840000,
+     "ends_at": 1774843440000
+    },
+    "work": [
+     {
+      "started_at": 1774828800000,
+      "ended_at": 1774828860000
+     },
+     {
+      "started_at": 1774832460000,
+      "ended_at": 1774832520000
+     },
+     {
+      "started_at": 1774836120000,
+      "ended_at": 1774836180000
+     },
+     {
+      "started_at": 1774839780000,
+      "ended_at": 1774839840000
+     }
+    ],
+    "steps": 7
+   }
+  },
+  {
+   "name": "countdown running",
+   "kind": "countdown",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "work",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774830600000
+   },
+   "now": 1774829400000,
+   "end_by": 0,
+   "expect": {
+    "state": {
+     "phase": "work",
+     "cycle": 1,
+     "started_at": 1774828800000,
+     "ends_at": 1774830600000
+    },
+    "work": [],
+    "steps": 0
+   }
+  },
+  {
+   "name": "countdown ends",
+   "kind": "countdown",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "work",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774830600000
+   },
+   "now": 1774830600000,
+   "end_by": 0,
+   "expect": {
+    "state": {
+     "phase": "done",
+     "cycle": 1,
+     "started_at": 1774830600000,
+     "ends_at": 1774830600000
+    },
+    "work": [
+     {
+      "started_at": 1774828800000,
+      "ended_at": 1774830600000
+     }
+    ],
+    "steps": 1
+   }
+  },
+  {
+   "name": "countdown long over",
+   "kind": "countdown",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "work",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774829700000
+   },
+   "now": 1774846800000,
+   "end_by": 0,
+   "expect": {
+    "state": {
+     "phase": "done",
+     "cycle": 1,
+     "started_at": 1774829700000,
+     "ends_at": 1774829700000
+    },
+    "work": [
+     {
+      "started_at": 1774828800000,
+      "ended_at": 1774829700000
+     }
+    ],
+    "steps": 1
+   }
+  }
+ ],
+ "starts": [
+  {
+   "name": "pomodoro start",
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "minutes": 0,
+   "now": 1774828800000,
+   "expect": {
+    "phase": "work",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774830300000
+   }
+  },
+  {
+   "name": "countdown start clamps high",
+   "kind": "countdown",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "minutes": 9999,
+   "now": 1774828800000,
+   "expect": {
+    "phase": "work",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774864800000
+   }
+  },
+  {
+   "name": "countdown start clamps low",
+   "kind": "countdown",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "minutes": 0,
+   "now": 1774828800000,
+   "expect": {
+    "phase": "work",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774828860000
+   }
+  }
+ ],
+ "messages": [
+  {
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "short_break",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774828800000
+   },
+   "task": "Stitch wallet",
+   "title": "Work done — take a 5 min break",
+   "label": "Short break"
+  },
+  {
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "long_break",
+    "cycle": 4,
+    "started_at": 1774828800000,
+    "ends_at": 1774828800000
+   },
+   "task": "Stitch wallet",
+   "title": "Work done — take a 15 min long break",
+   "label": "Long break"
+  },
+  {
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "work",
+    "cycle": 3,
+    "started_at": 1774828800000,
+    "ends_at": 1774828800000
+   },
+   "task": "Stitch wallet",
+   "title": "Break over — back to work (cycle 3)",
+   "label": "Focus"
+  },
+  {
+   "kind": "pomodoro",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "done",
+    "cycle": 2,
+    "started_at": 1774828800000,
+    "ends_at": 1774828800000
+   },
+   "task": "Stitch wallet",
+   "title": "Pomodoro finished",
+   "label": "Done"
+  },
+  {
+   "kind": "countdown",
+   "config": {
+    "work_min": 25,
+    "short_break_min": 5,
+    "long_break_min": 15,
+    "cycles_before_long": 4
+   },
+   "state": {
+    "phase": "done",
+    "cycle": 1,
+    "started_at": 1774828800000,
+    "ends_at": 1774828800000
+   },
+   "task": "Stitch wallet",
+   "title": "Time's up",
+   "label": "Countdown"
+  }
+ ]
+}

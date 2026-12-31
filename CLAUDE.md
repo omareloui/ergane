@@ -42,7 +42,8 @@ src/store/tenant/     tenant-DB tables (profile, …): no user_id, run inside th
 src/domain/           pure logic (money, rounding, rates, …) — most tests live here
 src/push/             VAPID/ES256, sender, scheduler (runs on the server's 5 s tick, see below)
 src/spike/            spike tests (`net`- and `spike`-tagged, not run in CI)
-static/               app.css, app.js, vendor/ (versioned file names, see vendor/VERSIONS)
+static/               app.css, app.js, sw.js, offline.js, offline-core.js, icons/, vendor/ (versioned)
+tests/                js/ (node tests for offline-core.js), fixtures/ (shared with Blood tests)
 ```
 
 Tests are `*_tests.blood` beside the code.
@@ -119,6 +120,24 @@ Tests are `*_tests.blood` beside the code.
   (`Range.covers`); effective rate is always over the whole project.
 - Charts are server-side SVG via `html.Buffer` (`src/views/charts.blood`); fills are `.f-<color>`
   classes (CSP: no inline styles). Filter forms swap `#report` with `hx-select` + `hx-push-url`.
+
+## Offline (Phase 7)
+
+- `/offline` is a public, data-free Alpine page (`src/views/offline.blood`); the service worker
+  serves it when a navigation fails. It renders from IndexedDB (`static/offline.js`). Never put
+  user data or interpolation in it: it's cached.
+- `GET /api/offline-data` = the device snapshot (tasks, settings, last 7 days, running entry,
+  active session, csrf, `account` tag). `POST /api/sync` = `{account, ops}` applied in one
+  tenant write tx (`src/store/tenant/sync.blood`): idempotent via `sync_ops`, ordered by
+  `(client_ts, index)`, start auto-stops (or ends at a later server start), earliest stop wins,
+  edits/deletes last-write-wins with `updated_at = client_ts`, stops cut server sessions.
+  Bad ops are rejected one by one; bad batches 400; another account's queue 409.
+- Phase math exists twice: `src/domain/pomodoro.blood` and `static/offline-core.js`. Both run
+  `tests/fixtures/pomodoro_vectors.json`; change them together. JS tests: `just test-js`.
+- `sw.js` is served with `__ERGANE_VERSION__` replaced by the commit, so each deploy installs a
+  new worker that waits for the page's "Update available — Reload". Add new shell files to
+  `PRECACHE`. DevTools "Offline" doesn't apply to SW fetches: stop the server to test offline.
+- Sign-out and account delete clear IndexedDB + caches before submitting (offline.js).
 
 ## Working rules
 

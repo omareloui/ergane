@@ -1,0 +1,132 @@
+namespace ergane.web
+
+// Offline (Phase 7): the snapshot a device keeps in IndexedDB, the sync endpoint that applies
+// what it queued, and `/offline`, the data-free page the service worker serves when a
+// navigation fails. The page renders from IndexedDB (static/offline.js), so it can be cached
+// without holding anyone's data.
+
+const ROUTE_OFFLINE_DATA: u32 = 100
+const ROUTE_SYNC: u32 = 101
+const ROUTE_OFFLINE: u32 = 102
+
+/// How far back the snapshot's entries go.
+const OFFLINE_DAYS: i64 = 7
+
+pub fn offline_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/offline-data", ROUTE_OFFLINE_DATA)?
+    b.add(.Post, "/api/sync", ROUTE_SYNC)?
+    b.add(.Get, "/offline", ROUTE_OFFLINE)?
+}
+
+/// The JSON routes of the offline API (signed in, tenant scope).
+pub fn is_offline_api(id: u32) -> bool {
+    id == ROUTE_OFFLINE_DATA || id == ROUTE_SYNC
+}
+
+/// `/offline` (public, no user data).
+pub fn is_offline_shell(id: u32) -> bool {
+    id == ROUTE_OFFLINE
+}
+
+pub fn offline_shell() -> http.Response {
+    http.Response.html(200, ergane.views.offline_page()).with_header("Cache-Control", "no-cache")
+}
+
+/// Settings the offline page needs.
+@derive(std.Json, Eq, Show)
+pub struct OfflineSettings {
+    pub tz: str
+    pub week_start: i64
+    pub pomo_work_min: i64
+    pub pomo_short_break_min: i64
+    pub pomo_long_break_min: i64
+    pub pomo_cycles_before_long: i64
+    pub max_timer_min: i64
+}
+
+/// What a device keeps offline. `account` tells a device whose data it holds (a short hash of
+/// the user id, never the id), so a different sign-in on the same browser starts clean.
+@derive(std.Json, Eq, Show)
+pub struct OfflineData {
+    pub now: i64
+    pub account: str
+    pub csrf: str
+    pub settings: OfflineSettings
+    pub projects: Vec<ergane.store.tenant.OfflineProject>
+    pub tasks: Vec<ergane.store.tenant.OfflineTask>
+    pub entries: Vec<ergane.store.tenant.OfflineEntry>
+    pub session: Option<ergane.store.tenant.OfflineSession>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SyncReply {
+    pub results: Vec<ergane.store.tenant.OpResult>
+    pub data: OfflineData
+}
+
+/// The device-side account tag for `user_id`: 16 hex chars of its SHA-256.
+pub fn account_tag(user_id: str) -> str {
+    let h = std.crypto.sha256(std.bytes.of_str("ergane-account/$user_id"))
+    std.enc.hex_str(h.to_vec().slice(0, 8))
+}
+
+priv fn json_error(status: u16, error: str) -> http.Response {
+    http.Response.bytes(status, std.bytes.of_str("{\"error\":\"$error\"}"))
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+}
+
+/// Answers an offline API route inside the tenant scope.
+pub fn offline_api(req: http.Request, user: UserCtx, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    match req.route_id {
+        ROUTE_OFFLINE_DATA => {
+            let data = offline_data(user, now)?
+            http.Response.json(200, data).with_header("Cache-Control", "no-store")
+        }
+        ROUTE_SYNC => sync(req, user, now)?
+        _ => json_error(404, "not_found")
+    }
+}
+
+priv fn offline_data(user: UserCtx, now: i64) -> OfflineData needs { sql.Db } fails { sql.Error } {
+    let settings = match ergane.store.tenant.get_settings()? {
+        .Some(s) => OfflineSettings {
+            tz: s.tz.clone(),
+            week_start: s.week_start,
+            pomo_work_min: s.pomo_work_min,
+            pomo_short_break_min: s.pomo_short_break_min,
+            pomo_long_break_min: s.pomo_long_break_min,
+            pomo_cycles_before_long: s.pomo_cycles_before_long,
+            max_timer_min: s.max_timer_min,
+        }
+        .None => OfflineSettings {
+            tz: "UTC", week_start: 1, pomo_work_min: 25, pomo_short_break_min: 5,
+            pomo_long_break_min: 15, pomo_cycles_before_long: 4, max_timer_min: 600,
+        }
+    }
+    OfflineData {
+        now,
+        account: account_tag(user.user_id),
+        csrf: user.csrf.clone(),
+        settings,
+        projects: ergane.store.tenant.offline_projects()?,
+        tasks: ergane.store.tenant.offline_tasks()?,
+        entries: ergane.store.tenant.offline_entries(now - OFFLINE_DAYS * ergane.domain.MS_PER_DAY)?,
+        session: ergane.store.tenant.offline_session()?,
+    }
+}
+
+/// `POST /api/sync`: `{"account": "…", "ops": [...]}` → per-op results and a fresh snapshot.
+/// The whole batch is refused (400) when it isn't a well-formed batch, and 409 when it was
+/// queued under another account on this browser.
+priv fn sync(req: http.Request, user: UserCtx, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let batch = match ergane.domain.read_sync_batch(req.body_bytes()) {
+        .Ok(b) => b
+        .Err(_) => return json_error(400, "bad_batch")
+    }
+    if batch.account != account_tag(user.user_id) { return json_error(409, "other_account") }
+    let checked = ergane.domain.check_ops(batch.ops, now)
+    let results = ergane.store.tenant.apply_sync(checked, now, user_cap()?)?
+    let data = offline_data(user, now)?
+    http.Response.json(200, SyncReply { results, data }).with_header("Cache-Control", "no-store")
+}

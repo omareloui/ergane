@@ -37,6 +37,11 @@ ci:
     {{ blood }} check --frozen
     {{ blood }} lint --frozen
     {{ blood }} test --frozen --skip-tag net --skip-tag spike
+    node --test tests/js/*.test.js
+
+# Offline page JS tests (node, no packages)
+test-js:
+    node --test tests/js/*.test.js
 
 # Release binary at target/ergane
 build:

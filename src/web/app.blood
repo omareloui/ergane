@@ -72,6 +72,7 @@ pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, http.Client
         session_routes(mut b)?
         push_routes(mut b)?
         report_routes(mut b)?
+        offline_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -81,8 +82,9 @@ pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, http.Client
         let r = match req.route_id {
             ROUTE_HEALTH => health(state.commit)
             ROUTE_STATIC => static_file(state.static_dir, req)
-            ROUTE_SW => service_worker(state.static_dir, req)
+            ROUTE_SW => service_worker(state.static_dir, state.commit, req)
             ROUTE_MANIFEST => manifest()
+            ROUTE_OFFLINE => offline_shell()
             ROUTE_PRIVACY => http.Response.html(200, ergane.views.privacy(state.contact_email))
             ROUTE_TERMS => http.Response.html(200, ergane.views.terms(state.contact_email))
             ROUTE_HOME => home(state, req, now)
@@ -145,8 +147,14 @@ priv fn too_many() -> http.Response {
         .with_header("Retry-After", "60")
 }
 
-/// No session: htmx requests get `HX-Redirect`, others a redirect to the landing page.
+/// No session: the offline API gets a JSON 401, htmx requests `HX-Redirect`, others a redirect
+/// to the landing page.
 priv fn unauthenticated(req: http.Request) -> http.Response {
+    if is_offline_api(req.route_id) {
+        return http.Response.bytes(401, std.bytes.of_str("{\"error\":\"signed_out\"}"))
+            .with_content_type("application/json")
+            .with_header("Cache-Control", "no-store")
+    }
     if req.header("HX-Request").is_some() {
         http.Response.empty(401).with_header("HX-Redirect", "/").with_header("Cache-Control", "no-store")
     } else {
@@ -415,6 +423,7 @@ priv fn in_tenant(
 
 priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>, push: bool, now: i64) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error } {
     if req.route_id == ROUTE_AVATAR { return avatar_response()? }
+    if is_offline_api(req.route_id) { return offline_api(req, user, now)? }
     let p = ergane.store.tenant.get_profile()?
     let (name, email, tz): (str, str, str) = match p {
         .Some(p) => (p.name.clone(), p.email.clone(), p.tz.clone())

@@ -17,20 +17,27 @@ pub fn static_file(root: str, req: http.Request) -> http.Response needs { std.sy
     http.serve_file(std.path.OsPath.from_str(root), "/$rel", req, options)
 }
 
-/// `GET /sw.js`: the service worker, served from the root so it controls every page.
-pub fn service_worker(root: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
-    let options = http.FileOptions {
-        index: .None,
-        cache_control: .Some(REVALIDATE),
-        redirect_trailing_slash: false,
+/// Placeholder in static/sw.js replaced by the deployed commit: every deploy is a new service
+/// worker byte-for-byte, so browsers install it and the page offers "Update available".
+pub const SW_VERSION_MARK: str = "__ERGANE_VERSION__"
+
+/// `GET /sw.js`: the service worker, served from the root so it controls every page, with the
+/// commit stamped in.
+pub fn service_worker(root: str, commit: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let path = std.path.join(root, "sw.js")
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return http.Response.status(404)
     }
-    http.serve_file(std.path.OsPath.from_str(root), "/sw.js", req, options)
+    let version = if commit.is_empty() { "dev" } else { commit.clone() }
+    http.Response.bytes(200, std.bytes.of_str(text.replace(SW_VERSION_MARK, version)))
+        .with_content_type("text/javascript; charset=utf-8")
+        .with_header("Cache-Control", REVALIDATE)
         .with_header("Service-Worker-Allowed", "/")
 }
 
-/// The web app manifest: installing Ergane (Add to Home Screen) is what lets iOS deliver push.
-/// Icons arrive with the offline phase.
-pub const MANIFEST: str = "{\"name\":\"Ergane\",\"short_name\":\"Ergane\",\"start_url\":\"/track\",\"scope\":\"/\",\"display\":\"standalone\",\"background_color\":\"#1c1917\",\"theme_color\":\"#0f766e\"}"
+/// The web app manifest: installable (Add to Home Screen), which is also what lets iOS deliver
+/// push. Opens on `/track`; offline, the service worker answers it with `/offline`.
+pub const MANIFEST: str = "{\"id\":\"/track\",\"name\":\"Ergane\",\"short_name\":\"Ergane\",\"description\":\"Time tracking for freelance work\",\"start_url\":\"/track\",\"scope\":\"/\",\"display\":\"standalone\",\"background_color\":\"#1c1917\",\"theme_color\":\"#0f766e\",\"icons\":[{\"src\":\"/static/icons/icon-192.png\",\"sizes\":\"192x192\",\"type\":\"image/png\",\"purpose\":\"any\"},{\"src\":\"/static/icons/icon-512.png\",\"sizes\":\"512x512\",\"type\":\"image/png\",\"purpose\":\"any\"},{\"src\":\"/static/icons/maskable-512.png\",\"sizes\":\"512x512\",\"type\":\"image/png\",\"purpose\":\"maskable\"},{\"src\":\"/static/icons/icon.svg\",\"sizes\":\"any\",\"type\":\"image/svg+xml\",\"purpose\":\"any\"}]}"
 
 pub fn manifest() -> http.Response {
     http.Response.bytes(200, std.bytes.of_str(MANIFEST))

@@ -1,0 +1,120 @@
+namespace ergane.domain
+
+// The pomodoro vectors shared with the offline page's JS port (static/offline-core.js): the
+// same file runs here and under `node --test tests/js/*.test.js`. Regenerate it only together
+// with a change to both implementations.
+
+priv const VECTORS: str = "tests/fixtures/pomodoro_vectors.json"
+
+@derive(std.Json, Eq, Show, Copy)
+priv struct VConfig {
+    work_min: i64
+    short_break_min: i64
+    long_break_min: i64
+    cycles_before_long: i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct VState {
+    phase: str
+    cycle: i64
+    started_at: i64
+    ends_at: i64
+}
+
+@derive(std.Json, Eq, Show, Copy)
+priv struct VSpan {
+    started_at: i64
+    ended_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct VAdvanced {
+    state: VState
+    work: Vec<VSpan>
+    steps: i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct VAdvance {
+    name: str
+    kind: str
+    config: VConfig
+    state: VState
+    now: i64
+    end_by: i64
+    expect: VAdvanced
+}
+
+@derive(std.Json, Eq, Show)
+priv struct VStart {
+    name: str
+    kind: str
+    config: VConfig
+    minutes: i64
+    now: i64
+    expect: VState
+}
+
+@derive(std.Json, Eq, Show)
+priv struct VMessage {
+    kind: str
+    config: VConfig
+    state: VState
+    task: str
+    title: str
+    label: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Vectors {
+    advance: Vec<VAdvance>
+    starts: Vec<VStart>
+    messages: Vec<VMessage>
+}
+
+priv fn config_of(c: VConfig) -> PomoConfig {
+    PomoConfig { work_min: c.work_min, short_break_min: c.short_break_min, long_break_min: c.long_break_min, cycles_before_long: c.cycles_before_long }
+}
+
+priv fn state_of(s: VState) -> PhaseState {
+    PhaseState { phase: parse_phase(s.phase) ?? .Done, cycle: s.cycle, started_at: s.started_at, ends_at: s.ends_at }
+}
+
+priv fn vstate(s: PhaseState) -> VState {
+    VState { phase: s.phase.as_str(), cycle: s.cycle, started_at: s.started_at, ends_at: s.ends_at }
+}
+
+priv fn load_vectors() -> Vectors needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Vectors>(std.sys.Fs.read_text(VECTORS)?)?
+}
+
+test "pomodoro vectors shared with the offline page" {
+    provide { std.sys.Host } {
+        let v = load_vectors()?
+        assert v.advance.len() >= 10
+        for c in v.advance {
+            let a = if c.kind == "pomodoro" {
+                advance_pomodoro(config_of(c.config), state_of(c.state), c.now, c.end_by)
+            } else {
+                advance_countdown(state_of(c.state), c.now)
+            }
+            let work: Vec<VSpan> = []
+            for w in a.work { work.push(VSpan { started_at: w.started_at, ended_at: w.ended_at }) }
+            let got = VAdvanced { state: vstate(a.state), work, steps: a.steps }
+            std.test.assert_eq(c.name, got, c.expect)
+        }
+        for s in v.starts {
+            let got = if s.kind == "pomodoro" { pomodoro_start(config_of(s.config), s.now) } else { countdown_start(s.minutes, s.now) }
+            std.test.assert_eq(s.name, vstate(got), s.expect)
+        }
+        for m in v.messages {
+            let kind = parse_session_kind(m.kind) ?? .Countdown
+            let st = state_of(m.state)
+            let (title, body) = phase_message(kind, config_of(m.config), st, m.task)
+            std.test.assert_eq("title", title, m.title)
+            std.test.assert_eq("body", body, m.task)
+            std.test.assert_eq("label", phase_label(kind, st.phase), m.label)
+        }
+    }
+}

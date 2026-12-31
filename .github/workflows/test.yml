@@ -32,3 +32,5 @@ jobs:
       - run: blood lint --frozen
       # `net` tests reach the internet (Google certs); keep CI hermetic.
       - run: blood test --frozen --skip-tag net --skip-tag spike
+      # Offline page logic + the pomodoro vectors shared with the Blood tests (runner's node).
+      - run: node --test tests/js/*.test.js

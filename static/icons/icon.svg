@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Ergane: a leather patch with a saddle-stitched border and a clock hand. -->
+  <rect width="512" height="512" rx="112" fill="#0f766e"/>
+  <rect x="64" y="64" width="384" height="384" rx="72" fill="#8a5a2b"/>
+  <rect x="96" y="96" width="320" height="320" rx="48" fill="none" stroke="#f5e6c8" stroke-width="14" stroke-linecap="round" stroke-dasharray="26 22"/>
+  <circle cx="256" cy="256" r="18" fill="#f5e6c8"/>
+  <path d="M256 256V160M256 256l70 46" stroke="#f5e6c8" stroke-width="22" stroke-linecap="round" fill="none"/>
+</svg>

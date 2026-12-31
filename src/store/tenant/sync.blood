@@ -1,0 +1,389 @@
+namespace ergane.store.tenant
+
+// Offline sync (see .plans/00-architecture.md § Offline + sync): applies a device's checked ops
+// in one write transaction on the tenant DB, and reads the snapshot a device keeps offline.
+//
+// - Idempotent: an op id already in `sync_ops` is a `duplicate` and does nothing.
+// - One timer: a `start` stops whatever runs at the new start (and ends the active pomodoro or
+//   countdown there). If something on the server started *after* the offline start, the offline
+//   entry ends where that one began instead, and the newer one keeps running.
+// - Stops: the earliest explicit stop wins; an entry never runs past a stop the user pressed.
+// - Edits and deletes: last write wins, by the op's `client_ts` against the row's `updated_at`.
+//   Synced writes store `client_ts` as `updated_at`, so a replay from another device compares
+//   like with like.
+// - Unknown task ids (including another user's: they don't exist in this file) are rejected per
+//   op. Rates are snapshotted here, at apply time.
+
+/// What happened to one op.
+@derive(std.Json, Eq, Show)
+pub struct OpResult {
+    pub op_id: str
+    /// `applied`, `duplicate`, `ignored` (a newer write won), `rejected`
+    pub status: str
+    @std.Json(omit_empty) pub reason: str = ""
+}
+
+priv fn result(op_id: str, status: str, reason: str) -> OpResult {
+    OpResult { op_id: op_id.clone(), status: status.clone(), reason: reason.clone() }
+}
+
+/// An entry's own columns, for conflict checks.
+@derive(sql.Row, Eq, Show)
+priv struct EntryState {
+    id: str
+    task_id: str
+    started_at: i64
+    ended_at: Option<i64>
+    rate: Option<i64>
+    updated_at: i64
+    deleted_at: Option<i64>
+}
+
+priv fn entry_state(tx: sql.Tx, id: str) -> Option<EntryState> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<EntryState>(sql"""
+        SELECT id, task_id, started_at, ended_at, rate, updated_at, deleted_at
+        FROM time_entries WHERE id = $id
+        """)?
+}
+
+/// The live running entry, if any.
+priv fn running_state(tx: sql.Tx) -> Option<EntryState> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<EntryState>(sql"""
+        SELECT id, task_id, started_at, ended_at, rate, updated_at, deleted_at
+        FROM time_entries WHERE ended_at IS NULL AND deleted_at IS NULL
+        ORDER BY started_at DESC, rowid DESC LIMIT 1
+        """)?
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct ActiveSession {
+    id: str
+    task_id: str
+    kind: str
+    created_at: i64
+}
+
+priv fn active_sessions(tx: sql.Tx) -> Vec<ActiveSession> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<ActiveSession>(sql"SELECT id, task_id, kind, created_at FROM timer_sessions WHERE ended_at IS NULL")?
+}
+
+/// Ends the active sessions that began at or before `at`, as of `at`. The scheduler may have
+/// moved a session on after `at` while the device was offline: its phase entries that started
+/// after `at` go away, the one spanning `at` ends there, and its alerts not yet pushed are
+/// dropped. (One timer at a time, so entries of the session's task and kind since it began are
+/// the session's.) Returns how many sessions ended.
+priv fn cut_sessions_at(tx: sql.Tx, at: i64, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let ended: i64 = 0
+    for s in active_sessions(tx)? {
+        if s.created_at > at { continue }
+        ended = ended + 1
+        let sid = s.id.clone()
+        let task = s.task_id.clone()
+        let kind = s.kind.clone()
+        let from = s.created_at
+        let _ = tx.exec(sql"UPDATE timer_sessions SET ended_at = $at, phase = 'done' WHERE id = $sid")?
+        // Phase alerts not pushed yet are about a timer the user already stopped.
+        let _ = tx.exec(sql"DELETE FROM push_pending WHERE tag = $sid AND sent_at IS NULL")?
+        let _ = tx.exec(sql"""
+            UPDATE time_entries SET deleted_at = $now, updated_at = $now
+            WHERE task_id = $task AND source = $kind AND started_at >= $from AND started_at > $at
+              AND deleted_at IS NULL
+            """)?
+        let _ = tx.exec(sql"""
+            UPDATE time_entries SET ended_at = $at, updated_at = $now
+            WHERE task_id = $task AND source = $kind AND started_at >= $from AND started_at <= $at
+              AND (ended_at IS NULL OR ended_at > $at) AND deleted_at IS NULL
+            """)?
+    }
+    ended
+}
+
+/// When the first thing that began after `at` on the server began: a running entry or an
+/// active session. An offline start at `at` must end there.
+priv fn next_start_after(tx: sql.Tx, at: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let next: Option<i64> = .None
+    if running_state(tx)? is .Some(r) {
+        if r.started_at > at { next = .Some(r.started_at) }
+    }
+    for s in active_sessions(tx)? {
+        if s.created_at > at {
+            next = match next {
+                .Some(n) => .Some(std.num.min(n, s.created_at))
+                .None => .Some(s.created_at)
+            }
+        }
+    }
+    next
+}
+
+/// Applies `ops` (already checked and ordered) in one write transaction. `cap`: the timer cap,
+/// for flagging forgotten timers.
+pub fn apply_sync(ops: Vec<ergane.domain.Checked>, now: i64, cap: i64) -> Vec<OpResult> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<OpResult> {
+        let out: Vec<OpResult> = []
+        for c in ops {
+            let r = match c {
+                .Bad { op_id, reason } => result(op_id, "rejected", reason)
+                .Good(op) => {
+                    let oid = op.op_id.clone()
+                    let seen = tx.scalar<i64>(sql"SELECT COUNT(*) FROM sync_ops WHERE op_id = $oid")?
+                    if seen > 0 {
+                        result(op.op_id, "duplicate", "")
+                    } else {
+                        let r = apply_one(tx, op, now, cap)?
+                        // Rejected ops aren't recorded: the device drops them (or the user does).
+                        if r.status != "rejected" {
+                            let _ = tx.exec(sql"INSERT INTO sync_ops(op_id, applied_at) VALUES($oid, $now)")?
+                        }
+                        r
+                    }
+                }
+            }
+            out.push(r)
+        }
+        out
+    })?
+}
+
+priv fn apply_one(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64, cap: i64) -> OpResult needs { sql.Db } fails { sql.Error } {
+    match op.kind {
+        .Start => apply_start(tx, op, now, cap)?
+        .Stop => apply_stop(tx, op, now, cap)?
+        .CreateEntry => apply_create(tx, op, now)?
+        .UpdateEntry => apply_update(tx, op, now)?
+        .DeleteEntry => apply_delete(tx, op, now)?
+    }
+}
+
+/// The task's rate info when time can be tracked on it, else why not.
+priv fn trackable_task(tx: sql.Tx, task_id: str) -> Result<TaskRateInfo, str> needs { sql.Db } fails { sql.Error } {
+    let .Some(info) = tx.query_opt<TaskRateInfo>(sql"${sql.frag(TASK_RATE_SELECT)} WHERE t.id = $task_id")? else {
+        return .Err("unknown task")
+    }
+    if !info.trackable() { return .Err("task archived") }
+    .Ok(info)
+}
+
+priv fn apply_start(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64, cap: i64) -> OpResult needs { sql.Db } fails { sql.Error } {
+    if entry_state(tx, op.entry_id)?.is_some() { return result(op.op_id, "ignored", "entry exists") }
+    let info = match trackable_task(tx, op.task_id)? {
+        .Ok(i) => i
+        .Err(why) => return result(op.op_id, "rejected", why)
+    }
+    let at = op.started_at
+    let end: Option<i64> = next_start_after(tx, at)?
+    if end.is_none() {
+        let _ = cut_sessions_at(tx, at, now)?
+        let _ = tx.exec(sql"""
+            UPDATE time_entries SET ended_at = $at, updated_at = $now,
+              flagged = CASE WHEN $at - started_at > $cap THEN 1 ELSE flagged END
+            WHERE ended_at IS NULL AND deleted_at IS NULL AND started_at <= $at
+            """)?
+    }
+    let id = op.entry_id.clone()
+    let task = op.task_id.clone()
+    let source = op.source.clone()
+    let rate = info.rate()
+    let ts = op.client_ts
+    let flagged: i64 = match end {
+        .Some(e) => if ergane.domain.over_cap(at, e, cap) { 1 } else { 0 }
+        .None => 0
+    }
+    let _ = tx.exec(sql"""
+        INSERT INTO time_entries(id, task_id, started_at, ended_at, source, rate, note, flagged, created_at, updated_at)
+        VALUES($id, $task, $at, $end, $source, $rate, NULL, $flagged, $now, $ts)
+        """)?
+    result(op.op_id, "applied", "")
+}
+
+priv fn apply_stop(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64, cap: i64) -> OpResult needs { sql.Db } fails { sql.Error } {
+    let at = op.ended_at ?? now
+    let cut = cut_sessions_at(tx, at, now)?
+    let ts = op.client_ts
+    if op.entry_id.is_empty() {
+        // Ending a session is enough of an effect, even with nothing left running.
+        let none = if cut > 0 { "applied" } else { "ignored" }
+        let .Some(r) = running_state(tx)? else { return result(op.op_id, none, "") }
+        if r.started_at > at { return result(op.op_id, none, "") }
+        let rid = r.id.clone()
+        let _ = tx.exec(sql"""
+            UPDATE time_entries SET ended_at = $at, updated_at = $ts,
+              flagged = CASE WHEN $at - started_at > $cap THEN 1 ELSE flagged END
+            WHERE id = $rid
+            """)?
+        return result(op.op_id, "applied", "")
+    }
+    let .Some(e) = entry_state(tx, op.entry_id)? else { return result(op.op_id, "rejected", "unknown entry") }
+    if e.deleted_at.is_some() { return result(op.op_id, "ignored", "entry deleted") }
+    if at < e.started_at { return result(op.op_id, "rejected", "ends before it starts") }
+    // The earliest stop wins: a later one (or the same) changes nothing.
+    if e.ended_at is .Some(prev) {
+        if prev <= at { return result(op.op_id, "ignored", "already stopped") }
+    }
+    let eid = e.id.clone()
+    let _ = tx.exec(sql"""
+        UPDATE time_entries SET ended_at = $at, updated_at = $ts,
+          flagged = CASE WHEN $at - started_at > $cap THEN 1 ELSE flagged END
+        WHERE id = $eid
+        """)?
+    result(op.op_id, "applied", "")
+}
+
+priv fn apply_create(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64) -> OpResult needs { sql.Db } fails { sql.Error } {
+    if entry_state(tx, op.entry_id)?.is_some() { return result(op.op_id, "ignored", "entry exists") }
+    let info = match trackable_task(tx, op.task_id)? {
+        .Ok(i) => i
+        .Err(why) => return result(op.op_id, "rejected", why)
+    }
+    let id = op.entry_id.clone()
+    let task = op.task_id.clone()
+    let start = op.started_at
+    let end = op.ended_at
+    let source = op.source.clone()
+    let rate = info.rate()
+    let note = op.note.clone()
+    let ts = op.client_ts
+    let _ = tx.exec(sql"""
+        INSERT INTO time_entries(id, task_id, started_at, ended_at, source, rate, note, flagged, created_at, updated_at)
+        VALUES($id, $task, $start, $end, $source, $rate, $note, 0, $now, $ts)
+        """)?
+    result(op.op_id, "applied", "")
+}
+
+priv fn apply_update(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64) -> OpResult needs { sql.Db } fails { sql.Error } {
+    let .Some(e) = entry_state(tx, op.entry_id)? else { return result(op.op_id, "rejected", "unknown entry") }
+    if e.deleted_at.is_some() { return result(op.op_id, "ignored", "entry deleted") }
+    if op.client_ts < e.updated_at { return result(op.op_id, "ignored", "newer edit") }
+    // A finished entry can't be reopened by an edit.
+    if op.ended_at.is_none() && e.ended_at.is_some() { return result(op.op_id, "rejected", "no end") }
+    let rate: Option<i64> = if op.task_id == e.task_id {
+        e.rate
+    } else {
+        let .Some(info) = tx.query_opt<TaskRateInfo>(sql"${sql.frag(TASK_RATE_SELECT)} WHERE t.id = ${op.task_id}")? else {
+            return result(op.op_id, "rejected", "unknown task")
+        }
+        info.rate()
+    }
+    let eid = e.id.clone()
+    let task = op.task_id.clone()
+    let start = op.started_at
+    let end = op.ended_at
+    let note = op.note.clone()
+    let ts = op.client_ts
+    let _ = tx.exec(sql"""
+        UPDATE time_entries SET task_id = $task, started_at = $start, ended_at = $end, rate = $rate,
+          note = $note, flagged = 0, updated_at = $ts
+        WHERE id = $eid
+        """)?
+    result(op.op_id, "applied", "")
+}
+
+priv fn apply_delete(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64) -> OpResult needs { sql.Db } fails { sql.Error } {
+    let .Some(e) = entry_state(tx, op.entry_id)? else { return result(op.op_id, "ignored", "unknown entry") }
+    if e.deleted_at.is_some() { return result(op.op_id, "ignored", "already deleted") }
+    if op.client_ts < e.updated_at { return result(op.op_id, "ignored", "newer edit") }
+    let eid = e.id.clone()
+    let ts = op.client_ts
+    let _ = tx.exec(sql"UPDATE time_entries SET deleted_at = $now, updated_at = $ts WHERE id = $eid")?
+    result(op.op_id, "applied", "")
+}
+
+// --- Offline snapshot -------------------------------------------------------------------------
+
+/// A project as the offline page needs it.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct OfflineProject {
+    pub id: str
+    pub name: str
+    /// Category palette key, empty without a category.
+    pub color: str
+    pub billing: str
+    pub currency: str
+}
+
+/// A task as the offline page needs it. `startable`: open, in an active project.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct OfflineTask {
+    pub id: str
+    pub title: str
+    pub project_id: str
+    pub startable: i64
+}
+
+/// An entry as the offline page needs it.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct OfflineEntry {
+    pub id: str
+    pub task_id: str
+    pub started_at: i64
+    pub ended_at: Option<i64>
+    pub source: str
+    pub note: Option<str>
+    pub flagged: i64
+    pub updated_at: i64
+}
+
+/// The active pomodoro/countdown, for the offline page's clock.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct OfflineSession {
+    pub id: str
+    pub task_id: str
+    pub kind: str
+    pub phase: str
+    pub cycle: i64
+    pub work_min: Option<i64>
+    pub short_break_min: Option<i64>
+    pub long_break_min: Option<i64>
+    pub cycles_before_long: Option<i64>
+    pub phase_started_at: i64
+    pub phase_ends_at: i64
+    pub created_at: i64
+}
+
+/// Projects that aren't archived.
+pub fn offline_projects() -> Vec<OfflineProject> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT p.id AS id, p.name AS name, COALESCE(c.color, '') AS color, p.billing AS billing,
+          p.currency AS currency
+        FROM projects p LEFT JOIN categories c ON c.id = p.category_id
+        WHERE p.archived_at IS NULL
+        ORDER BY p.name COLLATE NOCASE
+        """.query_as<OfflineProject>()?
+}
+
+/// Tasks of projects that aren't archived (done and archived tasks too, so older entries keep
+/// their names), startable ones marked.
+pub fn offline_tasks() -> Vec<OfflineTask> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT t.id AS id, t.title AS title, t.project_id AS project_id,
+          CASE WHEN t.status = 'open' THEN 1 ELSE 0 END AS startable
+        FROM tasks t JOIN projects p ON p.id = t.project_id
+        WHERE p.archived_at IS NULL
+        ORDER BY t.created_at, t.rowid
+        """.query_as<OfflineTask>()?
+}
+
+/// Live entries started at or after `from`, plus the running one, newest first.
+pub fn offline_entries(from: i64) -> Vec<OfflineEntry> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, task_id, started_at, ended_at, source, note, flagged, updated_at
+        FROM time_entries
+        WHERE deleted_at IS NULL AND (started_at >= $from OR ended_at IS NULL)
+        ORDER BY started_at DESC, rowid DESC
+        """.query_as<OfflineEntry>()?
+}
+
+pub fn offline_session() -> Option<OfflineSession> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, task_id, kind, phase, cycle, work_min, short_break_min, long_break_min,
+          cycles_before_long, phase_started_at, phase_ends_at, created_at
+        FROM timer_sessions WHERE ended_at IS NULL
+        ORDER BY created_at DESC, rowid DESC LIMIT 1
+        """.query_opt<OfflineSession>()?
+}
+
+/// Forgets op ids older than `before` (housekeeping); how many. A device that replays a
+/// month-old op gets it applied again, which every op kind tolerates (start/create: entry exists).
+pub fn purge_sync_ops(before: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM sync_ops WHERE applied_at < $before".exec()?
+}

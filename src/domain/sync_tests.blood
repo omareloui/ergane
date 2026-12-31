@@ -1,0 +1,130 @@
+namespace ergane.domain
+
+priv const NOW: i64 = 1_774_828_800_000
+priv const ID_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const ID_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const ID_T: str = "cccccccccccccccccccccccccccccccc"
+
+priv fn raw(kind: str, ts: i64) -> RawOp {
+    RawOp {
+        op_id: ID_A, kind: kind.clone(), client_ts: ts, entry_id: .Some(ID_B), task_id: .Some(ID_T),
+        started_at: .Some(ts), ended_at: .None, note: .None, source: .None,
+    }
+}
+
+priv fn reason(c: Checked) -> str {
+    match c {
+        .Bad { reason, .. } => reason.clone()
+        .Good(_) => ""
+    }
+}
+
+priv fn good(c: Checked) -> Option<SyncOp> {
+    match c {
+        .Good(op) => .Some(op.clone())
+        .Bad { .. } => .None
+    }
+}
+
+test "a batch decodes when every field is present, nulls included" {
+    let body = std.bytes.of_str("{\"account\":\"x\",\"ops\":[{\"op_id\":\"$ID_A\",\"kind\":\"stop\",\"client_ts\":$NOW,\"entry_id\":null,\"task_id\":null,\"started_at\":null,\"ended_at\":$NOW,\"note\":null,\"source\":null}]}")
+    let b = match read_sync_batch(body) {
+        .Ok(b) => b
+        .Err(e) => fail std.NotFound {}
+    }
+    assert b.account == "x"
+    assert b.ops.len() == 1
+    let op = good(check_op(b.ops.get_cloned(0) ?? raw("stop", 0), NOW)) ?? fail std.NotFound {}
+    assert op.kind == .Stop
+    assert op.entry_id.is_empty()
+    assert op.ended_at == .Some(NOW)
+}
+
+test "batches that are too big, not JSON, or too many ops are refused whole" {
+    assert read_sync_batch(std.bytes.of_str("nope")).is_err()
+    assert read_sync_batch(std.bytes.of_str("{\"ops\":[]}")).is_err()
+    let big: Vec<u8> = Vec.filled(MAX_SYNC_BYTES + 1, 0x20u8)
+    assert read_sync_batch(big) == .Err("too large")
+    let ops: Vec<str> = []
+    for _ in 0..(MAX_SYNC_OPS + 1) {
+        ops.push("{\"op_id\":\"$ID_A\",\"kind\":\"delete_entry\",\"client_ts\":$NOW,\"entry_id\":\"$ID_B\",\"task_id\":null,\"started_at\":null,\"ended_at\":null,\"note\":null,\"source\":null}")
+    }
+    let body = "{\"account\":\"x\",\"ops\":[${std.text.join(ops, ",")}]}"
+    assert body.len() <= MAX_SYNC_BYTES
+    assert read_sync_batch(std.bytes.of_str(body)) == .Err("too many ops")
+}
+
+test "ops are checked one by one" {
+    assert good(check_op(raw("start", NOW), NOW)).is_some()
+    assert reason(check_op(RawOp { op_id: "x", ..raw("start", NOW) }, NOW)) == "bad op id"
+    assert reason(check_op(RawOp { op_id: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ..raw("start", NOW) }, NOW)) == "bad op id"
+    assert reason(check_op(raw("explode", NOW), NOW)) == "unknown kind"
+    // Clock skew: up to 5 minutes ahead is fine, more is refused; nothing before 2000.
+    assert good(check_op(raw("start", NOW + FUTURE_SLACK_MS), NOW)).is_some()
+    assert reason(check_op(raw("start", NOW + FUTURE_SLACK_MS + 1), NOW)) == "bad client time"
+    assert reason(check_op(raw("start", 5), NOW)) == "bad client time"
+    assert reason(check_op(RawOp { task_id: .Some("../../etc"), ..raw("start", NOW) }, NOW)) == "bad task id"
+    assert reason(check_op(RawOp { entry_id: .None, ..raw("start", NOW) }, NOW)) == "bad entry id"
+    assert reason(check_op(RawOp { source: .Some("manual"), ..raw("start", NOW) }, NOW)) == "bad source"
+    // Create: finished, not backwards, at most 7 days, a known source.
+    let create = RawOp { ended_at: .Some(NOW - 1), started_at: .Some(NOW - MS_PER_HOUR), ..raw("create_entry", NOW) }
+    let c = good(check_op(create, NOW)) ?? fail std.NotFound {}
+    assert c.source == "manual"
+    assert reason(check_op(RawOp { ended_at: .None, ..create.clone() }, NOW)) == "no end"
+    assert reason(check_op(RawOp { ended_at: .Some(NOW - 2 * MS_PER_HOUR), ..create.clone() }, NOW)) == "bad end"
+    assert reason(check_op(RawOp { started_at: .Some(NOW - 8 * MS_PER_DAY), ..create.clone() }, NOW)) == "longer than 7 days"
+    assert reason(check_op(RawOp { source: .Some("timer"), ..create.clone() }, NOW)) == "bad source"
+    assert good(check_op(RawOp { source: .Some("pomodoro"), ..create.clone() }, NOW)).is_some()
+    // Update may leave an entry running; delete needs only the entry.
+    assert good(check_op(RawOp { ended_at: .None, ..raw("update_entry", NOW) }, NOW)).is_some()
+    assert good(check_op(RawOp { task_id: .None, started_at: .None, ..raw("delete_entry", NOW) }, NOW)).is_some()
+    // Stop: an end; an entry id is optional but must be an id when given.
+    let stop = RawOp { entry_id: .None, task_id: .None, started_at: .None, ended_at: .Some(NOW), ..raw("stop", NOW) }
+    assert good(check_op(stop, NOW)).is_some()
+    assert reason(check_op(RawOp { ended_at: .None, ..stop.clone() }, NOW)) == "no end"
+    assert reason(check_op(RawOp { entry_id: .Some("nope"), ..stop.clone() }, NOW)) == "bad entry id"
+    // Notes are cleaned (trimmed, blank = none, length capped).
+    let noted = good(check_op(RawOp { note: .Some("  hi  "), ..create.clone() }, NOW)) ?? fail std.NotFound {}
+    assert noted.note == .Some("hi")
+    let long: str = ""
+    for _ in 0..5_000 { long.push("x") }
+    assert reason(check_op(RawOp { note: .Some(long), ..create.clone() }, NOW)) == "note too long"
+}
+
+test "ops apply in client time order, ties in the order sent" {
+    let a = RawOp { op_id: "11111111111111111111111111111111", ..raw("start", NOW) }
+    let b = RawOp { op_id: "22222222222222222222222222222222", ..raw("start", NOW - 10) }
+    let c = RawOp { op_id: "33333333333333333333333333333333", ..raw("start", NOW) }
+    let out = check_ops([a, b, c], NOW)
+    let ids: Vec<str> = []
+    for x in out {
+        ids.push((good(x) ?? fail std.NotFound {}).op_id.clone())
+    }
+    assert ids == ["22222222222222222222222222222222", "11111111111111111111111111111111", "33333333333333333333333333333333"]
+}
+
+test "sync bodies never trap" {
+    verify.property(seed: 77, trials: 1_000) { mut t =>
+        let n = t.uint_span(0, 400)
+        let b: Vec<u8> = []
+        for _ in 0..n { b.push(t.draw<u8>()) }
+        if read_sync_batch(b) is .Ok(batch) { let _ = check_ops(batch.ops, NOW) }
+        true
+    }
+}
+
+test "well-formed batches with arbitrary values never trap" {
+    let kinds: Vec<str> = ["start", "stop", "create_entry", "update_entry", "delete_entry", "x"]
+    verify.property(seed: 78, trials: 1_000) { mut t =>
+        let kind = kinds.get_cloned(t.uint_span(0, 5)) ?? "x"
+        let ts = t.draw<i64>()
+        let s = t.draw<i64>()
+        let e = t.draw<i64>()
+        let body = "{\"account\":\"a\",\"ops\":[{\"op_id\":\"$ID_A\",\"kind\":\"$kind\",\"client_ts\":$ts,\"entry_id\":\"$ID_B\",\"task_id\":\"$ID_T\",\"started_at\":$s,\"ended_at\":$e,\"note\":null,\"source\":\"pomodoro\"}]}"
+        match read_sync_batch(std.bytes.of_str(body)) {
+            .Ok(batch) => { let _ = check_ops(batch.ops, NOW) }
+            .Err(_) => {}
+        }
+        true
+    }
+}

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Maskable: full-bleed, artwork inside the 80% safe zone. -->
+  <rect width="512" height="512" fill="#0f766e"/>
+  <rect x="112" y="112" width="288" height="288" rx="56" fill="#8a5a2b"/>
+  <rect x="136" y="136" width="240" height="240" rx="36" fill="none" stroke="#f5e6c8" stroke-width="11" stroke-linecap="round" stroke-dasharray="20 17"/>
+  <circle cx="256" cy="256" r="14" fill="#f5e6c8"/>
+  <path d="M256 256V184M256 256l52 34" stroke="#f5e6c8" stroke-width="17" stroke-linecap="round" fill="none"/>
+</svg>

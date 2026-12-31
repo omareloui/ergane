@@ -44,9 +44,61 @@ document.addEventListener(
   true,
 );
 
-// Service worker (push notifications; offline arrives later). Root scope via /sw.js.
-if ("serviceWorker" in navigator && document.body && document.body.hasAttribute("hx-headers")) {
-  navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+// Service worker (offline shell + push). Root scope via /sw.js. Registered from signed-in pages
+// and /offline. A new version (every deploy) waits; the page offers to reload into it.
+function offerUpdate(worker) {
+  if (document.getElementById("update-banner")) return;
+  const bar = document.createElement("div");
+  bar.id = "update-banner";
+  bar.className = "update-banner";
+  bar.setAttribute("role", "status");
+  const text = document.createElement("span");
+  text.textContent = "Update available";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "primary";
+  btn.textContent = "Reload";
+  btn.addEventListener("click", () => {
+    btn.disabled = true;
+    worker.postMessage({ type: "SKIP_WAITING" });
+  });
+  bar.append(text, btn);
+  document.body.append(bar);
+}
+
+function watchForUpdates(reg) {
+  if (reg.waiting && navigator.serviceWorker.controller) offerUpdate(reg.waiting);
+  reg.addEventListener("updatefound", () => {
+    const w = reg.installing;
+    if (!w) return;
+    w.addEventListener("statechange", () => {
+      // Installed while another version controls the page: an update, not the first install.
+      if (w.state === "installed" && navigator.serviceWorker.controller) offerUpdate(w);
+    });
+  });
+}
+
+if ("serviceWorker" in navigator) {
+  let reloading = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (reloading || !document.getElementById("update-banner")) return;
+    reloading = true;
+    window.location.reload();
+  });
+  document.addEventListener("DOMContentLoaded", () => {
+    const signedIn = document.body && document.body.hasAttribute("hx-headers");
+    if (!signedIn && !document.querySelector("main.offline")) return;
+    navigator.serviceWorker
+      .register("/sw.js", { scope: "/" })
+      .then((reg) => {
+        watchForUpdates(reg);
+        // Long-lived installed apps: look for a new version when they come back to the front.
+        document.addEventListener("visibilitychange", () => {
+          if (document.visibilityState === "visible") reg.update().catch(() => {});
+        });
+      })
+      .catch(() => {});
+  });
 }
 
 function csrfToken() {

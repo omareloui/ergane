@@ -1,0 +1,366 @@
+namespace ergane.web
+
+// Offline: the snapshot, the sync endpoint and the /offline shell, end to end through
+// `App.Ergane`. Helpers come from app_tests/domain_tests/tracking_tests/sessions_tests.
+
+priv const OP1: str = "10000000000000000000000000000001"
+priv const OP2: str = "10000000000000000000000000000002"
+priv const OP3: str = "10000000000000000000000000000003"
+priv const OP4: str = "10000000000000000000000000000004"
+priv const OP5: str = "10000000000000000000000000000005"
+priv const E1: str = "e0000000000000000000000000000001"
+priv const E2: str = "e0000000000000000000000000000002"
+priv const E3: str = "e0000000000000000000000000000003"
+
+/// A sync op as JSON; `None` fields are null.
+priv struct J {
+    op: str
+    kind: str
+    ts: i64
+    entry: Option<str> = .None
+    task: Option<str> = .None
+    start: Option<i64> = .None
+    end: Option<i64> = .None
+    note: Option<str> = .None
+    source: Option<str> = .None
+}
+
+priv fn jstr(v: Option<str>) -> str {
+    match v {
+        .Some(s) => "\"$s\""
+        .None => "null"
+    }
+}
+
+priv fn jnum(v: Option<i64>) -> str {
+    match v {
+        .Some(n) => "$n"
+        .None => "null"
+    }
+}
+
+priv fn op_json(j: J) -> str {
+    "{\"op_id\":\"${j.op}\",\"kind\":\"${j.kind}\",\"client_ts\":${j.ts},\"entry_id\":${jstr(j.entry)},\"task_id\":${jstr(j.task)},\"started_at\":${jnum(j.start)},\"ended_at\":${jnum(j.end)},\"note\":${jstr(j.note)},\"source\":${jstr(j.source)}}"
+}
+
+priv fn batch(account: str, ops: Vec<J>) -> str {
+    let parts: Vec<str> = []
+    for j in ops { parts.push(op_json(j)) }
+    "{\"account\":\"$account\",\"ops\":[${std.text.join(parts, ",")}]}"
+}
+
+priv fn sync_raw(s: str, csrf: str, body: str) -> http.Response needs { http.App } {
+    http.call(.Post, "/api/sync", "Cookie: $SESSION_COOKIE=$s\r\nOrigin: $ORIGIN\r\nX-CSRF-Token: $csrf\r\nContent-Type: application/json", body)
+}
+
+priv fn snapshot_of(s: str) -> OfflineData needs { http.App } fails { std.NotFound } {
+    let r = get_as("/api/offline-data", s)
+    assert r.status == 200
+    assert r.header("Cache-Control") == .Some("no-store")
+    std.json.decode<OfflineData>(body_text(r)) ?? fail std.NotFound {}
+}
+
+priv fn sync_ok(s: str, csrf: str, account: str, ops: Vec<J>) -> SyncReply needs { http.App } fails { std.NotFound } {
+    let r = sync_raw(s, csrf, batch(account, ops))
+    assert r.status == 200
+    std.json.decode<SyncReply>(body_text(r)) ?? fail std.NotFound {}
+}
+
+priv fn statuses(r: SyncReply) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in r.results { out.push(x.status.clone()) }
+    out
+}
+
+priv fn entry_in(d: OfflineData, id: str) -> Option<ergane.store.tenant.OfflineEntry> {
+    for e in d.entries {
+        if e.id == id { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn running_ids(d: OfflineData) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in d.entries {
+        if e.ended_at.is_none() { out.push(e.id.clone()) }
+    }
+    out
+}
+
+test "offline data: tasks, settings, the running entry; signed out is a JSON 401" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (p, design, build) = website(s, csrf)?
+        assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
+        let d = snapshot_of(s)?
+        assert d.csrf == csrf
+        assert d.account == account_tag(user_of(s)?)
+        assert d.account.len() == 16 && !d.account.contains(user_of(s)?)
+        assert d.settings.tz == "UTC" && d.settings.pomo_work_min == 25
+        assert d.projects.len() == 1 && (d.projects.get_cloned(0) ?? fail std.NotFound {}).id == p
+        assert d.tasks.len() == 2
+        let ids: Vec<str> = []
+        for t in d.tasks { ids.push(t.id.clone()) }
+        assert ids.contains(design) && ids.contains(build)
+        assert d.entries.len() == 1 && running_ids(d).len() == 1
+        assert d.session.is_none()
+        assert d.now == ergane.store.now_ms()
+
+        let anon = http.call(.Get, "/api/offline-data")
+        assert anon.status == 401
+        assert anon.content_type.starts_with("application/json")
+        let anon_sync = http.call(.Post, "/api/sync", "Origin: $ORIGIN\r\nContent-Type: application/json", "{}")
+        assert anon_sync.status == 401
+    }
+}
+
+test "the offline page is public, cacheable and holds no user data" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let r = http.call(.Get, "/offline")
+        assert r.status == 200
+        assert r.header("Cache-Control") == .Some("no-cache")
+        let page = body_text(r)
+        assert page.contains("x-data=\"offline\"") && page.contains("/static/offline.js") && page.contains("/static/offline-core.js")
+        assert !page.contains("hx-headers") && !page.contains("_csrf")
+        // Signed in, it's the same bytes: nothing personal is ever cached.
+        let s = sign_in("sub-a", "a@x.com")?
+        assert body_text(get_as("/offline", s)) == page
+        // Every signed-in page carries the sync status and the offline scripts.
+        let track = body_text(get_as("/track", s))
+        assert track.contains("x-data=\"syncStatus\"") && track.contains("/static/offline.js")
+    }
+}
+
+test "offline start and stop reach the server; replaying the batch changes nothing" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, _) = website(s, csrf)?
+        let acct = snapshot_of(s)?.account
+        let t0 = ergane.store.now_ms()
+        advance_min(90)
+        // At the bench: started 9:00, stopped 10:00, synced 10:30.
+        let ops: Vec<J> = [
+            J { op: OP1, kind: "start", ts: t0, entry: .Some(E1), task: .Some(design.clone()), start: .Some(t0) },
+            J { op: OP2, kind: "stop", ts: t0 + 60 * MIN_MS, entry: .Some(E1), end: .Some(t0 + 60 * MIN_MS) },
+        ]
+        let r = sync_ok(s, csrf, acct, ops)?
+        assert statuses(r) == ["applied", "applied"]
+        let e = entry_in(r.data, E1) ?? fail std.NotFound {}
+        assert e.started_at == t0 && e.ended_at == .Some(t0 + 60 * MIN_MS) && e.source == "timer"
+        // The laptop sees it on /track.
+        assert body_text(get_as("/track", s)).contains("entry-$E1")
+        // The device retries (the answer got lost): duplicates, nothing new.
+        let again = sync_ok(s, csrf, acct, [
+            J { op: OP1, kind: "start", ts: t0, entry: .Some(E1), task: .Some(design.clone()), start: .Some(t0) },
+            J { op: OP2, kind: "stop", ts: t0 + 60 * MIN_MS, entry: .Some(E1), end: .Some(t0 + 60 * MIN_MS) },
+        ])?
+        assert statuses(again) == ["duplicate", "duplicate"]
+        assert again.data.entries.len() == 1
+    }
+}
+
+test "a phone that started offline stops the laptop's timer at the phone's start" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let laptop = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(laptop)?
+        let (_, design, build) = website(laptop, csrf)?
+        let phone = sign_in("sub-a", "a@x.com")?
+        let phone_csrf = csrf_of(phone)?
+        let acct = snapshot_of(phone)?.account
+        // Laptop: Design from 9:00 (online).
+        let nine = ergane.store.now_ms()
+        assert htmx_post("/tasks/$design/start", laptop, csrf, "").status == 200
+        advance_min(60)
+        // Phone, offline: Build from 9:20; it syncs at 10:00. Ops arrive out of order on purpose.
+        let r = sync_ok(phone, phone_csrf, acct, [
+            J { op: OP2, kind: "start", ts: nine + 20 * MIN_MS, entry: .Some(E2), task: .Some(build.clone()), start: .Some(nine + 20 * MIN_MS) },
+            J { op: OP1, kind: "start", ts: nine + 10 * MIN_MS, entry: .Some(E1), task: .Some(build.clone()), start: .Some(nine + 10 * MIN_MS) },
+        ])?
+        assert statuses(r) == ["applied", "applied"]
+        // Applied in client time order: 9:10 stops the laptop's timer, 9:20 stops 9:10's.
+        let running = running_ids(r.data)
+        assert running == [E2]
+        let e1 = entry_in(r.data, E1) ?? fail std.NotFound {}
+        assert e1.ended_at == .Some(nine + 20 * MIN_MS)
+        let laptop_rows = body_text(get_as("/track", laptop))
+        assert laptop_rows.contains("09:00–09:10")
+        // An offline start older than a timer begun online later ends where that one began, and
+        // the newer one keeps running.
+        advance_min(5)
+        assert htmx_post("/tasks/$design/start", laptop, csrf, "").status == 200
+        let started = ergane.store.now_ms()
+        let late = sync_ok(phone, phone_csrf, acct, [
+            J { op: OP3, kind: "start", ts: started - 2 * MIN_MS, entry: .Some(E3), task: .Some(build.clone()), start: .Some(started - 2 * MIN_MS) },
+        ])?
+        assert statuses(late) == ["applied"]
+        let e3 = entry_in(late.data, E3) ?? fail std.NotFound {}
+        assert e3.ended_at == .Some(started)
+        assert running_ids(late.data).len() == 1 && !running_ids(late.data).contains(E3)
+    }
+}
+
+test "conflicts: the earliest stop wins, edits and deletes are last-write-wins" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, build) = website(s, csrf)?
+        let acct = snapshot_of(s)?.account
+        let t0 = ergane.store.now_ms()
+        advance_min(120)
+        let r = sync_ok(s, csrf, acct, [
+            J { op: OP1, kind: "create_entry", ts: t0 + 70 * MIN_MS, entry: .Some(E1), task: .Some(design.clone()), start: .Some(t0), end: .Some(t0 + 60 * MIN_MS), note: .Some("glue"), source: .Some("manual") },
+            // Edited on the laptop later…
+            J { op: OP2, kind: "update_entry", ts: t0 + 90 * MIN_MS, entry: .Some(E1), task: .Some(build.clone()), start: .Some(t0), end: .Some(t0 + 45 * MIN_MS), note: .Some("edge paint") },
+        ])?
+        assert statuses(r) == ["applied", "applied"]
+        // …and an older edit from the phone arrives afterwards: it loses.
+        let old = sync_ok(s, csrf, acct, [
+            J { op: OP3, kind: "update_entry", ts: t0 + 80 * MIN_MS, entry: .Some(E1), task: .Some(design.clone()), start: .Some(t0), end: .Some(t0 + 30 * MIN_MS), note: .Some("old") },
+        ])?
+        assert statuses(old) == ["ignored"]
+        let e = entry_in(old.data, E1) ?? fail std.NotFound {}
+        assert e.task_id == build && e.ended_at == .Some(t0 + 45 * MIN_MS) && e.note == .Some("edge paint")
+        // Stops: the earliest wins whatever arrives first.
+        let s1 = sync_ok(s, csrf, acct, [
+            J { op: OP4, kind: "stop", ts: t0 + 100 * MIN_MS, entry: .Some(E1), end: .Some(t0 + 50 * MIN_MS) },
+        ])?
+        assert statuses(s1) == ["ignored"]
+        // A delete older than the last edit loses; a newer one wins.
+        let d1 = sync_ok(s, csrf, acct, [J { op: OP5, kind: "delete_entry", ts: t0 + 85 * MIN_MS, entry: .Some(E1) }])?
+        assert statuses(d1) == ["ignored"]
+        assert entry_in(d1.data, E1).is_some()
+        let d2 = sync_ok(s, csrf, acct, [J { op: "10000000000000000000000000000006", kind: "delete_entry", ts: t0 + 110 * MIN_MS, entry: .Some(E1) }])?
+        assert statuses(d2) == ["applied"]
+        assert entry_in(d2.data, E1).is_none()
+        // Editing a deleted entry does nothing.
+        let u = sync_ok(s, csrf, acct, [J { op: "10000000000000000000000000000007", kind: "update_entry", ts: t0 + 115 * MIN_MS, entry: .Some(E1), task: .Some(design.clone()), start: .Some(t0), end: .Some(t0 + MIN_MS) }])?
+        assert statuses(u) == ["ignored"]
+    }
+}
+
+test "sync refuses other users' tasks, other accounts, bad batches and missing CSRF" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let a = sign_in("sub-a", "a@x.com")?
+        let ca = csrf_of(a)?
+        let (_, design_a, _) = website(a, ca)?
+        let b = sign_in("sub-b", "b@x.com")?
+        let cb = csrf_of(b)?
+        let acct_a = snapshot_of(a)?.account
+        let acct_b = snapshot_of(b)?.account
+        assert acct_a != acct_b
+        let now = ergane.store.now_ms()
+        // B's batch naming A's task: rejected per op (the id doesn't exist in B's file), the
+        // good op next to it still applies.
+        let (_, design_b, _) = website(b, cb)?
+        let r = sync_ok(b, cb, acct_b, [
+            J { op: OP1, kind: "start", ts: now, entry: .Some(E1), task: .Some(design_a.clone()), start: .Some(now) },
+            J { op: OP2, kind: "create_entry", ts: now, entry: .Some(E2), task: .Some(design_b.clone()), start: .Some(now - 60 * MIN_MS), end: .Some(now - 30 * MIN_MS) },
+            J { op: OP3, kind: "stop", ts: now, entry: .Some(E3), end: .Some(now) },
+            J { op: OP4, kind: "start", ts: now + 10 * MIN_MS, entry: .Some(E3), task: .Some(design_b.clone()), start: .Some(now) },
+        ])?
+        assert statuses(r) == ["rejected", "applied", "rejected", "rejected"]
+        let first = r.results.get_cloned(0) ?? fail std.NotFound {}
+        assert first.reason == "unknown task"
+        assert (r.results.get_cloned(3) ?? fail std.NotFound {}).reason == "bad client time"
+        // Rejected ops aren't remembered: the same id can be sent again once fixed.
+        let again = sync_ok(b, cb, acct_b, [J { op: OP1, kind: "start", ts: now, entry: .Some(E1), task: .Some(design_b.clone()), start: .Some(now) }])?
+        assert statuses(again) == ["applied"]
+        // A's data is untouched.
+        assert snapshot_of(a)?.entries.is_empty()
+        // A batch queued under A, sent while B is signed in: 409, nothing applied.
+        let cross = sync_raw(b, cb, batch(acct_a, [J { op: OP5, kind: "delete_entry", ts: now, entry: .Some(E2) }]))
+        assert cross.status == 409
+        assert entry_in(snapshot_of(b)?, E2).is_some()
+        // Not a batch / too large / CSRF / Origin.
+        assert sync_raw(b, cb, "{\"nope\":1}").status == 400
+        let big: str = "{\"account\":\"$acct_b\",\"ops\":[],\"pad\":\""
+        for _ in 0..(300 * 1024) { big.push("x") }
+        big.push("\"}")
+        let too_big = sync_raw(b, cb, big).status
+        assert too_big == 400 || too_big == 413
+        assert sync_raw(b, "wrong", batch(acct_b, [])).status == 403
+        let no_origin = http.call(.Post, "/api/sync", "Cookie: $SESSION_COOKIE=$b\r\nX-CSRF-Token: $cb\r\nContent-Type: application/json", batch(acct_b, []))
+        assert no_origin.status == 403
+    }
+}
+
+test "an offline stop ends a server pomodoro the scheduler kept moving" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, _) = website(s, csrf)?
+        let acct = snapshot_of(s)?.account
+        let t0 = ergane.store.now_ms()
+        assert htmx_post("/tasks/$design/pomodoro", s, csrf, "").status == 200
+        assert due_of(s)?.is_some()
+        let d0 = snapshot_of(s)?
+        assert d0.session.is_some()
+        // The phone goes offline; the server moves the session on for an hour (work 0–25,
+        // break, work 30–55, break, work from 60).
+        advance_min(62)
+        let path = ergane.store.tenant_path(TENANTS, user_of(s)?)?
+        provide { sql.sqlite.Open(path, trusted: true, busy_ms: 100) } {
+            assert ergane.store.tenant.advance_due(ergane.store.now_ms(), ergane.domain.cap_ms(600))? == 1
+        }
+        assert snapshot_of(s)?.entries.len() == 3
+        // But the user pressed stop on the phone 10 minutes in.
+        let r = sync_ok(s, csrf, acct, [J { op: OP1, kind: "stop", ts: t0 + 10 * MIN_MS, end: .Some(t0 + 10 * MIN_MS) }])?
+        assert statuses(r) == ["applied"]
+        assert r.data.session.is_none()
+        assert r.data.entries.len() == 1
+        let only = r.data.entries.get_cloned(0) ?? fail std.NotFound {}
+        assert only.started_at == t0 && only.ended_at == .Some(t0 + 10 * MIN_MS) && only.source == "pomodoro"
+        // The scheduler has nothing left to do for this user.
+        assert due_of(s)?.is_none()
+    }
+}
+
+test "random sync bodies get a 4xx or a 200, never a crash" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let acct = snapshot_of(s)?.account
+        let pieces: Vec<str> = ["{", "}", "[", "]", ",", ":", "\"ops\"", "\"account\"", "\"$acct\"", "\"kind\"", "\"start\"", "\"stop\"", "null", "1", "-9223372036854775808", "\"$OP1\"", "\"op_id\"", "\"client_ts\""]
+        verify.property(seed: 31, trials: 200) { mut t =>
+            let n = t.uint_span(0, 40)
+            let body: str = ""
+            for _ in 0..n { body.push(pieces.get_cloned(t.uint_span(0, pieces.len() - 1)) ?? "") }
+            let r = sync_raw(s, csrf, body)
+            r.status == 200 || r.status == 400
+        }
+    }
+}
+
+test "the service worker is stamped with the commit; the manifest is installable" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        std.sys.Fs.make_dir_all("/srv/static")?
+        std.sys.write_text("/srv/static/sw.js", "const VERSION = \"__ERGANE_VERSION__\";")?
+        let sw = http.call(.Get, "/sw.js")
+        assert sw.status == 200
+        assert body_text(sw) == "const VERSION = \"abc123\";"
+        assert sw.content_type.starts_with("text/javascript")
+        assert sw.header("Service-Worker-Allowed") == .Some("/")
+        let m = body_text(http.call(.Get, "/manifest.webmanifest"))
+        for needle in ["\"start_url\":\"/track\"", "icon-192.png", "icon-512.png", "\"purpose\":\"maskable\"", "\"display\":\"standalone\""] {
+            assert m.contains(needle)
+        }
+    }
+}

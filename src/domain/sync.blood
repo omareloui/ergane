@@ -1,0 +1,194 @@
+namespace ergane.domain
+
+// Offline sync: the batch of operations a device queued while offline (IndexedDB), checked
+// before anything touches the database. Pure: `now` is passed in. A batch that isn't valid JSON
+// of the right shape (or is too big) is refused whole; each op is then checked on its own and a
+// bad one is rejected alone, so one stale op never blocks the rest.
+//
+// Times are what the user meant (when they pressed start), so they are never shifted for clock
+// skew; ops claiming to come from more than `FUTURE_SLACK_MS` in the future are refused.
+
+/// Largest request body accepted by `POST /api/sync`.
+pub const MAX_SYNC_BYTES: u64 = 256 * 1024
+/// Most ops in one batch.
+pub const MAX_SYNC_OPS: u64 = 500
+/// Earliest time an op may carry (2000-01-01): anything before is a broken device clock.
+pub const MIN_SYNC_MS: i64 = 946_684_800_000
+
+/// An op as the device sends it. Every field is present (null when unused).
+@derive(std.Json, Eq, Show)
+pub struct RawOp {
+    pub op_id: str
+    pub kind: str
+    pub client_ts: i64
+    pub entry_id: Option<str>
+    pub task_id: Option<str>
+    pub started_at: Option<i64>
+    pub ended_at: Option<i64>
+    pub note: Option<str>
+    pub source: Option<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RawBatch {
+    /// Whose data the device queued this under (see `ergane.web.account_tag`).
+    pub account: str
+    pub ops: Vec<RawOp>
+}
+
+/// What an op does.
+@derive(Copy, Eq, Show)
+pub enum OpKind {
+    /// Start a running entry `entry_id` on `task_id` at `started_at` (stops whatever runs).
+    Start
+    /// Stop at `ended_at`: entry `entry_id`, or (without one) whatever runs then.
+    Stop
+    /// A finished entry, typed in or a finished offline pomodoro phase.
+    CreateEntry
+    /// Rewrite an entry's task, times and note (last write wins).
+    UpdateEntry
+    /// Delete an entry (last write wins).
+    DeleteEntry
+}
+
+pub fn parse_op_kind(s: str) -> Option<OpKind> {
+    if s == "start" { return .Some(.Start) }
+    if s == "stop" { return .Some(.Stop) }
+    if s == "create_entry" { return .Some(.CreateEntry) }
+    if s == "update_entry" { return .Some(.UpdateEntry) }
+    if s == "delete_entry" { return .Some(.DeleteEntry) }
+    .None
+}
+
+/// A checked op: ids have the server's id shape, times are in range, the note is cleaned.
+@derive(Eq, Show)
+pub struct SyncOp {
+    pub op_id: str
+    pub kind: OpKind
+    pub client_ts: i64
+    /// Empty for a `Stop` of whatever runs.
+    pub entry_id: str
+    /// Empty when the kind takes none (`Stop`, `DeleteEntry`).
+    pub task_id: str
+    /// 0 when the kind takes none.
+    pub started_at: i64
+    pub ended_at: Option<i64>
+    pub note: Option<str>
+    /// `timer`, `manual`, `pomodoro` or `countdown`.
+    pub source: str
+}
+
+/// One op of a batch after checking.
+@derive(Eq, Show)
+pub enum Checked {
+    Good(SyncOp)
+    Bad { op_id: str, reason: str }
+}
+
+/// Whether `s` is 32 lowercase hex chars (the server's and the device's id shape).
+pub fn is_hex_id(s: str) -> bool {
+    if s.len() != 32 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let digit = c >= 0x30 && c <= 0x39
+        let lower = c >= 0x61 && c <= 0x66
+        if !digit && !lower { return false }
+    }
+    true
+}
+
+/// The batch in `body`, or why it is refused as a whole.
+pub fn read_sync_batch(body: [u8]) -> Result<RawBatch, str> {
+    if body.len() > MAX_SYNC_BYTES { return .Err("too large") }
+    let text = std.text.from_utf8_slice(body) ?? return .Err("not UTF-8")
+    let batch = std.json.decode<RawBatch>(text) ?? return .Err("not a sync batch")
+    if batch.ops.len() > MAX_SYNC_OPS { return .Err("too many ops") }
+    .Ok(batch)
+}
+
+/// A time an op carries: after 2000 and not past `now` + slack.
+priv fn time_ok(t: i64, now: i64) -> bool {
+    t >= MIN_SYNC_MS && t <= now + FUTURE_SLACK_MS
+}
+
+priv fn bad(op_id: str, reason: str) -> Checked {
+    .Bad { op_id: op_id.clone(), reason: reason.clone() }
+}
+
+/// The op's id as given, or empty when it isn't an id (the result then can't name it).
+priv fn shown_id(raw: str) -> str {
+    if is_hex_id(raw) { raw.clone() } else { "" }
+}
+
+/// Checks one op against `now`.
+pub fn check_op(r: RawOp, now: i64) -> Checked {
+    let id = shown_id(r.op_id)
+    if id.is_empty() { return bad("", "bad op id") }
+    let .Some(kind) = parse_op_kind(r.kind) else { return bad(id, "unknown kind") }
+    if !time_ok(r.client_ts, now) { return bad(id, "bad client time") }
+    let entry_id = r.entry_id.clone() ?? ""
+    let needs_entry = kind != .Stop
+    if (needs_entry || !entry_id.is_empty()) && !is_hex_id(entry_id) { return bad(id, "bad entry id") }
+    let task_id = r.task_id.clone() ?? ""
+    let needs_task = kind == .Start || kind == .CreateEntry || kind == .UpdateEntry
+    if needs_task && !is_hex_id(task_id) { return bad(id, "bad task id") }
+    let note: Option<str> = match r.note {
+        .Some(n) => match clean_notes(n) {
+            .Ok(x) => x
+            .Err(_) => return bad(id, "note too long")
+        }
+        .None => Option.None
+    }
+    let source_raw = r.source.clone() ?? ""
+    match kind {
+        .Start => {
+            let .Some(s) = r.started_at else { return bad(id, "no start") }
+            if !time_ok(s, now) { return bad(id, "bad start") }
+            let source = if source_raw.is_empty() { "timer" } else { source_raw.clone() }
+            if source != "timer" && source != "pomodoro" && source != "countdown" { return bad(id, "bad source") }
+            .Good(SyncOp { op_id: id, kind, client_ts: r.client_ts, entry_id, task_id, started_at: s, ended_at: .None, note, source })
+        }
+        .Stop => {
+            let .Some(e) = r.ended_at else { return bad(id, "no end") }
+            if !time_ok(e, now) { return bad(id, "bad end") }
+            .Good(SyncOp { op_id: id, kind, client_ts: r.client_ts, entry_id, task_id: "", started_at: 0, ended_at: .Some(e), note: .None, source: "" })
+        }
+        .CreateEntry | .UpdateEntry => {
+            let .Some(s) = r.started_at else { return bad(id, "no start") }
+            if !time_ok(s, now) { return bad(id, "bad start") }
+            // A created entry is finished; an update may leave a running entry running.
+            if kind == .CreateEntry && r.ended_at.is_none() { return bad(id, "no end") }
+            if r.ended_at is .Some(e) {
+                if !time_ok(e, now) || e < s { return bad(id, "bad end") }
+                if e - s > MAX_ENTRY_MS { return bad(id, "longer than 7 days") }
+            }
+            let source = if kind == .UpdateEntry {
+                ""
+            } else if source_raw.is_empty() {
+                "manual"
+            } else {
+                source_raw.clone()
+            }
+            if kind == .CreateEntry && source != "manual" && source != "pomodoro" && source != "countdown" {
+                return bad(id, "bad source")
+            }
+            .Good(SyncOp { op_id: id, kind, client_ts: r.client_ts, entry_id, task_id, started_at: s, ended_at: r.ended_at, note, source })
+        }
+        .DeleteEntry => .Good(SyncOp { op_id: id, kind, client_ts: r.client_ts, entry_id, task_id: "", started_at: 0, ended_at: .None, note: .None, source: "" })
+    }
+}
+
+/// Every op checked, in the order to apply them: by `client_ts`, ties in the order sent (the
+/// device queues them in order).
+pub fn check_ops(ops: Vec<RawOp>, now: i64) -> Vec<Checked> {
+    let keyed: Vec<(i64, u64, Checked)> = []
+    let i: u64 = 0
+    for r in ops {
+        keyed.push((r.client_ts, i, check_op(r, now)))
+        i = i + 1
+    }
+    std.sort.sort_by_key(mut keyed, { k => (k.0, k.1) })
+    let out: Vec<Checked> = []
+    for k in move keyed { out.push(k.2) }
+    out
+}
