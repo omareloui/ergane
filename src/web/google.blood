@@ -117,6 +117,48 @@ pub fn fetch_userinfo(access_token: str) -> GoogleUser needs { http.Client } fai
     user
 }
 
+/// Largest avatar image we keep.
+pub const AVATAR_MAX_BYTES: u64 = 256 * 1024
+
+/// Whether `url` is a plain https link on a `*.googleusercontent.com` host (no userinfo or port),
+/// so the login can't be steered into fetching anything else.
+pub fn google_avatar_url_ok(url: str) -> bool {
+    let prefix = "https://"
+    if !url.starts_with(prefix) || url.len() > 512 { return false }
+    let rest = url[prefix.len()..].clone()
+    let end = rest.find("/") ?? rest.len()
+    let host = rest[..end].clone()
+    if host.contains("@") || host.contains(":") || host.contains("?") || host.contains("#") { return false }
+    host.ends_with(".googleusercontent.com") && std.text.ascii_lower_str(host) == host
+}
+
+/// Downloads the profile picture at `url` (checked with `google_avatar_url_ok`). Returns the
+/// bytes and their normalised image content type.
+pub fn fetch_avatar(url: str) -> ergane.store.tenant.Avatar needs { http.Client } fails { GoogleError } {
+    if !google_avatar_url_ok(url) { fail .BadReply }
+    let req = try {
+        http.ClientRequest.get(url)
+            .with_header("Accept", "image/*")?
+            .with_timeout(GOOGLE_TIMEOUT)
+            .with_max_response_bytes(AVATAR_MAX_BYTES)
+    } catch {
+        _ => fail .BadReply
+    }
+    let res = send(req)?
+    let ct = avatar_type(res.header("Content-Type")) ?? fail .BadReply
+    if res.body.is_empty() { fail .BadReply }
+    ergane.store.tenant.Avatar { bytes: res.body.clone(), content_type: ct }
+}
+
+/// `image/png; charset=…` → `image/png`, only for the types in `AVATAR_TYPES`.
+pub fn avatar_type(header: Option<str>) -> Option<str> {
+    let h = header ?? return .None
+    let semi = h.find(";") ?? h.len()
+    let t = std.text.ascii_lower_str(h[..semi].trim())
+    // Image types we store and serve back.
+    if t == "image/jpeg" || t == "image/png" || t == "image/webp" || t == "image/gif" { .Some(t) } else { .None }
+}
+
 priv fn send(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { GoogleError } {
     let res = try { http.Client.execute(req)? } catch { _ => fail .Unreachable }
     if res.status < 200 || res.status > 299 { fail .Rejected { status: res.status } }

@@ -12,6 +12,7 @@ const ROUTE_LOGOUT: u32 = 7
 const ROUTE_TRACK: u32 = 8
 const ROUTE_ACCOUNT: u32 = 9
 const ROUTE_ACCOUNT_DELETE: u32 = 10
+const ROUTE_AVATAR: u32 = 11
 
 /// What the app needs from config at request time.
 pub struct AppState {
@@ -58,6 +59,7 @@ pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, http.Client
         b.add(.Get, "/track", ROUTE_TRACK)?
         b.add(.Get, "/settings/account", ROUTE_ACCOUNT)?
         b.add(.Post, "/settings/account/delete", ROUTE_ACCOUNT_DELETE)?
+        b.add(.Get, "/avatar", ROUTE_AVATAR)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -93,9 +95,9 @@ priv fn new_migrated_set() -> std.sync.Shared<std.sync.Mutex<std.Set<str>>> {
 
 // --- Responses -------------------------------------------------------------------------------
 
-/// Content-Security-Policy: same-origin everything; Google avatars are the only remote images.
-/// Alpine is the CSP build, so no `'unsafe-eval'`.
-pub const CSP: str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://*.googleusercontent.com; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+/// Content-Security-Policy: same-origin everything (avatars are served from the tenant DB at
+/// `/avatar`). Alpine is the CSP build, so no `'unsafe-eval'`.
+pub const CSP: str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 /// Adds the headers every response carries.
 pub fn with_security_headers(move r: http.Response, https: bool) -> http.Response {
@@ -271,6 +273,7 @@ priv fn finish_login(
         name: user.name.clone() ?? user.email.clone(),
         avatar_url: safe_avatar(user.picture),
     }
+    let picture = profile.avatar_url.clone()
     let .Some(path) = (try ergane.store.tenant_path(state.tenants_dir, login.id)).ok() else {
         return server_error().with_added_header("Set-Cookie", clear)
     }
@@ -278,6 +281,7 @@ priv fn finish_login(
         provide { sql.sqlite.Open(path, trusted: true, busy_ms: ergane.store.TENANT_BUSY_MS) } {
             ensure_migrated(migrated, login.id)?
             ergane.store.tenant.upsert_profile(profile, start.tz, now)?
+            store_avatar_once(picture, now)?
         }
         true
     } catch {
@@ -306,10 +310,25 @@ priv fn bad_login(clear: str) -> http.Response {
         .with_added_header("Set-Cookie", clear)
 }
 
-/// Google avatar links only when they're plain https URLs of sane length.
+/// Google avatar links only when they're plain https URLs on Google's image host.
 priv fn safe_avatar(url: Option<str>) -> Option<str> {
     let .Some(u) = url else { return .None }
-    if u.starts_with("https://") && u.len() <= 512 { .Some(u.clone()) } else { .None }
+    if google_avatar_url_ok(u) { .Some(u.clone()) } else { .None }
+}
+
+/// Copies the Google profile picture into the tenant DB the first time we see one, so pages
+/// serve it from `/avatar` instead of hotlinking Google (which rate-limits). A failed download
+/// is logged and retried at the next login; it never blocks sign-in.
+priv fn store_avatar_once(picture: Option<str>, now: i64) needs { sql.Db, http.Client, std.Log } fails { sql.Error } {
+    let .Some(url) = picture else { return }
+    if ergane.store.tenant.has_avatar()? { return }
+    let avatar = try { fetch_avatar(url)? } catch {
+        e => {
+            std.Log.warn("login: avatar: ${std.text.show(e)}")
+            return
+        }
+    }
+    ergane.store.tenant.put_avatar(avatar, url, now)?
 }
 
 /// Runs tenant migrations the first time this process opens `user_id`'s file.
@@ -365,11 +384,13 @@ priv fn in_tenant(
 }
 
 priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if req.route_id == ROUTE_AVATAR { return avatar_response()? }
     let p = ergane.store.tenant.get_profile()?
-    let (name, email, avatar, tz): (str, str, Option<str>, str) = match p {
-        .Some(p) => (p.name.clone(), p.email.clone(), p.avatar_url.clone(), p.tz.clone())
-        .None => ("", "", .None, "UTC")
+    let (name, email, tz): (str, str, str) = match p {
+        .Some(p) => (p.name.clone(), p.email.clone(), p.tz.clone())
+        .None => ("", "", "UTC")
     }
+    let avatar: Option<str> = if ergane.store.tenant.has_avatar()? { .Some(AVATAR_PATH) } else { .None }
     let nav = ergane.views.NavUser { name: name.clone(), avatar_url: avatar, csrf: user.csrf.clone() }
     match req.route_id {
         ROUTE_TRACK => http.Response.html(200, ergane.views.track(move nav))
@@ -380,6 +401,18 @@ priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>) -> htt
         }
         _ => http.Response.status(404)
     }
+}
+
+const AVATAR_PATH: str = "/avatar"
+
+/// `GET /avatar`: the stored profile picture. Private to the browser; a day's cache is plenty
+/// since it only changes when the row is replaced.
+priv fn avatar_response() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(a) = ergane.store.tenant.get_avatar()? else { return http.Response.status(404) }
+    let ct = a.content_type.clone()
+    http.Response.bytes(200, a.bytes.clone())
+        .with_content_type(ct)
+        .with_header("Cache-Control", "private, max-age=86400")
 }
 
 /// `POST /auth/logout`: drop this session only.

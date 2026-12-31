@@ -112,8 +112,8 @@ pub fn privacy(contact_email: Option<str>) -> html.Html {
         <h2>What is stored</h2>
         <ul>
         <li><strong>Your Google profile</strong>: the account id Google gives the app, your email
-        address, your name and your profile picture link. They identify you and show who is signed
-        in. Ergane asks Google only for <code>openid email profile</code>.</li>
+        address, your name and a copy of your profile picture (downloaded once from Google and
+        stored with your data). They identify you and show who is signed in. Ergane asks Google only for <code>openid email profile</code>.</li>
         <li><strong>Your time data</strong>: clients, projects, tasks, rates, time entries and
         timer settings you enter. Each account's data lives in its own database file on the server.</li>
         <li><strong>Sessions</strong>: a random sign-in cookie (only its hash is stored), when it was

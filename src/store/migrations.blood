@@ -16,6 +16,7 @@ pub fn shared_migrations() -> Vec<sql.Migration> {
 pub fn tenant_migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "tenant_init", up: TENANT_0001_INIT },
+        sql.Migration { version: 2, name: "tenant_avatar", up: TENANT_0002_AVATAR },
     ]
 }
 
@@ -151,5 +152,17 @@ const TENANT_0001_INIT: str = """
     CREATE TABLE sync_ops (
       op_id TEXT PRIMARY KEY,
       applied_at INTEGER NOT NULL
+    );
+    """
+
+/// The profile picture, copied from Google once so pages never hotlink it (Google rate-limits
+/// hotlinked avatars). `source_url` is the link it came from.
+const TENANT_0002_AVATAR: str = """
+    CREATE TABLE avatar (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      bytes BLOB NOT NULL,
+      content_type TEXT NOT NULL,
+      source_url TEXT NOT NULL,
+      fetched_at INTEGER NOT NULL
     );
     """

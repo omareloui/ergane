@@ -74,6 +74,27 @@ priv fn google_says(sub: str, email: str, verified: bool) needs { http.ClientStu
     http.ClientStubCtrl.on_get("/v1/userinfo", 200, "{\"sub\":\"$sub\",\"email\":\"$email\",\"email_verified\":$v,\"name\":\"N $sub\",\"picture\":\"https://lh3.googleusercontent.com/a/x\"}")
 }
 
+priv fn avatar_bytes() -> Vec<u8> {
+    [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x00u8, 0xffu8]
+}
+
+/// Google's image host serves the profile picture at `/a/x` (the stub matches on path only).
+priv fn avatar_says(status: u16, ct: str) needs { http.ClientStubCtrl } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", ct) ?? ()
+    let body: Vec<u8> = avatar_bytes()
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, http.StubMatch.Exact { path: "/a/x" }, status, move headers, move body))
+}
+
+/// How many requests went to the avatar URL.
+priv fn avatar_fetches() -> u64 needs { http.ClientStubCtrl } {
+    let n: u64 = 0
+    for r in http.ClientStubCtrl.requests() {
+        if r.url == "https://lh3.googleusercontent.com/a/x" { n = n + 1 }
+    }
+    n
+}
+
 /// Starts a login, returns (state from Google URL, oauth cookie value).
 priv fn begin_login() -> (str, str) needs { http.App } fails { std.NotFound } {
     let r = http.call(.Get, "/auth/google?tz=UTC")
@@ -309,6 +330,102 @@ test "a new user gets a tenant file and profile; a second login reuses both" {
         // Both sessions stay valid (two devices).
         assert get_as("/track", s1).status == 200
     }
+}
+
+test "the avatar is copied once at sign-in and served from the tenant DB" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        google_says("sub-a", "a@x.com", true)
+        avatar_says(200, "image/png; charset=binary")
+        let (state, cookie) = begin_login()?
+        let r = http.call(.Get, "/oauth/google/redirect?state=$state&code=c0de", "Cookie: $OAUTH_COOKIE=$cookie")
+        let s1 = cookie_from(r, SESSION_COOKIE) ?? fail std.NotFound {}
+        assert avatar_fetches() == 1
+
+        let img = get_as("/avatar", s1)
+        assert img.status == 200
+        assert img.header("Content-Type") == .Some("image/png")
+        assert img.header("Cache-Control") == .Some("private, max-age=86400")
+        assert img.body.as_bytes() == avatar_bytes().view_of()
+        let page = body_text(get_as("/track", s1))
+        assert page.contains("src=\"/avatar\"")
+        assert !page.contains("googleusercontent")
+
+        // Later logins reuse the stored copy.
+        http.ClientStubCtrl.clear_requests()
+        google_says("sub-a", "a@x.com", true)
+        avatar_says(200, "image/png")
+        let (state2, cookie2) = begin_login()?
+        let r2 = http.call(.Get, "/oauth/google/redirect?state=$state2&code=c0de", "Cookie: $OAUTH_COOKIE=$cookie2")
+        assert r2.status == 302
+        assert avatar_fetches() == 0
+
+        // Signed out: no avatar.
+        assert http.call(.Get, "/avatar").status == 302
+    }
+}
+
+test "a failed avatar download doesn't block sign-in and is retried next login" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        // No avatar route: the stub answers 404.
+        let s1 = sign_in("sub-a", "a@x.com")?
+        assert get_as("/avatar", s1).status == 404
+        assert !body_text(get_as("/track", s1)).contains("class=\"avatar\"")
+
+        // Wrong content type is refused too.
+        google_says("sub-a", "a@x.com", true)
+        avatar_says(200, "text/html")
+        let (st, ck) = begin_login()?
+        let r = http.call(.Get, "/oauth/google/redirect?state=$st&code=c0de", "Cookie: $OAUTH_COOKIE=$ck")
+        assert r.status == 302
+        let s2 = cookie_from(r, SESSION_COOKIE) ?? fail std.NotFound {}
+        assert get_as("/avatar", s2).status == 404
+
+        google_says("sub-a", "a@x.com", true)
+        avatar_says(200, "image/jpeg")
+        let (st3, ck3) = begin_login()?
+        let r3 = http.call(.Get, "/oauth/google/redirect?state=$st3&code=c0de", "Cookie: $OAUTH_COOKIE=$ck3")
+        let s3 = cookie_from(r3, SESSION_COOKIE) ?? fail std.NotFound {}
+        let img = get_as("/avatar", s3)
+        assert img.status == 200
+        assert img.header("Content-Type") == .Some("image/jpeg")
+    }
+}
+
+test "each user only gets their own avatar" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        google_says("sub-a", "a@x.com", true)
+        avatar_says(200, "image/png")
+        let (st, ck) = begin_login()?
+        let r = http.call(.Get, "/oauth/google/redirect?state=$st&code=c0de", "Cookie: $OAUTH_COOKIE=$ck")
+        let a = cookie_from(r, SESSION_COOKIE) ?? fail std.NotFound {}
+        // B's picture download fails (no route after google_says clears them).
+        let b = sign_in("sub-b", "b@x.com")?
+        assert get_as("/avatar", a).status == 200
+        assert get_as("/avatar", b).status == 404
+    }
+}
+
+test "avatar urls are limited to Google's image host" {
+    assert google_avatar_url_ok("https://lh3.googleusercontent.com/a/x=s96-c")
+    assert !google_avatar_url_ok("http://lh3.googleusercontent.com/a/x")
+    assert !google_avatar_url_ok("https://evil.com/a.googleusercontent.com")
+    assert !google_avatar_url_ok("https://lh3.googleusercontent.com.evil.com/a")
+    assert !google_avatar_url_ok("https://x@lh3.googleusercontent.com/a")
+    assert !google_avatar_url_ok("https://lh3.googleusercontent.com:8443/a")
+    assert !google_avatar_url_ok("https://LH3.googleusercontent.com/a")
+    assert !google_avatar_url_ok("https://googleusercontent.com/a")
+    assert !google_avatar_url_ok("")
+}
+
+test "avatar content types are normalised and limited to images" {
+    assert avatar_type(.Some("image/PNG; charset=binary")) == .Some("image/png")
+    assert avatar_type(.Some("image/webp")) == .Some("image/webp")
+    assert avatar_type(.Some("image/svg+xml")) == .None
+    assert avatar_type(.Some("text/html")) == .None
+    assert avatar_type(.None) == .None
 }
 
 test "the session cookie is HttpOnly, Secure, SameSite=Lax, Path=/" {

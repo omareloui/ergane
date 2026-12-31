@@ -9,7 +9,7 @@ test "page loads htmx, app.js and the Alpine CSP build" {
 }
 
 test "signed-in pages carry the CSRF token for htmx and forms" {
-    let u = NavUser { name: "Ada <L>", avatar_url: .Some("https://lh3.googleusercontent.com/a"), csrf: "tok\"en" }
+    let u = NavUser { name: "Ada <L>", avatar_url: .Some("/avatar"), csrf: "tok\"en" }
     let out = page("T", html.Html.empty(), .Some(u)).into_str()
     assert out.contains("hx-headers=\"{&quot;X-CSRF-Token&quot;:&quot;tok\\&quot;en&quot;}\"")
     assert out.contains("name=\"_csrf\" value=\"tok&quot;en\"")

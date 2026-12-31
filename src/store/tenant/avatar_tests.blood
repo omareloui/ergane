@@ -1,0 +1,19 @@
+namespace ergane.store.tenant
+
+test "avatar is absent until stored, then round-trips and can be replaced" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = ergane.store.migrate_tenant()?
+        assert !has_avatar()?
+        assert get_avatar()?.is_none()
+        put_avatar(Avatar { bytes: [0x89u8, 0x50u8, 0x00u8, 0xffu8], content_type: "image/png" }, "https://img/1", 10)?
+        assert has_avatar()?
+        let a = get_avatar()? ?? fail std.NotFound {}
+        assert a.bytes == [0x89u8, 0x50u8, 0x00u8, 0xffu8]
+        assert a.content_type == "image/png"
+        put_avatar(Avatar { bytes: [1u8], content_type: "image/jpeg" }, "https://img/2", 20)?
+        let b = get_avatar()? ?? fail std.NotFound {}
+        assert b.bytes == [1u8]
+        assert b.content_type == "image/jpeg"
+        assert sql"SELECT COUNT(*) FROM avatar".scalar<i64>()? == 1
+    }
+}

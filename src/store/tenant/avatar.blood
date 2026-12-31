@@ -1,0 +1,32 @@
+namespace ergane.store.tenant
+
+// The tenant's stored profile picture (id = 1). Runs on the tenant `sql.Db`.
+
+/// A stored avatar image.
+@derive(sql.Row, Eq, Show)
+pub struct Avatar {
+    pub bytes: Vec<u8>
+    pub content_type: str
+}
+
+/// Whether an avatar is stored.
+pub fn has_avatar() -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM avatar WHERE id = 1".scalar<i64>()? > 0
+}
+
+/// The stored avatar, if any.
+pub fn get_avatar() -> Option<Avatar> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT bytes, content_type FROM avatar WHERE id = 1".query_opt<Avatar>()?
+}
+
+/// Stores (or replaces) the avatar.
+pub fn put_avatar(a: Avatar, source_url: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let bytes = a.bytes.clone()
+    let ct = a.content_type.clone()
+    let _ = sql"""
+        INSERT INTO avatar(id, bytes, content_type, source_url, fetched_at)
+        VALUES(1, $bytes, $ct, $source_url, $now)
+        ON CONFLICT(id) DO UPDATE SET bytes = excluded.bytes, content_type = excluded.content_type,
+          source_url = excluded.source_url, fetched_at = excluded.fetched_at
+        """.exec()?
+}
