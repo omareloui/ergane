@@ -3,7 +3,9 @@
 # task definition and service. The host itself (instance, data volume, Caddy, snapshots) is in
 # the pantheon repo: run its host/up.sh first. Safe to re-run.
 #
-#   [set -a; . ./.env; set +a]  aws/infra/up.sh [image]
+#   [NAME=value ...] aws/infra/up.sh [image]
+#
+# Never source the local .env for this: it holds the local OAuth client, not prod's.
 #
 # Secrets (/ergane/* in SSM) are stored once, from the environment, and kept afterwards:
 #   GOOGLE_CLIENT_SECRET, VAPID_PRIVATE_KEY  "unset" when empty (wired in Phases 2 and 5)

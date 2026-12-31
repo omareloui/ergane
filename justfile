@@ -55,9 +55,15 @@ image-run tag="local":
 
 # --- Production ------------------------------------------------------------
 
-# Create/complete the AWS side (ECR, logs, secrets, task def, service); see aws/README.md
+# Create/complete the AWS side (ECR, logs, secrets, task def, service); see aws/README.md.
+# Never reads .env (local values). Prod settings come from the environment:
+#   GOOGLE_CLIENT_ID=… just infra "$(just image-uri)"
 infra image="":
-    set -a; [ -f .env ] && . ./.env; set +a; aws/infra/up.sh {{ image }}
+    aws/infra/up.sh {{ image }}
+
+# Image the service runs now (pass to `just infra` to change settings only)
+image-uri:
+    @aws ecs describe-task-definition --task-definition ergane-task --query 'taskDefinition.containerDefinitions[0].image' --output text
 
 # Merge dev into main and push: deploys (run from the dev worktree)
 release:

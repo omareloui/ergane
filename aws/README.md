@@ -17,11 +17,11 @@ Ergane runs on the shared **pantheon** host (one `t4g` ECS host in `eu-central-1
    sudo mkdir -p /srv/pantheon/ergane/data && sudo chown 1001:1001 /srv/pantheon/ergane/data
    ```
 3. **DNS**: an A record `ergane.omareloui.com` → pantheon's Elastic IP.
-4. **Google OAuth client** (Google Cloud console): a project, OAuth consent screen (External, Testing), a Web client with redirect URIs `https://ergane.omareloui.com/auth/google/callback` and `http://127.0.0.1:3300/auth/google/callback`. Put the id/secret in `.env` (optional for now: Phase 2 uses them).
+4. **Google OAuth client** (Google Cloud console): a project, OAuth consent screen (External, Testing), two Web clients: **prod** (redirect URI `https://ergane.omareloui.com/oauth/google/redirect`) and **local** (`http://localhost:3300/oauth/google/redirect`, with `ERGANE_ORIGIN=http://localhost:3300`). The local pair goes in `.env`; the prod pair goes to AWS: `just secret GOOGLE_CLIENT_SECRET`, then `GOOGLE_CLIENT_ID=… just infra "$(just image-uri)"`. Done 2026-12-31.
 5. **Infra, first image, service**:
    ```bash
    # ECR repository, log group, secrets, IAM policy; stops there (no task definition yet)
-   set -a; . ./.env; set +a      # optional: only for secrets/settings not stored yet
+   # prod secrets/settings come from the environment, never the local .env
    aws/infra/up.sh
 
    # first image, by hand (CI pushes the next ones); needs an arm64 builder or binfmt/qemu
