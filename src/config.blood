@@ -6,6 +6,7 @@ namespace ergane
 pub struct Config {
     @config.Config(key: "ADDR") pub addr: str = "127.0.0.1:3300"
     @config.Config(key: "DB_PATH") pub db_path: str = "data/ergane.db"
+    @config.Config(key: "DATA_DIR") pub data_dir: Option<str>
     @config.Config(key: "STATIC_DIR") pub static_dir: str = "static"
     @config.Config(key: "ERGANE_ORIGIN") pub origin: str = "http://127.0.0.1:3300"
     @config.Config(key: "GIT_SHA") pub git_sha: str = "dev"
@@ -17,21 +18,68 @@ pub struct Config {
     @config.Config(key: "VAPID_PUBLIC_KEY") pub vapid_public_key: Option<str>
     @config.Config(key: "VAPID_PRIVATE_KEY") pub vapid_private_key: Option<std.Redacted<str>>
     @config.Config(key: "VAPID_SUBJECT") pub vapid_subject: Option<str>
+    @config.Config(key: "CONTACT_EMAIL") pub contact_email: Option<str>
 }
 
 /// Every environment key `Config` reads.
-pub const CONFIG_KEYS: [str; 13] = [
-    "ADDR", "DB_PATH", "STATIC_DIR", "ERGANE_ORIGIN", "GIT_SHA", "LOG", "LOG_FORMAT",
+pub const CONFIG_KEYS: [str; 15] = [
+    "ADDR", "DB_PATH", "DATA_DIR", "STATIC_DIR", "ERGANE_ORIGIN", "GIT_SHA", "LOG", "LOG_FORMAT",
     "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "SESSION_SECRET",
-    "VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "VAPID_SUBJECT",
+    "VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "VAPID_SUBJECT", "CONTACT_EMAIL",
 ]
 
-/// Loads `.env` (if present) and then the environment; the environment wins.
+/// Loads `.env` (if present) and then the environment; the environment wins. Optional settings
+/// that are empty or the literal `unset` (prod SSM placeholders; ECS passes empty values) count
+/// as missing.
 pub fn load_config() -> Config needs { std.sys.Fs, std.sys.Env } fails { config.Error } {
-    config.Loader.new()
+    let c = config.Loader.new()
         .with_dotenv_file(".env", true)
         .with_env_keys(CONFIG_KEYS)
         .decode<Config>()?
+    Config {
+        data_dir: present(c.data_dir),
+        google_client_id: present(c.google_client_id),
+        google_client_secret: present_secret(c.google_client_secret),
+        session_secret: present_secret(c.session_secret),
+        vapid_public_key: present(c.vapid_public_key),
+        vapid_private_key: present_secret(c.vapid_private_key),
+        vapid_subject: present(c.vapid_subject),
+        contact_email: present(c.contact_email),
+        ..c
+    }
+}
+
+/// Whether an optional setting's text means "not set".
+pub fn is_unset(v: str) -> bool {
+    let t = v.trim()
+    t.is_empty() || t == "unset"
+}
+
+priv fn present(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) if !is_unset(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+priv fn present_secret(v: Option<std.Redacted<str>>) -> Option<std.Redacted<str>> {
+    match v {
+        .Some(s) if !is_unset(s.expose()) => .Some(std.Redacted.new(s.expose().to_owned()))
+        _ => .None
+    }
+}
+
+/// Directory holding the shared DB's siblings: `DATA_DIR`, else the parent of `DB_PATH`
+/// (`.` when `DB_PATH` has none).
+pub fn Config.data_root(c: Config) -> str {
+    if c.data_dir is .Some(d) { return d.clone() }
+    let p = std.path.parent(c.db_path) ?? ""
+    if p.is_empty() { "." } else { p }
+}
+
+/// Where tenant files live: `$DATA_DIR/tenants`.
+pub fn Config.tenants_dir(c: Config) -> str {
+    std.path.join(c.data_root(), "tenants")
 }
 
 /// An IPv4 listen address.

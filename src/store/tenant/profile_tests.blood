@@ -1,0 +1,16 @@
+namespace ergane.store.tenant
+
+test "profile is created with tz once and refreshed on later logins" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = ergane.store.migrate_tenant()?
+        assert get_profile()?.is_none()
+        upsert_profile(GoogleProfile { email: "a@x.com", name: "A", avatar_url: .None }, "Africa/Cairo", 10)?
+        upsert_profile(GoogleProfile { email: "b@x.com", name: "B", avatar_url: .Some("https://img") }, "UTC", 20)?
+        let p = get_profile()? ?? fail std.NotFound {}
+        assert p.email == "b@x.com"
+        assert p.name == "B"
+        assert p.avatar_url == .Some("https://img")
+        assert p.tz == "Africa/Cairo"
+        assert p.created_at == 10
+    }
+}

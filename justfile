@@ -8,6 +8,10 @@ cluster := "pantheon"
 service := "ergane-service"
 health_url := "https://ergane.omareloui.com/health"
 
+# Prod lives in eu-central-1 (the local CLI default may differ)
+export AWS_REGION := env("AWS_REGION", "eu-central-1")
+export AWS_PAGER := ""
+
 default:
     @just --list --unsorted
 
@@ -32,7 +36,7 @@ ci:
     {{ blood }} pkg fetch
     {{ blood }} check --frozen
     {{ blood }} lint --frozen
-    {{ blood }} test --frozen --skip-tag net
+    {{ blood }} test --frozen --skip-tag net --skip-tag spike
 
 # Release binary at target/ergane
 build:
@@ -56,8 +60,7 @@ image-run tag="local":
 # --- Production ------------------------------------------------------------
 
 # Create/complete the AWS side (ECR, logs, secrets, task def, service); see aws/README.md.
-# Never reads .env (local values). Prod settings come from the environment:
-#   GOOGLE_CLIENT_ID=… just infra "$(just image-uri)"
+# Never reads .env (local values). Secrets live in SSM (/ergane/*): `just secret NAME`.
 infra image="":
     aws/infra/up.sh {{ image }}
 
@@ -91,6 +94,14 @@ scale n:
 # Restart with the same image (picks up changed SSM secrets)
 restart:
     aws ecs update-service --cluster {{ cluster }} --service {{ service }} --force-new-deployment --query 'service.serviceName'
+
+# Which /ergane/* SSM values are set (lengths only, never values)
+secrets:
+    @for n in GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET SESSION_SECRET VAPID_PUBLIC_KEY VAPID_PRIVATE_KEY; do \
+      v=$(aws ssm get-parameter --name /ergane/$n --with-decryption --query Parameter.Value --output text 2>/dev/null || echo); \
+      if [ -z "$v" ]; then s=missing; elif [ "$v" = unset ]; then s=placeholder; else s="set (${#v} chars)"; fi; \
+      printf '%-22s %s\n' "$n" "$s"; \
+    done
 
 # Set an SSM secret (/ergane/NAME); `just restart` to apply
 secret name:

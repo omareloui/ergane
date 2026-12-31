@@ -32,3 +32,27 @@ test "load_config falls back to defaults" {
         assert c.google_client_id.is_none()
     }
 }
+
+test "empty and unset optional settings count as missing" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("GOOGLE_CLIENT_ID", "")
+        std.sys.Env.Test.set("GOOGLE_CLIENT_SECRET", "unset")
+        std.sys.Env.Test.set("SESSION_SECRET", "s3cret")
+        std.sys.Env.Test.set("VAPID_SUBJECT", "  ")
+        let c = load_config()?
+        assert c.google_client_id.is_none()
+        assert c.google_client_secret.is_none()
+        assert c.vapid_subject.is_none()
+        assert c.session_secret is .Some(_)
+    }
+}
+
+test "tenants live under DATA_DIR, defaulting to the DB_PATH directory" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("DB_PATH", "/app/data/ergane.db")
+        let c = load_config()?
+        assert c.tenants_dir() == "/app/data/tenants"
+        std.sys.Env.Test.set("DATA_DIR", "/srv/d")
+        assert load_config()?.tenants_dir() == "/srv/d/tenants"
+    }
+}

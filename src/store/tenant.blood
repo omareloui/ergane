@@ -1,0 +1,106 @@
+namespace ergane.store
+
+// Per-user databases (.plans/00-architecture.md § Tenancy). A tenant id is `users.id`: 16 random
+// bytes as 32 lowercase hex chars. It is validated before any path is built, so a bad id never
+// reaches the filesystem.
+//
+// Entering a tenant scope is a nested provide at the call site (Blood has no way to hand a
+// caller's block to a helper that provides a layer):
+//
+//     provide { sql.sqlite.Open(path, trusted: true, busy_ms: TENANT_BUSY_MS) } { .. }
+//
+// The inner `sql.Db` shadows the shared one, so tenant store fns (`ergane.store.tenant`) can only
+// see that user's file. `trusted: true` is safe: only this server writes these files.
+
+/// Busy timeout for tenant files (ms).
+pub const TENANT_BUSY_MS: u64 = 2_000
+
+/// Bytes of randomness in a tenant id.
+const TENANT_ID_BYTES: u64 = 16
+/// Length of a tenant id in hex chars.
+pub const TENANT_ID_LEN: u64 = 32
+
+/// A tenant id that isn't 32 lowercase hex chars.
+@derive(Copy, Eq, Show)
+pub struct BadTenantId {}
+
+/// A fresh random tenant/user id.
+pub fn new_tenant_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(TENANT_ID_BYTES)?
+    std.enc.hex_str(raw)
+}
+
+/// Whether `s` is exactly 32 lowercase hex chars (`^[0-9a-f]{32}$`).
+pub fn valid_tenant_id(s: str) -> bool {
+    if s.len() != TENANT_ID_LEN { return false }
+    for i in 0..s.len() {
+        if !is_lower_hex(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_lower_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+}
+
+/// The tenant DB path for `id` under `dir`, or `BadTenantId`.
+pub fn tenant_path(dir: str, id: str) -> str fails { BadTenantId } {
+    if !valid_tenant_id(id) { fail BadTenantId {} }
+    std.path.join(dir, "$id.db")
+}
+
+/// The files SQLite keeps for a tenant DB.
+const TENANT_SUFFIXES: [str; 3] = [".db", ".db-wal", ".db-shm"]
+
+/// Removes `id`'s `.db`, `-wal` and `-shm` files; missing files are fine. Returns how many were
+/// removed.
+pub fn delete_tenant_files(dir: str, id: str) -> u64 needs { std.sys.Fs } fails { BadTenantId, std.sys.IoError } {
+    if !valid_tenant_id(id) { fail BadTenantId {} }
+    let removed: u64 = 0
+    for suffix in TENANT_SUFFIXES {
+        let path = std.path.join(dir, "$id$suffix")
+        let gone = try { std.sys.Fs.remove(path)? ; true } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false
+            e => fail e
+        }
+        if gone { removed = removed + 1 }
+    }
+    removed
+}
+
+/// The tenant id a file in the tenants dir belongs to, or `None` for anything else.
+pub fn tenant_id_of_file(name: str) -> Option<str> {
+    if name.len() <= TENANT_ID_LEN { return .None }
+    for i in 0..TENANT_ID_LEN {
+        if !is_lower_hex(name.byte(i)) { return .None }
+    }
+    // The first 32 bytes are ASCII, so both slices sit on char boundaries.
+    let suffix = name[TENANT_ID_LEN..].clone()
+    for s in TENANT_SUFFIXES {
+        if suffix == s { return .Some(name[..TENANT_ID_LEN].clone()) }
+    }
+    .None
+}
+
+/// Deletes tenant files whose id has no `users` row in the shared DB (`sql.Db` in scope), e.g.
+/// after a crash between deleting the user row and its files. Returns how many files went.
+pub fn sweep_orphans(dir: str) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return 0
+        e => fail e
+    }
+    let removed: u64 = 0
+    for e in entries {
+        if !(e.kind is .File) { continue }
+        let .Some(id) = tenant_id_of_file(e.name) else { continue }
+        let known = sql"SELECT 1 FROM users WHERE id = $id".scalar_opt<i64>()?
+        if known.is_some() { continue }
+        let path = std.path.join(dir, e.name)
+        let gone = try { std.sys.Fs.remove(path)? ; true } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false
+            err => fail err
+        }
+        if gone { removed = removed + 1 }
+    }
+    removed
+}

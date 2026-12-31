@@ -20,7 +20,8 @@ header roots like `/usr/include`). Use the Docker wrapper for everything that co
 ```sh
 scripts/blood check | lint | test | run | build     # Debian image from scripts/dev.Dockerfile
 scripts/blood test src/web/app.blood                 # run only related tests while developing
-scripts/blood test --skip-tag net                    # CI/offline; `net` tests need the internet
+scripts/blood test --skip-tag net --skip-tag spike   # what CI runs; `net` needs the internet
+scripts/blood test --release --tag spike --show-output src/spike/   # perf spikes (slow)
 ```
 
 `justfile` wraps these plus image and prod ops (`just` lists them; needs casey/just, not justbuild).
@@ -30,18 +31,36 @@ scripts/blood test --skip-tag net                    # CI/offline; `net` tests n
 ## Layout
 
 ```
-src/main.blood        config → logs → db open + migrate → serve until SIGINT/SIGTERM
-src/config.blood      Config (env + optional .env), ADDR parsing
-src/web/              App.Ergane router (route ids), one file per feature
-src/views/            html components (layout, …)
-src/store/            migrations + one file per entity; every fn takes user_id first
+src/main.blood        config → logs → shared db open + migrate → housekeeping → serve until SIGINT/SIGTERM
+src/config.blood      Config (env + optional .env), ADDR parsing; empty/`unset` optional values = missing
+src/web/app.blood     App.Ergane router (route ids), auth wrapper, CSRF, security headers
+src/web/              auth.blood (OAuth state/PKCE cookie, rate limit), google.blood, one file per feature
+src/views/            html components (layout + nav, pages)
+src/store/            migrations (shared + tenant sets), tenant.blood (ids, paths, delete, orphan sweep)
+src/store/shared/     shared-DB tables (users, sessions, …): fns take user_id
+src/store/tenant/     tenant-DB tables (profile, …): no user_id, run inside the user's tenant scope
 src/domain/           pure logic (money, rounding, rates, …) — most tests live here
 src/push/             VAPID/ES256, sender, scheduler
-src/spike/            Phase 0 spike tests (network-tagged)
-static/               app.css, vendor/ (versioned file names, see vendor/VERSIONS)
+src/spike/            spike tests (`net`- and `spike`-tagged, not run in CI)
+static/               app.css, app.js, vendor/ (versioned file names, see vendor/VERSIONS)
 ```
 
 Tests are `*_tests.blood` beside the code.
+
+## Tenancy (one SQLite file per user)
+
+- Shared DB at `DB_PATH`: identity, sessions, push subscriptions, `timer_due`. Tenant DB per user at
+  `$DATA_DIR/tenants/<user_id>.db` (`DATA_DIR` defaults to the directory of `DB_PATH`).
+- `src/web/app.blood` resolves the session on the shared DB, then runs the page inside
+  `provide { sql.sqlite.Open(tenant_path, trusted: true, busy_ms: TENANT_BUSY_MS) } { .. }`. The
+  inner `sql.Db` shadows the shared one: tenant store fns can only see that user's file.
+- Shared store fns (`src/store/shared/`) take `user_id`; tenant store fns (`src/store/tenant/`) never
+  do. Validate ids with `ergane.store.valid_tenant_id` (via `tenant_path`) before any path is built.
+- Do shared reads/writes before entering or after leaving the tenant scope. Never write the shared
+  DB while holding a tenant write tx.
+- Cross-tenant tests are route-level: sign in two users through the stubbed Google
+  (`src/web/app_tests.blood`) and check user B gets 404 on user A's ids, one test per entity kind.
+- Opening a tenant file costs ~0.5 ms CPU + fsyncs (see `.plans/notes/phase-2-tenant-open.md`).
 
 ## Blood rules (crash safety: a trap kills the whole server)
 
@@ -55,23 +74,31 @@ Tests are `*_tests.blood` beside the code.
 - `std.Map`/`Set` are unseeded: use `std.SecureMap` for keys from users.
 - Handlers run on the single reactor thread: anything slow (outbound HTTP) blocks every request.
   Give outbound calls tight timeouts and move them off the reactor (`http.WorkerPool`) — see
-  `.plans/notes/phase-0-spike.md`.
+  `.plans/notes/phase-0-spike.md`. Exception for now: the Google calls in the OAuth callback run
+  inline with a 5 s cap (WorkerPool needs the Exchange-level server).
+- Layer `let` steps take one direct fn call: wrap anything bigger in a helper fn.
+- Mutable per-process state lives in a layer `let` as `std.sync.Shared<std.sync.Mutex<T>>`.
 - **Templates:** `html"..."` escapes by context, but it only treats `on*`, `x-on:*`, `@*` and
   `hx-on*` as JS sinks. Never interpolate into any other Alpine attribute (`x-data`, `x-show`,
   `x-bind:*`, `:*`, `x-init`, `x-text`, `x-html`, `x-model`, …). Pass data via a quoted `data-*`
   attribute with `html.json(value)` and read it in Alpine (`$el.dataset`).
 - Never use `*.Unaudited` crypto/TLS layers outside tests.
+- **CSP:** same-origin scripts/styles only, no inline code. Alpine is the CSP build: register
+  components with `Alpine.data` in `static/app.js`; inline expressions are limited.
+- Every non-GET route needs a session CSRF token (`X-CSRF-Token` from `<body hx-headers>`, or a
+  `_csrf` hidden field) and a same-origin `Origin`/`Sec-Fetch-Site`.
 
 ## Working rules
 
 - Never commit unless asked. Changes land on `dev`; merging `dev` → `main` deploys.
 - Tests ship with features. Each entity gets cross-tenant tests (user B can't touch user A's rows).
-- Schema changes are new migrations appended in `src/store/migrations.blood`; never edit one
-  that has shipped.
+- Schema changes are new migrations appended to `shared_migrations()` or `tenant_migrations()` in
+  `src/store/migrations.blood`; never edit one that has shipped.
 - Vendored JS: versioned file names (served `immutable`); record version + integrity in
   `static/vendor/VERSIONS`.
 
 ## Deploy
 
 See `aws/README.md`. Prod: ECS on the pantheon cluster, `127.0.0.1:3300`
-behind Caddy, SQLite at `/app/data/ergane.db`, `GET /health` → `{"status":"ok","commit":…}`.
+behind Caddy, shared SQLite at `/app/data/ergane.db`, tenants in `/app/data/tenants/`,
+`GET /health` → `{"status":"ok","commit":…}`.

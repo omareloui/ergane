@@ -1,0 +1,124 @@
+namespace ergane.web
+
+// Google OAuth (Authorization Code + PKCE). We don't verify the ID token (no RS256 in Blood);
+// trust comes from receiving the tokens straight from Google over TLS.
+//
+// These calls run inside the callback handler on the reactor thread, so they block every other
+// request while they run. Logins are rare; tight timeouts cap the stall. Moving them onto a
+// `http.WorkerPool` needs the Exchange-level server and is left for later.
+
+pub const GOOGLE_AUTH_URL: str = "https://accounts.google.com/o/oauth2/v2/auth"
+pub const GOOGLE_TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+pub const GOOGLE_USERINFO_URL: str = "https://openidconnect.googleapis.com/v1/userinfo"
+
+/// Per-call ceiling for Google requests.
+const GOOGLE_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 3_000, headers_ms: 4_000, total_ms: 5_000, idle_ms: 2_000 }
+/// Google's replies are small.
+const GOOGLE_MAX_BYTES: u64 = 64 * 1024
+
+/// OAuth client settings.
+pub struct GoogleClient {
+    pub client_id: str
+    pub client_secret: std.Redacted<str>
+    /// `$ERGANE_ORIGIN/oauth/google/redirect`
+    pub redirect_uri: str
+}
+
+/// Why talking to Google failed. Never carries tokens or secrets.
+@derive(Copy, Eq, Show)
+pub enum GoogleError {
+    /// Transport failure or timeout.
+    Unreachable
+    /// Google answered with an error status (bad/used code, wrong secret, …).
+    Rejected { status: u16 }
+    /// The reply wasn't the JSON we expect.
+    BadReply
+}
+
+/// Who signed in, as Google's userinfo endpoint says.
+@derive(std.Json, Eq, Show)
+pub struct GoogleUser {
+    pub sub: str
+    pub email: str
+    pub email_verified: bool = false
+    pub name: Option<str>
+    pub picture: Option<str>
+}
+
+@derive(std.Json)
+priv struct TokenReply {
+    access_token: str
+}
+
+/// The browser redirect to Google's consent screen.
+pub fn google_auth_url(c: GoogleClient, state: str, challenge: str) -> str {
+    let u = GOOGLE_AUTH_URL.clone()
+    u.push("?response_type=code&client_id=")
+    std.url.encode_component(mut u, c.client_id)
+    u.push("&redirect_uri=")
+    std.url.encode_component(mut u, c.redirect_uri)
+    u.push("&scope=openid%20email%20profile&state=")
+    std.url.encode_component(mut u, state)
+    u.push("&code_challenge=")
+    std.url.encode_component(mut u, challenge)
+    u.push("&code_challenge_method=S256&prompt=select_account")
+    u
+}
+
+/// `application/x-www-form-urlencoded` body for the token exchange.
+pub fn token_form(c: GoogleClient, code: str, verifier: str) -> str {
+    let b = "grant_type=authorization_code&code="
+    std.url.encode_component(mut b, code)
+    b.push("&code_verifier=")
+    std.url.encode_component(mut b, verifier)
+    b.push("&client_id=")
+    std.url.encode_component(mut b, c.client_id)
+    b.push("&client_secret=")
+    std.url.encode_component(mut b, c.client_secret.expose())
+    b.push("&redirect_uri=")
+    std.url.encode_component(mut b, c.redirect_uri)
+    b
+}
+
+/// Exchanges an authorization code for an access token.
+pub fn exchange_code(c: GoogleClient, code: str, verifier: str) -> str needs { http.Client } fails { GoogleError } {
+    let req = try {
+        http.ClientRequest.post(GOOGLE_TOKEN_URL)
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_header("Accept", "application/json")?
+            .with_text_body(token_form(c, code, verifier))
+            .with_timeout(GOOGLE_TIMEOUT)
+            .with_max_response_bytes(GOOGLE_MAX_BYTES)
+    } catch {
+        _ => fail .BadReply
+    }
+    let res = send(req)?
+    let reply = try { res.json<TokenReply>()? } catch { _ => fail .BadReply }
+    if reply.access_token.is_empty() { fail .BadReply }
+    reply.access_token
+}
+
+/// Reads the signed-in user's identity with an access token.
+pub fn fetch_userinfo(access_token: str) -> GoogleUser needs { http.Client } fails { GoogleError } {
+    let req = try {
+        http.ClientRequest.get(GOOGLE_USERINFO_URL)
+            .with_bearer(access_token)?
+            .with_header("Accept", "application/json")?
+            .with_timeout(GOOGLE_TIMEOUT)
+            .with_max_response_bytes(GOOGLE_MAX_BYTES)
+    } catch {
+        _ => fail .BadReply
+    }
+    let res = send(req)?
+    let user = try { res.json<GoogleUser>()? } catch { _ => fail .BadReply }
+    if user.sub.is_empty() || user.sub.len() > 255 || user.email.is_empty() || user.email.len() > 320 {
+        fail .BadReply
+    }
+    user
+}
+
+priv fn send(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { GoogleError } {
+    let res = try { http.Client.execute(req)? } catch { _ => fail .Unreachable }
+    if res.status < 200 || res.status > 299 { fail .Rejected { status: res.status } }
+    res
+}

@@ -1,0 +1,30 @@
+namespace ergane.store.shared
+
+// Shared-DB identity rows. Profile data (email, name, avatar, tz) lives in the tenant DB.
+
+/// The user a Google login maps to.
+@derive(Eq, Show)
+pub struct LoginUser {
+    pub id: str
+    /// True when this login created the user (first sign-in).
+    pub created: bool
+}
+
+/// The user for `google_sub`, creating one with `new_id` on first login.
+pub fn upsert_user(google_sub: str, new_id: str, now: i64) -> LoginUser needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx: sql.Tx =>
+        let existing = tx.scalar_opt<str>(sql"SELECT id FROM users WHERE google_sub = $google_sub")?
+        if existing is .Some(id) {
+            LoginUser { id: id.clone(), created: false }
+        } else {
+            let _ = tx.exec(sql"INSERT INTO users(id, google_sub, created_at) VALUES($new_id, $google_sub, $now)")?
+            LoginUser { id: new_id.clone(), created: true }
+        }
+    }?
+}
+
+/// Deletes the user row; sessions, push subscriptions and `timer_due` cascade. Returns whether a
+/// row went.
+pub fn delete_user(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM users WHERE id = $user_id".exec()? > 0
+}

@@ -1,0 +1,161 @@
+namespace ergane.views
+
+/// Signed-out landing page with the Google sign-in button. `static/app.js` adds the browser's
+/// time zone to the login link (`?tz=`), used once when the account is created.
+pub fn landing(sign_in_enabled: bool) -> html.Html {
+    let button = if sign_in_enabled {
+        html"""
+            <a class="gsi" href="/auth/google" data-login>
+            <svg class="gsi-logo" viewBox="0 0 48 48" width="20" height="20" aria-hidden="true">
+            <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>
+            <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/>
+            <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/>
+            <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>
+            </svg>
+            <span>Sign in with Google</span>
+            </a>
+            """
+    } else {
+        html"<p class=\"note\">Sign-in isn't configured on this server.</p>"
+    }
+    let body = html"""
+        <main class="landing">
+        <h1>Ergane</h1>
+        <p>Time tracking for freelance work: projects, tasks and time entries, with hourly or
+        fixed-price earnings.</p>
+        $button
+        </main>
+        """
+    page("Welcome", body, .None)
+}
+
+/// A plain message page for failures the user should understand (cancelled sign-in, …).
+pub fn message(title: str, text: str, user: Option<NavUser>) -> html.Html {
+    let body = html"""
+        <main>
+        <h1>$title</h1>
+        <p>$text</p>
+        <p><a href="/">Back to Ergane</a></p>
+        </main>
+        """
+    page(title, body, user)
+}
+
+/// Placeholder until tracking lands (Phase 4).
+pub fn track(move user: NavUser) -> html.Html {
+    let body = html"""
+        <main>
+        <h1>Track</h1>
+        <p>You're signed in. Projects, tasks and the timer arrive next.</p>
+        </main>
+        """
+    page("Track", body, .Some(user))
+}
+
+/// What `/settings/account` shows.
+pub struct AccountView {
+    pub email: str
+    pub name: str
+    pub tz: str
+    /// Shown above the delete form (e.g. the confirmation didn't match).
+    pub error: Option<str>
+}
+
+/// Account settings: identity, time zone, and account deletion.
+pub fn account(a: AccountView, move user: NavUser) -> html.Html {
+    let csrf = user.csrf.clone()
+    let error = match a.error {
+        .Some(e) => html"<p class=\"error\" role=\"alert\">$e</p>"
+        .None => html.Html.empty()
+    }
+    let body = html"""
+        <main>
+        <h1>Account</h1>
+        <dl>
+        <dt>Name</dt><dd>${a.name}</dd>
+        <dt>Email</dt><dd>${a.email}</dd>
+        <dt>Time zone</dt><dd>${a.tz}</dd>
+        </dl>
+        <section class="danger">
+        <h2>Delete account</h2>
+        <p>This deletes your account and its database file with every project, task and time entry.
+        It can't be undone.</p>
+        $error
+        <form method="post" action="/settings/account/delete">
+        <input type="hidden" name="_csrf" value="$csrf">
+        <label>Type <strong>delete</strong> to confirm
+        <input name="confirm" autocomplete="off" required></label>
+        <button type="submit" class="danger">Delete my account</button>
+        </form>
+        </section>
+        </main>
+        """
+    page("Account", body, .Some(user))
+}
+
+/// Who to contact, as shown on the legal pages.
+priv fn contact(email: Option<str>) -> html.Html {
+    match email {
+        .Some(e) => html"<a href=\"mailto:$e\">$e</a>"
+        .None => html"the site owner"
+    }
+}
+
+/// `/privacy`.
+pub fn privacy(contact_email: Option<str>) -> html.Html {
+    let who = contact(contact_email)
+    let body = html"""
+        <main class="legal">
+        <h1>Privacy</h1>
+        <p>Ergane is a small time-tracking app run by one person. This page says what it keeps about
+        you and why.</p>
+        <h2>What is stored</h2>
+        <ul>
+        <li><strong>Your Google profile</strong>: the account id Google gives the app, your email
+        address, your name and your profile picture link. They identify you and show who is signed
+        in. Ergane asks Google only for <code>openid email profile</code>.</li>
+        <li><strong>Your time data</strong>: clients, projects, tasks, rates, time entries and
+        timer settings you enter. Each account's data lives in its own database file on the server.</li>
+        <li><strong>Sessions</strong>: a random sign-in cookie (only its hash is stored), when it was
+        last used, and your browser's user agent.</li>
+        <li><strong>Push subscriptions</strong> (only if you turn on timer alerts): the push
+        endpoint your browser gives the app, used to send timer notifications. Pushes carry no
+        content.</li>
+        </ul>
+        <h2>What is not done with it</h2>
+        <p>Your data is not sold, shared with third parties, or used for ads or analytics. Google
+        sees the sign-in; your browser's push service sees that a notification was sent.</p>
+        <h2>Cookies</h2>
+        <p>Two cookies, both needed for the app to work: a session cookie that keeps you signed in
+        (30 days, renewed as you use the app) and a short-lived one that protects the sign-in
+        round trip (10 minutes).</p>
+        <h2>Deleting your data</h2>
+        <p>Delete your account from <a href="/settings/account">Account settings</a>. That removes
+        your identity and sessions and deletes your database file right away. Server backups are
+        snapshots of the disk and age out within 30 days.</p>
+        <h2>Contact</h2>
+        <p>Questions or requests: $who.</p>
+        </main>
+        """
+    page("Privacy", body, .None)
+}
+
+/// `/terms`.
+pub fn terms(contact_email: Option<str>) -> html.Html {
+    let who = contact(contact_email)
+    let body = html"""
+        <main class="legal">
+        <h1>Terms</h1>
+        <p>Ergane is provided as is, free of charge, without warranty of any kind. It may change,
+        lose data or stop at any time; keep your own records for anything that matters, such as
+        invoices.</p>
+        <p>The author is not liable for any loss arising from its use, to the extent the law allows.</p>
+        <p>Don't use it to break the law or to disrupt the service for others. Accounts that do may
+        be removed.</p>
+        <p>You can stop using Ergane and delete your account at any time. See also the
+        <a href="/privacy">privacy page</a>.</p>
+        <p>Contact: $who.</p>
+        </main>
+        """
+    page("Terms", body, .None)
+}

@@ -1,0 +1,148 @@
+namespace ergane.web
+
+// Login plumbing: OAuth state + PKCE in a short-lived signed cookie, request parsing helpers
+// (cookies, query, client IP) and the per-IP rate limiter for `/auth/*`. Route handlers live in
+// `app.blood`.
+
+/// Session cookie: base64url token, sha256-hashed in the shared DB.
+pub const SESSION_COOKIE: str = "ergane_session"
+/// OAuth state cookie: signed `state verifier tz expires_ms`.
+pub const OAUTH_COOKIE: str = "ergane_oauth"
+/// How long a login may take between `/auth/google` and the callback.
+pub const OAUTH_TTL_MS: i64 = 10 * 60 * 1000
+/// Session cookie lifetime in seconds (matches `SESSION_TTL_MS`).
+pub const SESSION_MAX_AGE_S: u64 = 30 * 24 * 60 * 60
+/// Longest IANA zone name accepted from the browser.
+const MAX_TZ_LEN: u64 = 64
+/// Longest signed OAuth cookie considered.
+const MAX_OAUTH_COOKIE_LEN: u64 = 1024
+
+/// One login attempt's secrets, kept in the signed cookie until Google redirects back.
+@derive(Eq, Show)
+pub struct OAuthStart {
+    pub state: str
+    pub verifier: str
+    pub tz: str
+    pub expires_at: i64
+}
+
+/// Fresh state (16 bytes) and PKCE verifier (32 bytes, 43 base64url chars), valid for 10 min.
+pub fn new_oauth_start(tz: str, now: i64) -> OAuthStart needs { std.sys.Random } fails { std.os.Errno } {
+    OAuthStart {
+        state: ergane.store.random_token(16)?,
+        verifier: ergane.store.random_token(32)?,
+        tz: tz.clone(),
+        expires_at: now + OAUTH_TTL_MS,
+    }
+}
+
+/// PKCE S256 challenge: base64url(sha256(verifier)) without padding.
+pub fn pkce_challenge(verifier: str) -> str {
+    let h = std.crypto.sha256(std.bytes.of_str(verifier))
+    std.enc.base64_str(h, .UrlNoPad)
+}
+
+/// The signed cookie value for `s`.
+pub fn encode_oauth_cookie(secret: [u8], s: OAuthStart) -> str {
+    let payload = "${s.state} ${s.verifier} ${s.tz} "
+    std.text.push_i64(mut payload, s.expires_at)
+    http.Cookie.sign(secret, payload)
+}
+
+/// The login attempt in a signed cookie value, or `None` when forged, malformed or expired.
+pub fn decode_oauth_cookie(secret: [u8], value: str, now: i64) -> Option<OAuthStart> {
+    if value.len() > MAX_OAUTH_COOKIE_LEN { return .None }
+    let payload = http.Cookie.verify(secret, value) ?? return .None
+    let parts = payload.split(" ")
+    if parts.len() != 4 { return .None }
+    let state = parts.get_cloned(0) ?? return .None
+    let verifier = parts.get_cloned(1) ?? return .None
+    let tz = parts.get_cloned(2) ?? return .None
+    let exp_text = parts.get_cloned(3) ?? return .None
+    let expires_at = std.num.parse_i64(exp_text) ?? return .None
+    if expires_at <= now || state.is_empty() || verifier.is_empty() { return .None }
+    .Some(OAuthStart { state, verifier, tz, expires_at })
+}
+
+/// The zone the browser reported, if it is a real IANA zone; else `UTC`.
+pub fn clean_tz(raw: Option<str>) -> str needs { std.sys.Fs } {
+    let .Some(name) = raw else { return "UTC" }
+    if name.is_empty() || name.len() > MAX_TZ_LEN || !time.is_valid_zone_name(name) { return "UTC" }
+    let ok = try { let _ = time.load_system(name)? ; true } catch {
+        time.TzError { .. } | std.sys.IoError { .. } => false
+    }
+    if ok { name.clone() } else { "UTC" }
+}
+
+/// The value of cookie `name` on `req`, if any.
+pub fn cookie_value(req: http.Request, name: str) -> Option<str> {
+    let header = req.header("Cookie") ?? return .None
+    http.Cookie.get(header, name)
+}
+
+/// The decoded query string pairs of `req`.
+pub fn query_pairs(req: http.Request) -> Vec<(str, str)> {
+    let q = std.text.from_utf8_lossy(req.query())
+    http.Form.parse(q)
+}
+
+/// The decoded form body pairs of `req`.
+pub fn form_pairs(req: http.Request) -> Vec<(str, str)> {
+    let b = std.text.from_utf8_lossy(req.body_bytes())
+    http.Form.parse(b)
+}
+
+/// The client address: the last `X-Forwarded-For` hop (Caddy appends the peer it saw; earlier
+/// entries are client-supplied and untrusted), else `direct`.
+pub fn client_ip(req: http.Request) -> str {
+    let xff = req.header("X-Forwarded-For") ?? return "direct"
+    let parts = xff.split(",")
+    let n = parts.len()
+    if n == 0 { return "direct" }
+    let last = (parts.get_cloned(n - 1) ?? "").trim()
+    if last.is_empty() || last.len() > 64 { "direct" } else { last }
+}
+
+/// A `Set-Cookie` value, or `None` if the value can't be a cookie.
+pub fn set_cookie(name: str, value: str, max_age_s: u64, secure: bool) -> Option<str> {
+    http.Cookie.format(name, value, http.CookieOptions { secure, max_age: .Some(max_age_s) })
+}
+
+/// A `Set-Cookie` value that deletes cookie `name`.
+pub fn clear_cookie(name: str, secure: bool) -> str {
+    http.Cookie.format(name, "", http.CookieOptions { secure, max_age: .Some(0) }) ?? "$name=; Path=/; Max-Age=0"
+}
+
+/// Per-key token buckets (in memory, per process). Capacity `RATE_BURST`, one token back every
+/// `RATE_REFILL_MS`. The table is cleared when it grows past `RATE_MAX_KEYS`.
+pub struct RateLimiter {
+    buckets: std.SecureMap<str, Bucket>
+}
+
+@derive(Copy)
+priv struct Bucket {
+    tokens: u64
+    last_ms: i64
+}
+
+pub const RATE_BURST: u64 = 20
+pub const RATE_REFILL_MS: i64 = 3_000
+const RATE_MAX_KEYS: u64 = 4_096
+
+pub fn RateLimiter.new() -> RateLimiter needs { std.sys.Random } fails { std.sys.IoError } {
+    RateLimiter { buckets: std.SecureMap.new<str, Bucket>()? }
+}
+
+/// Takes one token for `key` at `now`; false when the bucket is empty.
+pub fn RateLimiter.take(mut r: RateLimiter, key: str, now: i64) -> bool {
+    if r.buckets.len() >= RATE_MAX_KEYS && !r.buckets.contains_str(key) { r.buckets.clear() }
+    let b = r.buckets.get_cloned_str(key) ?? Bucket { tokens: RATE_BURST, last_ms: now }
+    let elapsed = if now > b.last_ms { now - b.last_ms } else { 0 }
+    let refill = (elapsed / RATE_REFILL_MS).to_u64()
+    let tokens = std.num.min(RATE_BURST, b.tokens + std.num.min(refill, RATE_BURST))
+    let last_ms = if refill > 0 { b.last_ms + refill.to_i64() * RATE_REFILL_MS } else { b.last_ms }
+    let ok = tokens > 0
+    let left = if ok { tokens - 1 } else { 0 }
+    r.buckets.insert(key.clone(), Bucket { tokens: left, last_ms: if tokens >= RATE_BURST { now } else { last_ms } })
+    ok
+}

@@ -1,0 +1,86 @@
+namespace ergane.store.shared
+
+priv const U1: str = "0123456789abcdef0123456789abcdef"
+priv const U2: str = "fedcba9876543210fedcba9876543210"
+priv const DAY: i64 = 24 * 60 * 60 * 1000
+
+priv fn seed_users() needs { sql.Db } fails { sql.Error } {
+    let _ = ergane.store.migrate_shared()?
+    let _ = upsert_user("sub-1", U1, 0)?
+    let _ = upsert_user("sub-2", U2, 0)?
+}
+
+test "upsert_user creates once and then returns the same id" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = ergane.store.migrate_shared()?
+        let a = upsert_user("sub-1", U1, 0)?
+        assert a == LoginUser { id: U1, created: true }
+        let b = upsert_user("sub-1", U2, 5)?
+        assert b == LoginUser { id: U1, created: false }
+        assert sql"SELECT COUNT(*) FROM users".scalar<i64>()? == 1
+    }
+}
+
+test "sessions are found by token, never by another token" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed_users()?
+        let s1 = create_session(U1, .Some("ua"), 0)?
+        let s2 = create_session(U2, .None, 0)?
+        assert s1.token != s2.token
+        assert s1.token.len() == 43
+        let found = lookup_session(s1.token, 1)? ?? fail std.NotFound {}
+        assert found.user_id == U1
+        assert found.csrf_token == s1.csrf
+        assert (lookup_session(s2.token, 1)? ?? fail std.NotFound {}).user_id == U2
+        assert lookup_session("nope", 1)?.is_none()
+        assert lookup_session("", 1)?.is_none()
+    }
+}
+
+test "expired sessions are not found and get purged" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed_users()?
+        let s = create_session(U1, .None, 0)?
+        assert lookup_session(s.token, SESSION_TTL_MS)?.is_none()
+        assert purge_expired_sessions(SESSION_TTL_MS)? == 1
+    }
+}
+
+test "sliding refresh moves the expiry at most once a day" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed_users()?
+        let s = create_session(U1, .None, 0)?
+        let early = lookup_session(s.token, DAY - 1)? ?? fail std.NotFound {}
+        assert early.expires_at == SESSION_TTL_MS
+        let later = lookup_session(s.token, DAY + 5)? ?? fail std.NotFound {}
+        assert later.expires_at == DAY + 5 + SESSION_TTL_MS
+        // Still alive past the original expiry thanks to the slide.
+        assert lookup_session(s.token, SESSION_TTL_MS + 10)?.is_some()
+    }
+}
+
+test "logout deletes one session; delete_user cascades the user's others" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed_users()?
+        let a = create_session(U1, .None, 0)?
+        let b = create_session(U1, .None, 0)?
+        let c = create_session(U2, .None, 0)?
+        delete_session(a.token)?
+        assert lookup_session(a.token, 1)?.is_none()
+        assert lookup_session(b.token, 1)?.is_some()
+        assert delete_user(U1)?
+        assert lookup_session(b.token, 1)?.is_none()
+        assert lookup_session(c.token, 1)?.is_some()
+    }
+}
+
+test "long user agents are clipped" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed_users()?
+        let ua = ""
+        for _ in 0..100 { ua.push("ééé") }
+        let _ = create_session(U1, .Some(ua), 0)?
+        let n = sql"SELECT length(user_agent) FROM sessions".scalar<i64>()?
+        assert n <= 256
+    }
+}

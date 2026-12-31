@@ -4,28 +4,420 @@ namespace ergane.web
 const ROUTE_HOME: u32 = 0
 const ROUTE_HEALTH: u32 = 1
 const ROUTE_STATIC: u32 = 2
+const ROUTE_AUTH_GOOGLE: u32 = 3
+const ROUTE_OAUTH_REDIRECT: u32 = 4
+const ROUTE_PRIVACY: u32 = 5
+const ROUTE_TERMS: u32 = 6
+const ROUTE_LOGOUT: u32 = 7
+const ROUTE_TRACK: u32 = 8
+const ROUTE_ACCOUNT: u32 = 9
+const ROUTE_ACCOUNT_DELETE: u32 = 10
 
 /// What the app needs from config at request time.
 pub struct AppState {
     pub commit: str
     pub static_dir: str
+    /// Public origin, e.g. `https://ergane.omareloui.com` (CSRF `Origin` check, cookie `Secure`).
+    pub origin: str
+    /// `$DATA_DIR/tenants`
+    pub tenants_dir: str
+    /// `None` when the Google client id/secret aren't configured: sign-in is off.
+    pub google: Option<GoogleClient>
+    /// Signs the OAuth state cookie. `None` turns sign-in off.
+    pub session_secret: Option<std.Redacted<str>>
+    pub contact_email: Option<str>
 }
 
-/// The Ergane HTTP application.
-pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, std.sys.Fs, std.Log } {
+/// Whether cookies get `Secure` and responses HSTS.
+pub fn AppState.https(s: AppState) -> bool {
+    s.origin.starts_with("https://")
+}
+
+/// Who a request belongs to, once the session is resolved.
+pub struct UserCtx {
+    pub user_id: str
+    pub csrf: str
+}
+
+/// The Ergane HTTP application. Public routes answer directly; every other route resolves the
+/// session on the shared DB, then (for pages with user data) runs inside the user's tenant DB.
+pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { std.sys.IoError } {
+    let limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>> = new_limiter()?
+    /// Tenant ids whose migrations ran in this process.
+    let migrated: std.sync.Shared<std.sync.Mutex<std.Set<str>>> = new_migrated_set()
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_HOME)?
         b.add(.Get, "/health", ROUTE_HEALTH)?
         b.add(.Get, "/static/*path", ROUTE_STATIC)?
+        b.add(.Get, "/auth/google", ROUTE_AUTH_GOOGLE)?
+        b.add(.Get, "/oauth/google/redirect", ROUTE_OAUTH_REDIRECT)?
+        b.add(.Get, "/privacy", ROUTE_PRIVACY)?
+        b.add(.Get, "/terms", ROUTE_TERMS)?
+        b.add(.Post, "/auth/logout", ROUTE_LOGOUT)?
+        b.add(.Get, "/track", ROUTE_TRACK)?
+        b.add(.Get, "/settings/account", ROUTE_ACCOUNT)?
+        b.add(.Post, "/settings/account/delete", ROUTE_ACCOUNT_DELETE)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer }
-        match req.route_id {
-            ROUTE_HOME => http.Response.html(200, ergane.views.home())
+        let https = state.https()
+        if http.unmatched_response(req) is .Some(answer) { return with_security_headers(answer, https) }
+        let now = ergane.store.now_ms()
+        let r = match req.route_id {
             ROUTE_HEALTH => health(state.commit)
             ROUTE_STATIC => static_file(state.static_dir, req)
-            _ => http.Response.status(404)
+            ROUTE_PRIVACY => http.Response.html(200, ergane.views.privacy(state.contact_email))
+            ROUTE_TERMS => http.Response.html(200, ergane.views.terms(state.contact_email))
+            ROUTE_HOME => home(state, req, now)
+            ROUTE_AUTH_GOOGLE => {
+                if !rate_ok(limiter, req, now) { too_many() } else { start_login(state, req, now) }
+            }
+            ROUTE_OAUTH_REDIRECT => {
+                if !rate_ok(limiter, req, now) { too_many() } else { finish_login(state, migrated, req, now) }
+            }
+            _ => user_route(state, migrated, req, now)
+        }
+        with_security_headers(r, https)
+    }
+}
+
+priv fn new_limiter() -> std.sync.Shared<std.sync.Mutex<RateLimiter>> needs { std.sys.Random } fails { std.sys.IoError } {
+    let r = RateLimiter.new()?
+    std.sync.Shared.new_mutex<RateLimiter>(move r)
+}
+
+priv fn new_migrated_set() -> std.sync.Shared<std.sync.Mutex<std.Set<str>>> {
+    std.sync.Shared.new_mutex<std.Set<str>>(std.Set.new<str>())
+}
+
+// --- Responses -------------------------------------------------------------------------------
+
+/// Content-Security-Policy: same-origin everything; Google avatars are the only remote images.
+/// Alpine is the CSP build, so no `'unsafe-eval'`.
+pub const CSP: str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://*.googleusercontent.com; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+/// Adds the headers every response carries.
+pub fn with_security_headers(move r: http.Response, https: bool) -> http.Response {
+    let out = r.with_header("Content-Security-Policy", CSP)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "same-origin")
+        .with_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
+        .with_header("X-Frame-Options", "DENY")
+    // Caddy doesn't add HSTS on its own; only claim it when served over https.
+    if https { out.with_header("Strict-Transport-Security", "max-age=31536000") } else { out }
+}
+
+priv fn redirect(status: u16, location: str) -> http.Response {
+    http.Response.empty(status).with_header("Location", location).with_header("Cache-Control", "no-store")
+}
+
+priv fn message(status: u16, title: str, text: str) -> http.Response {
+    http.Response.html(status, ergane.views.message(title, text, .None)).with_header("Cache-Control", "no-store")
+}
+
+priv fn server_error() -> http.Response {
+    message(500, "Something went wrong", "The server hit an error. Try again in a moment.")
+}
+
+priv fn forbidden() -> http.Response {
+    message(403, "Not allowed", "This request didn't come from an Ergane page. Reload the page and try again.")
+}
+
+priv fn too_many() -> http.Response {
+    message(429, "Slow down", "Too many sign-in attempts from your address. Wait a minute and try again.")
+        .with_header("Retry-After", "60")
+}
+
+/// No session: htmx requests get `HX-Redirect`, others a redirect to the landing page.
+priv fn unauthenticated(req: http.Request) -> http.Response {
+    if req.header("HX-Request").is_some() {
+        http.Response.empty(401).with_header("HX-Redirect", "/").with_header("Cache-Control", "no-store")
+    } else {
+        redirect(302, "/")
+    }
+}
+
+// --- Sessions, CSRF, rate limit ---------------------------------------------------------------
+
+priv fn rate_ok(limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>>, req: http.Request, now: i64) -> bool {
+    let ip = client_ip(req)
+    std.sync.Shared.with_mutex(limiter, { mut r => r.take(ip, now) })
+}
+
+/// The live session behind the request's cookie, if any.
+priv fn current_session(req: http.Request, now: i64) -> Option<ergane.store.shared.Session> needs { sql.Db, std.Log } {
+    let token = cookie_value(req, SESSION_COOKIE) ?? return .None
+    let found = try { ergane.store.shared.lookup_session(token, now)? } catch {
+        e => {
+            std.Log.error("session lookup failed: $e")
+            return .None
         }
     }
+    let .Some(s) = found else { return .None }
+    if !ergane.store.valid_tenant_id(s.user_id) {
+        std.Log.error("session has a malformed user id")
+        return .None
+    }
+    .Some(s)
+}
+
+/// Non-GET requests must come from our own pages: `Origin` (or, without it, `Sec-Fetch-Site`).
+pub fn same_origin(req: http.Request, origin: str) -> bool {
+    if req.header("Origin") is .Some(o) { return o == origin }
+    if req.header("Sec-Fetch-Site") is .Some(s) { return s == "same-origin" }
+    false
+}
+
+/// The session's CSRF token, from `X-CSRF-Token` (htmx) or the `_csrf` form field.
+pub fn csrf_ok(req: http.Request, expected: str) -> bool {
+    let sent = req.header("X-CSRF-Token") ?? (http.Form.get_cloned(form_pairs(req), "_csrf") ?? "")
+    !sent.is_empty() && std.crypto.ct_eq(std.bytes.of_str(sent), std.bytes.of_str(expected))
+}
+
+// --- Public pages -----------------------------------------------------------------------------
+
+priv fn home(state: AppState, req: http.Request, now: i64) -> http.Response needs { sql.Db, std.Log } {
+    if current_session(req, now).is_some() { return redirect(302, "/track") }
+    let enabled = state.google.is_some() && state.session_secret.is_some()
+    http.Response.html(200, ergane.views.landing(enabled))
+}
+
+// --- Login ------------------------------------------------------------------------------------
+
+/// `GET /auth/google`: signed state + PKCE cookie, then off to Google.
+priv fn start_login(state: AppState, req: http.Request, now: i64) -> http.Response needs { std.sys.Fs, std.sys.Random, std.Log } {
+    let .Some(g) = state.google else { return sign_in_off() }
+    let .Some(secret) = state.session_secret else { return sign_in_off() }
+    let tz = clean_tz(http.Form.get_cloned(query_pairs(req), "tz"))
+    let start = try { new_oauth_start(tz, now)? } catch {
+        e => {
+            std.Log.error("login: no randomness: $e")
+            return server_error()
+        }
+    }
+    let value = encode_oauth_cookie(std.bytes.of_str(secret.expose()), start)
+    let .Some(cookie) = set_cookie(OAUTH_COOKIE, value, (OAUTH_TTL_MS / 1000).to_u64(), state.https()) else {
+        return server_error()
+    }
+    redirect(302, google_auth_url(g, start.state, pkce_challenge(start.verifier)))
+        .with_added_header("Set-Cookie", cookie)
+}
+
+priv fn sign_in_off() -> http.Response {
+    message(503, "Sign-in is off", "Sign-in isn't configured on this server.")
+}
+
+/// Longest authorization code accepted.
+const MAX_CODE_LEN: u64 = 2_048
+
+/// `GET /oauth/google/redirect`: check state, exchange the code, find or create the user and
+/// their tenant DB, start a session.
+priv fn finish_login(
+    state: AppState,
+    migrated: std.sync.Shared<std.sync.Mutex<std.Set<str>>>,
+    req: http.Request,
+    now: i64,
+) -> http.Response needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let .Some(g) = state.google else { return sign_in_off() }
+    let .Some(secret) = state.session_secret else { return sign_in_off() }
+    let https = state.https()
+    let clear = clear_cookie(OAUTH_COOKIE, https)
+    let q = query_pairs(req)
+    if http.Form.get_view(q, "error").is_some() {
+        return message(400, "Sign-in cancelled", "Google didn't sign you in. You can try again from the start page.")
+            .with_added_header("Set-Cookie", clear)
+    }
+    let started = cookie_value(req, OAUTH_COOKIE)
+    let start: Option<OAuthStart> = match started {
+        .Some(v) => decode_oauth_cookie(std.bytes.of_str(secret.expose()), v, now)
+        .None => .None
+    }
+    let .Some(start) = start else { return bad_login(clear) }
+    let sent_state = http.Form.get_cloned(q, "state") ?? ""
+    if !std.crypto.ct_eq(std.bytes.of_str(sent_state), std.bytes.of_str(start.state)) { return bad_login(clear) }
+    let code = http.Form.get_cloned(q, "code") ?? ""
+    if code.is_empty() || code.len() > MAX_CODE_LEN { return bad_login(clear) }
+
+    let user = try {
+        let token = exchange_code(g, code, start.verifier)?
+        fetch_userinfo(token)?
+    } catch {
+        e => {
+            std.Log.warn("login: google: ${std.text.show(e)}")
+            return message(502, "Couldn't reach Google", "Signing in with Google failed. Try again in a moment.")
+                .with_added_header("Set-Cookie", clear)
+        }
+    }
+    if !user.email_verified {
+        return message(403, "Email not verified", "Your Google account's email address isn't verified, so Ergane can't use it.")
+            .with_added_header("Set-Cookie", clear)
+    }
+
+    let new_id = try { ergane.store.new_tenant_id()? } catch {
+        e => {
+            std.Log.error("login: no randomness: $e")
+            return server_error().with_added_header("Set-Cookie", clear)
+        }
+    }
+    let login = try { ergane.store.shared.upsert_user(user.sub, new_id, now)? } catch {
+        e => {
+            std.Log.error("login: upsert user: $e")
+            return server_error().with_added_header("Set-Cookie", clear)
+        }
+    }
+    let profile = ergane.store.tenant.GoogleProfile {
+        email: user.email.clone(),
+        name: user.name.clone() ?? user.email.clone(),
+        avatar_url: safe_avatar(user.picture),
+    }
+    let .Some(path) = (try ergane.store.tenant_path(state.tenants_dir, login.id)).ok() else {
+        return server_error().with_added_header("Set-Cookie", clear)
+    }
+    let wrote = try {
+        provide { sql.sqlite.Open(path, trusted: true, busy_ms: ergane.store.TENANT_BUSY_MS) } {
+            ensure_migrated(migrated, login.id)?
+            ergane.store.tenant.upsert_profile(profile, start.tz, now)?
+        }
+        true
+    } catch {
+        e => {
+            std.Log.error("login: tenant ${login.id}: $e")
+            false
+        }
+    }
+    if !wrote { return server_error().with_added_header("Set-Cookie", clear) }
+
+    let session = try { ergane.store.shared.create_session(login.id, req.header("User-Agent"), now)? } catch {
+        _ => {
+            std.Log.error("login: cannot create session for ${login.id}")
+            return server_error().with_added_header("Set-Cookie", clear)
+        }
+    }
+    let .Some(cookie) = set_cookie(SESSION_COOKIE, session.token, SESSION_MAX_AGE_S, https) else {
+        return server_error().with_added_header("Set-Cookie", clear)
+    }
+    std.Log.info("login user=${login.id} new=${login.created}")
+    redirect(302, "/track").with_added_header("Set-Cookie", cookie).with_added_header("Set-Cookie", clear)
+}
+
+priv fn bad_login(clear: str) -> http.Response {
+    message(400, "Sign-in expired", "That sign-in link is no longer valid. Start again from the home page.")
+        .with_added_header("Set-Cookie", clear)
+}
+
+/// Google avatar links only when they're plain https URLs of sane length.
+priv fn safe_avatar(url: Option<str>) -> Option<str> {
+    let .Some(u) = url else { return .None }
+    if u.starts_with("https://") && u.len() <= 512 { .Some(u.clone()) } else { .None }
+}
+
+/// Runs tenant migrations the first time this process opens `user_id`'s file.
+priv fn ensure_migrated(migrated: std.sync.Shared<std.sync.Mutex<std.Set<str>>>, user_id: str) needs { sql.Db } fails { sql.Error } {
+    let done = std.sync.Shared.with_mutex(migrated, { s => s.contains(user_id) })
+    if done { return }
+    let _ = ergane.store.migrate_tenant()?
+    let _ = std.sync.Shared.with_mutex(migrated, { mut s => s.insert(user_id.clone()) })
+}
+
+// --- Signed-in routes -------------------------------------------------------------------------
+
+priv fn user_route(
+    state: AppState,
+    migrated: std.sync.Shared<std.sync.Mutex<std.Set<str>>>,
+    req: http.Request,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let writes = !(req.method() is .Get | .Head)
+    if writes && !same_origin(req, state.origin) { return forbidden() }
+    let .Some(session) = current_session(req, now) else { return unauthenticated(req) }
+    if writes && !csrf_ok(req, session.csrf_token) { return forbidden() }
+    let user = UserCtx { user_id: session.user_id.clone(), csrf: session.csrf_token.clone() }
+    match req.route_id {
+        ROUTE_LOGOUT => logout(state, req)
+        ROUTE_ACCOUNT_DELETE => delete_account(state, migrated, req, user)
+        _ => in_tenant(state, migrated, req, user, .None)
+    }
+}
+
+/// Runs a page inside the user's tenant DB. `error` is shown on the account page.
+priv fn in_tenant(
+    state: AppState,
+    migrated: std.sync.Shared<std.sync.Mutex<std.Set<str>>>,
+    req: http.Request,
+    user: UserCtx,
+    error: Option<str>,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let .Some(path) = (try ergane.store.tenant_path(state.tenants_dir, user.user_id)).ok() else {
+        return server_error()
+    }
+    try {
+        provide { sql.sqlite.Open(path, trusted: true, busy_ms: ergane.store.TENANT_BUSY_MS) } {
+            ensure_migrated(migrated, user.user_id)?
+            tenant_page(req, user, error)?
+        }
+    } catch {
+        e => {
+            std.Log.error("tenant ${user.user_id}: $e")
+            server_error()
+        }
+    }
+}
+
+priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let p = ergane.store.tenant.get_profile()?
+    let (name, email, avatar, tz): (str, str, Option<str>, str) = match p {
+        .Some(p) => (p.name.clone(), p.email.clone(), p.avatar_url.clone(), p.tz.clone())
+        .None => ("", "", .None, "UTC")
+    }
+    let nav = ergane.views.NavUser { name: name.clone(), avatar_url: avatar, csrf: user.csrf.clone() }
+    match req.route_id {
+        ROUTE_TRACK => http.Response.html(200, ergane.views.track(move nav))
+        ROUTE_ACCOUNT | ROUTE_ACCOUNT_DELETE => {
+            let status: u16 = if error.is_some() { 400 } else { 200 }
+            let view = ergane.views.AccountView { email, name, tz, error: error.clone() }
+            http.Response.html(status, ergane.views.account(view, move nav)).with_header("Cache-Control", "no-store")
+        }
+        _ => http.Response.status(404)
+    }
+}
+
+/// `POST /auth/logout`: drop this session only.
+priv fn logout(state: AppState, req: http.Request) -> http.Response needs { sql.Db, std.Log } {
+    if cookie_value(req, SESSION_COOKIE) is .Some(token) {
+        try { ergane.store.shared.delete_session(token)? } catch {
+            e => std.Log.error("logout: $e")
+        }
+    }
+    redirect(303, "/").with_added_header("Set-Cookie", clear_cookie(SESSION_COOKIE, state.https()))
+}
+
+/// `POST /settings/account/delete`: typed confirmation, then the shared rows (one tx, cascading
+/// sessions, push subscriptions, `timer_due`), then the tenant files. Shared first: a crash in
+/// between leaves an orphan file (swept at startup), never a live account without data.
+priv fn delete_account(
+    state: AppState,
+    migrated: std.sync.Shared<std.sync.Mutex<std.Set<str>>>,
+    req: http.Request,
+    user: UserCtx,
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let confirm = http.Form.get_cloned(form_pairs(req), "confirm") ?? ""
+    if confirm.trim() != "delete" {
+        return in_tenant(state, migrated, req, user, .Some("Type delete in the box to confirm."))
+    }
+    let deleted = try { ergane.store.shared.delete_user(user.user_id)? } catch {
+        e => {
+            std.Log.error("delete account ${user.user_id}: $e")
+            return server_error()
+        }
+    }
+    let _ = std.sync.Shared.with_mutex(migrated, { mut s => s.remove(user.user_id) })
+    let files = try { ergane.store.delete_tenant_files(state.tenants_dir, user.user_id)? } catch {
+        _ => {
+            std.Log.error("delete account ${user.user_id}: tenant files left for the orphan sweep")
+            0
+        }
+    }
+    std.Log.info("account deleted user=${user.user_id} row=$deleted files=$files")
+    redirect(303, "/").with_added_header("Set-Cookie", clear_cookie(SESSION_COOKIE, state.https()))
 }

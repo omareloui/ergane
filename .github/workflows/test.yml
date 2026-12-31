@@ -31,4 +31,4 @@ jobs:
       - run: blood check --frozen
       - run: blood lint --frozen
       # `net` tests reach the internet (Google certs); keep CI hermetic.
-      - run: blood test --frozen --skip-tag net
+      - run: blood test --frozen --skip-tag net --skip-tag spike

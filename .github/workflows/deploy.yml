@@ -31,7 +31,7 @@ jobs:
       - run: blood pkg fetch
       - run: blood check --frozen
       - run: blood lint --frozen
-      - run: blood test --frozen --skip-tag net
+      - run: blood test --frozen --skip-tag net --skip-tag spike
 
   deploy:
     name: Deploy

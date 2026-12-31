@@ -4,8 +4,8 @@ Ergane runs on the shared **pantheon** host (one `t4g` ECS host in `eu-central-1
 
 - **Task** `ergane-task` (`networkMode: host`, ARM64): `ergane-container` on `127.0.0.1:3300`. Caddy (pantheon's `edge-task`) serves `https://ergane.omareloui.com` and proxies to it.
 - **Data**: `/srv/pantheon/ergane/data` on the pantheon data volume → `/app/data/ergane.db` (SQLite, WAL). Pantheon's daily snapshot policy covers it.
-- **Env** (task definition): `ADDR=127.0.0.1:3300`, `DB_PATH`, `ERGANE_ORIGIN=https://ergane.omareloui.com`, `GOOGLE_CLIENT_ID`, `VAPID_PUBLIC_KEY`, `VAPID_SUBJECT`, `LOG=info`. The image sets `LOG_FORMAT=json`, `STATIC_DIR=/app/static` and `GIT_SHA`.
-- **Secrets** (SSM SecureStrings, read by `ecsTaskExecutionRole` through the inline policy `ergane-ssm-secrets`): `/ergane/GOOGLE_CLIENT_SECRET`, `/ergane/SESSION_SECRET`, `/ergane/VAPID_PRIVATE_KEY`. Until Phases 2 and 5 wire them, the Google and VAPID ones hold the placeholder `unset` (SSM can't store an empty value); the app must treat `unset` and empty as missing.
+- **Env** (task definition): `ADDR=127.0.0.1:3300`, `DB_PATH`, `ERGANE_ORIGIN=https://ergane.omareloui.com`, `VAPID_SUBJECT`, `CONTACT_EMAIL`, `LOG=info`. The image sets `LOG_FORMAT=json`, `STATIC_DIR=/app/static` and `GIT_SHA`.
+- **Secrets and keys** in SSM Parameter Store, `eu-central-1` (like tyche's `/tyche/*`; read by `ecsTaskExecutionRole` through the inline policy `ergane-ssm-secrets`): `/ergane/GOOGLE_CLIENT_ID`, `/ergane/GOOGLE_CLIENT_SECRET`, `/ergane/SESSION_SECRET`, `/ergane/VAPID_PRIVATE_KEY` (SecureString), `/ergane/VAPID_PUBLIC_KEY` (String). The VAPID pair holds the placeholder `unset` until Phase 5 (SSM can't store an empty value); the app treats `unset` and empty as missing. `just secrets` shows which are set (lengths only).
 - **Deploys**: pushing to `main` runs `.github/workflows/deploy.yml` (tests → arm64 runner → ECR `ergane` → new `ergane-task` revision) and waits until `/health` serves the new commit. The service runs a single task (`minimumHealthyPercent=0`): a few seconds of downtime. Pushing to `dev` (and pull requests) only runs `.github/workflows/test.yml`.
 - **Image**: `Dockerfile`. Blood builds natively (C shims for AWS-LC), so the builder runs on the target platform; builder and runtime are Debian trixie (the binary links glibc). Runs as uid 1001 (the owner of the data dir). `GIT_SHA` build arg → `/health`'s `commit`.
 
@@ -17,7 +17,7 @@ Ergane runs on the shared **pantheon** host (one `t4g` ECS host in `eu-central-1
    sudo mkdir -p /srv/pantheon/ergane/data && sudo chown 1001:1001 /srv/pantheon/ergane/data
    ```
 3. **DNS**: an A record `ergane.omareloui.com` → pantheon's Elastic IP.
-4. **Google OAuth client** (Google Cloud console): a project, OAuth consent screen (External, Testing), two Web clients: **prod** (redirect URI `https://ergane.omareloui.com/oauth/google/redirect`) and **local** (`http://localhost:3300/oauth/google/redirect`, with `ERGANE_ORIGIN=http://localhost:3300`). The local pair goes in `.env`; the prod pair goes to AWS: `just secret GOOGLE_CLIENT_SECRET`, then `GOOGLE_CLIENT_ID=… just infra "$(just image-uri)"`. Done 2026-12-31.
+4. **Google OAuth client** (Google Cloud console): a project, OAuth consent screen (External, Testing), two Web clients: **prod** (redirect URI `https://ergane.omareloui.com/oauth/google/redirect`) and **local** (`http://localhost:3300/oauth/google/redirect`, with `ERGANE_ORIGIN=http://localhost:3300`). The local pair goes in `.env`; the prod pair goes to SSM: `just secret GOOGLE_CLIENT_ID`, `just secret GOOGLE_CLIENT_SECRET`. Done 2026-12-31 (the client ID first lived in the task definition; `up.sh` moves it to SSM).
 5. **Infra, first image, service**:
    ```bash
    # ECR repository, log group, secrets, IAM policy; stops there (no task definition yet)
@@ -40,8 +40,8 @@ GitHub `Production` environment (deployment branches: `main` only): secrets `AWS
 
 ## Changing settings and secrets
 
-- A secret: `aws ssm put-parameter --overwrite --type SecureString --name /ergane/<NAME> --value '…'`, then `aws ecs update-service --cluster pantheon --service ergane-service --force-new-deployment` (secrets are read at task start).
-- A plain setting (`GOOGLE_CLIENT_ID`, `VAPID_PUBLIC_KEY`, `VAPID_SUBJECT`): set it in the environment and re-run `aws/infra/up.sh <current image>`. A non-empty value wins; otherwise the current revision's value is kept. CI copies the latest revision, so the setting sticks.
+- A secret: `just secret <NAME>` (prompts, no echo), then `just restart` (secrets are read at task start). The `just` recipes pin `AWS_REGION=eu-central-1`; with plain `aws`, pass `--region eu-central-1`.
+- A plain setting (`VAPID_SUBJECT`): set it in the environment and re-run `aws/infra/up.sh <current image>`. A non-empty value wins; otherwise the current revision's value is kept. CI copies the latest revision, so the setting sticks.
 - Anything else in `task-definition.json`: edit it, then `aws/infra/up.sh <current image>`.
 
 ## Backup

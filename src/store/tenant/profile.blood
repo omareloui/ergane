@@ -1,0 +1,39 @@
+namespace ergane.store.tenant
+
+// The tenant's single profile row (id = 1). Runs on the tenant `sql.Db`.
+
+/// What Google tells us at each login.
+@derive(Eq, Show)
+pub struct GoogleProfile {
+    pub email: str
+    pub name: str
+    pub avatar_url: Option<str>
+}
+
+/// The profile fields pages need.
+@derive(sql.Row, Eq, Show)
+pub struct Profile {
+    pub email: str
+    pub name: str
+    pub avatar_url: Option<str>
+    pub tz: str
+    pub created_at: i64
+}
+
+/// Writes the login's email/name/avatar. `tz` is only used when the row is created.
+pub fn upsert_profile(p: GoogleProfile, tz: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let email = p.email.clone()
+    let name = p.name.clone()
+    let avatar = p.avatar_url.clone()
+    let _ = sql"""
+        INSERT INTO profile(id, email, name, avatar_url, tz, created_at, updated_at)
+        VALUES(1, $email, $name, $avatar, $tz, $now, $now)
+        ON CONFLICT(id) DO UPDATE SET email = excluded.email, name = excluded.name,
+          avatar_url = excluded.avatar_url, updated_at = excluded.updated_at
+        """.exec()?
+}
+
+/// The profile, or `None` before the first login wrote it.
+pub fn get_profile() -> Option<Profile> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT email, name, avatar_url, tz, created_at FROM profile WHERE id = 1".query_opt<Profile>()?
+}

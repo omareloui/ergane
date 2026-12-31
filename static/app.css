@@ -5,3 +5,21 @@ main { max-width: 40rem; margin: 0 auto; }
 button { font: inherit; padding: 0.5rem 1rem; margin: 0.25rem 0; }
 button.on { outline: 2px solid currentColor; }
 pre { white-space: pre-wrap; }
+
+nav.top { display: flex; align-items: center; gap: 0.75rem; max-width: 40rem; margin: 0 auto 1rem; }
+nav.top .brand { font-weight: 600; text-decoration: none; }
+nav.top .spacer { flex: 1; }
+nav.top .who { display: flex; align-items: center; gap: 0.5rem; text-decoration: none; }
+.avatar { border-radius: 50%; }
+form.inline { display: inline; margin: 0; }
+footer { max-width: 40rem; margin: 2rem auto 0; font-size: 0.875rem; opacity: 0.8; }
+.landing { text-align: center; padding-top: 15vh; }
+/* Google sign-in button (light theme per Google's branding guidelines). */
+.gsi { display: inline-flex; align-items: center; gap: 0.75rem; padding: 0 0.75rem; height: 40px;
+  border: 1px solid #747775; border-radius: 4px; background: #fff; color: #1f1f1f;
+  font: 500 14px/20px Roboto, Arial, sans-serif; text-decoration: none; }
+.gsi:hover { background: #f8f8f8; }
+.error { color: #b3261e; }
+section.danger { margin-top: 2rem; border-top: 1px solid currentColor; }
+button.danger { color: #fff; background: #b3261e; border: 0; border-radius: 4px; }
+label input { display: block; margin: 0.25rem 0 0.5rem; font: inherit; padding: 0.4rem; }

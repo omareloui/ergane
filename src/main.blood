@@ -19,18 +19,25 @@ pub fn main() -> u8 {
         let log_spec = log.Filter.Spec.parse(cfg.log)
         let log_cfg = log.Stderr.Config { format: log_format(cfg.log_format), min_level: .Trace }
         provide { std.Log.Null, log.Stderr(log_cfg), log.Filter.By(log_spec) } {
-            if !ensure_db_dir(cfg.db_path) { return 1 }
-            let state = ergane.web.AppState { commit: cfg.git_sha.clone(), static_dir: cfg.static_dir.clone() }
+            if !ensure_dir(std.path.parent(cfg.db_path) ?? "") { return 1 }
+            let tenants_dir = cfg.tenants_dir()
+            if !ensure_dir(tenants_dir) { return 1 }
+            let state = app_state(cfg, tenants_dir)
             try {
                 provide {
                     crypto.awslc.Sys, crypto.awslc.Live,
                     tls.awslc.Sys, tls.awslc.Live,
+                    http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}),
                     sql.sqlite.Open(cfg.db_path, readers: 4, busy_ms: 2_000),
                     ergane.web.App.Ergane(state),
                 } {
                     run(cfg, addr)
                 }
             } catch {
+                std.sys.IoError { kind, path } => {
+                    std.Log.error("startup failed: ${std.text.show(kind)} at $path")
+                    1
+                }
                 e => {
                     std.Log.error("cannot open database ${cfg.db_path}: $e")
                     1
@@ -40,25 +47,56 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn ensure_db_dir(db_path: str) -> bool needs { std.sys.Fs, std.Log } {
-    let dir = std.path.parent(db_path) ?? ""
+priv fn ensure_dir(dir: str) -> bool needs { std.sys.Fs, std.Log } {
     if dir.is_empty() { return true }
     try { std.sys.Fs.make_dir_all(dir)? ; true } catch {
         std.sys.IoError { kind, path } => {
-            std.Log.error("cannot create database directory $path: ${std.text.show(kind)}")
+            std.Log.error("cannot create directory $path: ${std.text.show(kind)}")
             false
         }
     }
 }
 
+/// Request-time settings. Sign-in stays off unless the Google client and session secret are set.
+priv fn app_state(cfg: Config, tenants_dir: str) -> ergane.web.AppState needs { std.Log } {
+    let origin = cfg.origin.trim()
+    let google: Option<ergane.web.GoogleClient> = match (cfg.google_client_id, cfg.google_client_secret) {
+        (.Some(id), .Some(secret)) => Option.Some(ergane.web.GoogleClient {
+            client_id: id.clone(),
+            client_secret: std.Redacted.new(secret.expose().to_owned()),
+            redirect_uri: "$origin/oauth/google/redirect",
+        })
+        _ => .None
+    }
+    let session_secret: Option<std.Redacted<str>> = match cfg.session_secret {
+        .Some(s) => .Some(std.Redacted.new(s.expose().to_owned()))
+        .None => .None
+    }
+    if google.is_none() || session_secret.is_none() {
+        std.Log.warn("sign-in disabled: GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and SESSION_SECRET are all needed")
+    } else if (cfg.session_secret ?? std.Redacted.new("")).expose().len() < 32 {
+        std.Log.warn("SESSION_SECRET is shorter than 32 bytes")
+    }
+    ergane.web.AppState {
+        commit: cfg.git_sha.clone(),
+        static_dir: cfg.static_dir.clone(),
+        origin,
+        tenants_dir: tenants_dir.clone(),
+        google,
+        session_secret,
+        contact_email: cfg.contact_email.clone(),
+    }
+}
+
 priv fn run(cfg: Config, addr: ListenAddr) -> u8 needs { http.App, sql.Db, std.sys.Host, std.Log } {
-    let applied = try { ergane.store.migrate()? } catch {
+    let applied = try { ergane.store.migrate_shared()? } catch {
         e => {
             std.Log.error("migrations failed: $e")
             return 1
         }
     }
     std.Log.info("migrations applied: $applied")
+    housekeeping(cfg.tenants_dir())
     try { serve(cfg, addr)? } catch {
         std.sys.IoError { kind, path } => {
             std.Log.error("server stopped: ${std.text.show(kind)} at $path")
@@ -71,6 +109,25 @@ priv fn run(cfg: Config, addr: ListenAddr) -> u8 needs { http.App, sql.Db, std.s
     }
     std.Log.info("shut down cleanly")
     0
+}
+
+/// Startup cleanup: expired sessions, and tenant files left by a crash mid account deletion.
+/// Failures are logged, never fatal.
+priv fn housekeeping(tenants_dir: str) needs { sql.Db, std.sys.Host, std.Log } {
+    let now = ergane.store.now_ms()
+    try {
+        let n = ergane.store.shared.purge_expired_sessions(now)?
+        std.Log.info("expired sessions purged: $n")
+    } catch {
+        e => std.Log.error("session purge failed: $e")
+    }
+    try {
+        let n = ergane.store.sweep_orphans(tenants_dir)?
+        std.Log.info("orphan tenant files removed: $n")
+    } catch {
+        sql.Error.Connection => std.Log.error("orphan sweep failed: database unavailable")
+        _ => std.Log.error("orphan sweep failed")
+    }
 }
 
 priv fn serve(cfg: Config, addr: ListenAddr) needs { http.App, std.sys.Host, std.Log } fails { std.sys.IoError, http.RouteConflict } {

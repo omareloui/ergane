@@ -1,20 +1,24 @@
 namespace ergane.views
 
-test "home renders htmx and Alpine attributes verbatim" {
-    let out = home().into_str()
+test "page loads htmx, app.js and the Alpine CSP build" {
+    let out = page("T", html.Html.empty(), .None).into_str()
     assert out.contains("<script src=\"/static/vendor/htmx-2.0.11.min.js\" defer>")
-    assert out.contains("<script src=\"/static/vendor/alpine-3.17.6.min.js\" defer>")
-    assert out.contains("x-data=\"{ open: false }\"")
-    assert out.contains("x-on:click=\"open = !open\"")
-    assert out.contains(":class=\"open ? 'on' : 'off'\"")
-    assert out.contains("@click=\"open = false\"")
-    assert out.contains("hx-get=\"/health\"")
-    assert out.contains("hx-target=\"#health\"")
-    assert out.contains("hx-headers='{\"X-Probe\": \"1\"}'")
+    assert out.contains("<script src=\"/static/vendor/alpine-csp-3.17.6.min.js\" defer>")
+    assert out.contains("<script src=\"/static/app.js\" defer>")
+    assert !out.contains("hx-headers")
+}
+
+test "signed-in pages carry the CSRF token for htmx and forms" {
+    let u = NavUser { name: "Ada <L>", avatar_url: .Some("https://lh3.googleusercontent.com/a"), csrf: "tok\"en" }
+    let out = page("T", html.Html.empty(), .Some(u)).into_str()
+    assert out.contains("hx-headers=\"{&quot;X-CSRF-Token&quot;:&quot;tok\\&quot;en&quot;}\"")
+    assert out.contains("name=\"_csrf\" value=\"tok&quot;en\"")
+    assert out.contains("Ada &lt;L&gt;")
+    assert out.contains("action=\"/auth/logout\"")
 }
 
 test "page escapes the title" {
-    let out = page("<b>&", html.Html.empty()).into_str()
+    let out = page("<b>&", html.Html.empty(), .None).into_str()
     assert out.contains("<title>&lt;b&gt;&amp; · Ergane</title>")
 }
 

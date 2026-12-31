@@ -8,15 +8,120 @@ priv layer DownDb: sql.Db needs { sql.Db } {
     ..
 }
 
-/// Hermetic host for app tests: fixed clock/random, in-memory fs + db, logs dropped.
-priv layer TestHost = { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory, std.Log.Null }
+/// Hermetic host for app tests: test clock (starts at the epoch), real randomness (distinct ids
+/// and tokens), in-memory fs + shared db, stubbed Google, logs dropped.
+priv layer TestHost = {
+    std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, std.Log.Null,
+}
+
+priv const ORIGIN: str = "https://ergane.test"
+priv const TENANTS: str = "/data/tenants"
 
 priv fn test_state() -> AppState {
-    AppState { commit: "abc123", static_dir: "/srv/static" }
+    AppState {
+        commit: "abc123",
+        static_dir: "/srv/static",
+        origin: ORIGIN,
+        tenants_dir: TENANTS,
+        google: .Some(GoogleClient {
+            client_id: "cid.apps.googleusercontent.com",
+            client_secret: std.Redacted.new("csecret"),
+            redirect_uri: "$ORIGIN/oauth/google/redirect",
+        }),
+        session_secret: .Some(std.Redacted.new("0123456789abcdef0123456789abcdef")),
+        contact_email: .Some("hello@example.com"),
+    }
+}
+
+priv fn signed_out_state() -> AppState {
+    AppState { google: .None, session_secret: .None, ..test_state() }
 }
 
 priv fn body_text(r: http.Response) -> str {
     std.text.from_utf8_lossy(r.body.as_bytes())
+}
+
+/// The full `Set-Cookie` line value for cookie `name`, if the response sets it.
+priv fn set_cookie_line(r: http.Response, name: str) -> Option<str> {
+    for line in r.headers.split("\r\n") {
+        let l = line.trim()
+        let prefix = "Set-Cookie: $name="
+        if l.len() >= prefix.len() && std.text.ascii_lower_str(l).starts_with(std.text.ascii_lower_str(prefix)) {
+            return .Some(l["Set-Cookie: ".len()..].clone())
+        }
+    }
+    .None
+}
+
+/// Just the cookie value from a `Set-Cookie` line.
+priv fn cookie_from(r: http.Response, name: str) -> Option<str> {
+    let line = set_cookie_line(r, name) ?? return .None
+    let semi = line.find(";") ?? line.len()
+    let eq = line.find("=") ?? return .None
+    .Some(line[eq + 1..semi].clone())
+}
+
+/// `?a=b&…` pairs of a URL.
+priv fn url_query(url: str) -> Vec<(str, str)> {
+    let at = url.find("?") ?? return []
+    http.Form.parse(url[at + 1..].clone())
+}
+
+priv fn google_says(sub: str, email: str, verified: bool) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"at-1","token_type":"Bearer","expires_in":3599}"#)
+    let v = if verified { "true" } else { "false" }
+    http.ClientStubCtrl.on_get("/v1/userinfo", 200, "{\"sub\":\"$sub\",\"email\":\"$email\",\"email_verified\":$v,\"name\":\"N $sub\",\"picture\":\"https://lh3.googleusercontent.com/a/x\"}")
+}
+
+/// Starts a login, returns (state from Google URL, oauth cookie value).
+priv fn begin_login() -> (str, str) needs { http.App } fails { std.NotFound } {
+    let r = http.call(.Get, "/auth/google?tz=UTC")
+    assert r.status == 302
+    let loc = r.header("Location") ?? fail std.NotFound {}
+    let state = http.Form.get_cloned(url_query(loc), "state") ?? fail std.NotFound {}
+    let cookie = cookie_from(r, OAUTH_COOKIE) ?? fail std.NotFound {}
+    (state, cookie)
+}
+
+/// Signs in as `sub` through the stubbed Google, returns the session cookie value.
+priv fn sign_in(sub: str, email: str) -> str needs { http.App, http.ClientStubCtrl } fails { std.NotFound } {
+    google_says(sub, email, true)
+    let (state, cookie) = begin_login()?
+    let r = http.call(.Get, "/oauth/google/redirect?state=$state&code=c0de", "Cookie: $OAUTH_COOKIE=$cookie")
+    assert r.status == 302
+    assert r.header("Location") == .Some("/track")
+    cookie_from(r, SESSION_COOKIE) ?? fail std.NotFound {}
+}
+
+priv fn get_as(path: str, session: str) -> http.Response needs { http.App } {
+    http.call(.Get, path, "Cookie: $SESSION_COOKIE=$session")
+}
+
+priv fn post_as(path: str, session: str, csrf: str, body: str) -> http.Response needs { http.App } {
+    http.call(.Post, path, "Cookie: $SESSION_COOKIE=$session\r\nOrigin: $ORIGIN\r\nContent-Type: application/x-www-form-urlencoded", "_csrf=$csrf&$body")
+}
+
+/// The CSRF token a signed-in page carries.
+priv fn csrf_of(session: str) -> str needs { http.App } fails { std.NotFound } {
+    let page = body_text(get_as("/settings/account", session))
+    let marker = "name=\"_csrf\" value=\""
+    let at = page.find(marker) ?? fail std.NotFound {}
+    let rest = page[at + marker.len()..].clone()
+    let end = rest.find("\"") ?? fail std.NotFound {}
+    rest[..end].clone()
+}
+
+priv fn count(q: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {
+    q.scalar<i64>()?
+}
+
+priv fn tenant_files() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(TENANTS)? {
+        if e.name.ends_with(".db") { n = n + 1 }
+    }
+    n
 }
 
 priv fn seed_static() needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -27,8 +132,10 @@ priv fn seed_static() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("/srv/static/.env", "secret")?
 }
 
+// --- Public routes ----------------------------------------------------------------------------
+
 test "health answers 200 with the commit when the database is up" {
-    provide { TestHost, App.Ergane(test_state()) } {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
         let r = http.call(.Get, "/health")
         assert r.status == 200
         assert body_text(r) == r#"{"status":"ok","commit":"abc123"}"#
@@ -37,30 +144,65 @@ test "health answers 200 with the commit when the database is up" {
 }
 
 test "health answers 503 when the database is down" {
-    provide { TestHost, DownDb, App.Ergane(test_state()) } {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), DownDb, App.Ergane(test_state()) } {
         let r = http.call(.Get, "/health")
         assert r.status == 503
         assert body_text(r).contains("db_unavailable")
     }
 }
 
-test "home serves the placeholder page" {
-    provide { TestHost, App.Ergane(test_state()) } {
+test "landing page offers Google sign-in, or says it is off" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
         let r = http.call(.Get, "/")
         assert r.status == 200
         assert r.content_type.starts_with("text/html")
-        assert body_text(r).contains("htmx-2.0.11.min.js")
+        assert body_text(r).contains("Sign in with Google")
+        assert body_text(r).contains("href=\"/auth/google\"")
+    }
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(signed_out_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        assert body_text(http.call(.Get, "/")).contains("isn't configured")
+        assert http.call(.Get, "/auth/google").status == 503
+    }
+}
+
+test "every response carries the security headers" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        for path in ["/", "/privacy", "/nope", "/health"] {
+            let r = http.call(.Get, path)
+            assert r.header("Content-Security-Policy") == .Some(CSP)
+            assert r.header("X-Content-Type-Options") == .Some("nosniff")
+            assert r.header("Referrer-Policy") == .Some("same-origin")
+            assert r.header("Permissions-Policy").is_some()
+            assert r.header("Strict-Transport-Security").is_some()
+        }
+        assert !CSP.contains("unsafe-eval")
+        assert !CSP.contains("unsafe-inline")
+    }
+}
+
+test "privacy and terms are public and name the contact" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let p = http.call(.Get, "/privacy")
+        assert p.status == 200
+        assert body_text(p).contains("hello@example.com")
+        assert body_text(p).contains("own database file")
+        let t = http.call(.Get, "/terms")
+        assert t.status == 200
+        assert body_text(t).contains("without warranty")
     }
 }
 
 test "unknown paths are 404" {
-    provide { TestHost, App.Ergane(test_state()) } {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
         assert http.call(.Get, "/nope").status == 404
     }
 }
 
 test "static files get content types and cache headers" {
-    provide { TestHost, App.Ergane(test_state()) } {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
         seed_static()?
         let css = http.call(.Get, "/static/app.css")
         assert css.status == 200
@@ -74,7 +216,7 @@ test "static files get content types and cache headers" {
 }
 
 test "static refuses traversal and dotfiles" {
-    provide { TestHost, App.Ergane(test_state()) } {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
         seed_static()?
         let targets: Vec<str> = [
             "/static/../package.blood",
@@ -91,5 +233,313 @@ test "static refuses traversal and dotfiles" {
             assert r.status == 404 || r.status == 400
             assert !body_text(r).contains("secret")
         }
+    }
+}
+
+// --- Login ------------------------------------------------------------------------------------
+
+test "auth/google redirects to Google with state, PKCE and a signed short-lived cookie" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let r = http.call(.Get, "/auth/google?tz=Not/AZone")
+        assert r.status == 302
+        let loc = r.header("Location") ?? fail std.NotFound {}
+        assert loc.starts_with("https://accounts.google.com/o/oauth2/v2/auth?")
+        let q = url_query(loc)
+        assert http.Form.get_cloned(q, "client_id") == .Some("cid.apps.googleusercontent.com")
+        assert http.Form.get_cloned(q, "redirect_uri") == .Some("$ORIGIN/oauth/google/redirect")
+        assert http.Form.get_cloned(q, "scope") == .Some("openid email profile")
+        assert http.Form.get_cloned(q, "code_challenge_method") == .Some("S256")
+        assert http.Form.get_cloned(q, "prompt") == .Some("select_account")
+        assert (http.Form.get_cloned(q, "code_challenge") ?? "").len() == 43
+        let line = set_cookie_line(r, OAUTH_COOKIE) ?? fail std.NotFound {}
+        assert line.contains("HttpOnly")
+        assert line.contains("Secure")
+        assert line.contains("SameSite=Lax")
+        assert line.contains("Max-Age=600")
+    }
+}
+
+test "callback refuses a missing, forged, mismatched or expired state" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        google_says("s1", "a@x.com", true)
+        let (state, cookie) = begin_login()?
+
+        let none = http.call(.Get, "/oauth/google/redirect?state=$state&code=c")
+        assert none.status == 400
+        let forged = http.call(.Get, "/oauth/google/redirect?state=$state&code=c", "Cookie: $OAUTH_COOKIE=00.${cookie}")
+        assert forged.status == 400
+        let wrong = http.call(.Get, "/oauth/google/redirect?state=nope&code=c", "Cookie: $OAUTH_COOKIE=$cookie")
+        assert wrong.status == 400
+        let no_code = http.call(.Get, "/oauth/google/redirect?state=$state", "Cookie: $OAUTH_COOKIE=$cookie")
+        assert no_code.status == 400
+        let denied = http.call(.Get, "/oauth/google/redirect?error=access_denied&state=$state", "Cookie: $OAUTH_COOKIE=$cookie")
+        assert denied.status == 400
+        assert body_text(denied).contains("cancelled")
+
+        std.sys.Clock.TestControl.advance(std.time.millis(OAUTH_TTL_MS + 1))
+        let late = http.call(.Get, "/oauth/google/redirect?state=$state&code=c", "Cookie: $OAUTH_COOKIE=$cookie")
+        assert late.status == 400
+
+        for r in [none, forged, wrong, no_code, denied, late] {
+            assert set_cookie_line(r, SESSION_COOKIE).is_none()
+        }
+        assert count(sql"SELECT COUNT(*) FROM users")? == 0
+        assert count(sql"SELECT COUNT(*) FROM sessions")? == 0
+    }
+}
+
+test "a new user gets a tenant file and profile; a second login reuses both" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s1 = sign_in("sub-a", "a@x.com")?
+        let id = sql"SELECT id FROM users WHERE google_sub = ${"sub-a"}".scalar<str>()?
+        assert ergane.store.valid_tenant_id(id)
+        assert std.sys.Fs.exists("$TENANTS/$id.db")?
+        let page = body_text(get_as("/settings/account", s1))
+        assert page.contains("a@x.com")
+        assert page.contains("N sub-a")
+
+        let s2 = sign_in("sub-a", "a2@x.com")?
+        assert s1 != s2
+        assert count(sql"SELECT COUNT(*) FROM users")? == 1
+        assert sql"SELECT id FROM users".scalar<str>()? == id
+        assert tenant_files()? == 1
+        assert body_text(get_as("/settings/account", s2)).contains("a2@x.com")
+        // Both sessions stay valid (two devices).
+        assert get_as("/track", s1).status == 200
+    }
+}
+
+test "the session cookie is HttpOnly, Secure, SameSite=Lax, Path=/" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        google_says("sub-a", "a@x.com", true)
+        let (state, cookie) = begin_login()?
+        let r = http.call(.Get, "/oauth/google/redirect?state=$state&code=c", "Cookie: $OAUTH_COOKIE=$cookie")
+        let line = set_cookie_line(r, SESSION_COOKIE) ?? fail std.NotFound {}
+        assert line.contains("HttpOnly")
+        assert line.contains("Secure")
+        assert line.contains("SameSite=Lax")
+        assert line.contains("Path=/")
+        assert line.contains("Max-Age=2592000")
+        // The one-shot OAuth cookie is cleared.
+        assert (set_cookie_line(r, OAUTH_COOKIE) ?? "").contains("Max-Age=0")
+    }
+}
+
+test "unverified Google emails are refused" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        google_says("sub-u", "u@x.com", false)
+        let (state, cookie) = begin_login()?
+        let r = http.call(.Get, "/oauth/google/redirect?state=$state&code=c", "Cookie: $OAUTH_COOKIE=$cookie")
+        assert r.status == 403
+        assert set_cookie_line(r, SESSION_COOKIE).is_none()
+        assert count(sql"SELECT COUNT(*) FROM users")? == 0
+    }
+}
+
+test "a Google token error is a friendly 502" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        google_says("sub-a", "a@x.com", true)
+        let (state, cookie) = begin_login()?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/token", 400, r#"{"error":"invalid_grant"}"#)
+        let r = http.call(.Get, "/oauth/google/redirect?state=$state&code=c", "Cookie: $OAUTH_COOKIE=$cookie")
+        assert r.status == 502
+        assert body_text(r).contains("Google")
+        assert count(sql"SELECT COUNT(*) FROM users")? == 0
+    }
+}
+
+test "sign-in routes are rate limited per client address" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        for _ in 0..RATE_BURST {
+            assert http.call(.Get, "/auth/google", "X-Forwarded-For: 9.9.9.9, 1.2.3.4").status == 302
+        }
+        assert http.call(.Get, "/auth/google", "X-Forwarded-For: 5.5.5.5, 1.2.3.4").status == 429
+        assert http.call(.Get, "/auth/google", "X-Forwarded-For: 1.2.3.5").status == 302
+        std.sys.Clock.TestControl.advance(std.time.millis(RATE_REFILL_MS))
+        assert http.call(.Get, "/auth/google", "X-Forwarded-For: 1.2.3.4").status == 302
+    }
+}
+
+// --- Sessions, CSRF ---------------------------------------------------------------------------
+
+test "signed-out requests to user pages go to the landing page" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let r = http.call(.Get, "/track")
+        assert r.status == 302
+        assert r.header("Location") == .Some("/")
+        let hx = http.call(.Get, "/track", "HX-Request: true")
+        assert hx.header("HX-Redirect") == .Some("/")
+        assert get_as("/settings/account", "bogus").status == 302
+    }
+}
+
+test "signed-in home redirects to /track; expired sessions don't" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s = sign_in("sub-a", "a@x.com")?
+        assert get_as("/", s).header("Location") == .Some("/track")
+        std.sys.Clock.TestControl.advance(std.time.millis(ergane.store.shared.SESSION_TTL_MS + 1))
+        assert get_as("/", s).status == 200
+        let t = get_as("/track", s)
+        assert t.status == 302
+        assert t.header("Location") == .Some("/")
+        assert get_as("/track", s).status == 302
+        let hx = http.call(.Get, "/track", "Cookie: $SESSION_COOKIE=$s\r\nHX-Request: true")
+        assert hx.header("HX-Redirect") == .Some("/")
+    }
+}
+
+test "POSTs need same origin and the session's CSRF token" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let cookie = "Cookie: $SESSION_COOKIE=$s"
+        let no_token = http.call(.Post, "/auth/logout", "$cookie\r\nOrigin: $ORIGIN")
+        assert no_token.status == 403
+        let foreign = http.call(.Post, "/auth/logout", "$cookie\r\nOrigin: https://evil.test\r\nX-CSRF-Token: $csrf")
+        assert foreign.status == 403
+        let no_origin = http.call(.Post, "/auth/logout", "$cookie\r\nX-CSRF-Token: $csrf")
+        assert no_origin.status == 403
+        let cross_site = http.call(.Post, "/auth/logout", "$cookie\r\nSec-Fetch-Site: cross-site\r\nX-CSRF-Token: $csrf")
+        assert cross_site.status == 403
+        let wrong = http.call(.Post, "/auth/logout", "$cookie\r\nOrigin: $ORIGIN\r\nX-CSRF-Token: x$csrf")
+        assert wrong.status == 403
+        assert get_as("/track", s).status == 200
+        // htmx-style header token works.
+        let ok = http.call(.Post, "/auth/logout", "$cookie\r\nSec-Fetch-Site: same-origin\r\nX-CSRF-Token: $csrf")
+        assert ok.status == 303
+    }
+}
+
+test "logout ends only this session" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let phone = sign_in("sub-a", "a@x.com")?
+        let laptop = sign_in("sub-a", "a@x.com")?
+        let r = post_as("/auth/logout", phone, csrf_of(phone)?, "")
+        assert r.status == 303
+        assert (set_cookie_line(r, SESSION_COOKIE) ?? "").contains("Max-Age=0")
+        assert get_as("/track", phone).status == 302
+        assert get_as("/track", laptop).status == 200
+    }
+}
+
+// --- Account deletion and tenancy -------------------------------------------------------------
+
+test "deleting needs the typed confirmation" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s = sign_in("sub-a", "a@x.com")?
+        let r = post_as("/settings/account/delete", s, csrf_of(s)?, "confirm=yes")
+        assert r.status == 400
+        assert body_text(r).contains("Type delete")
+        assert count(sql"SELECT COUNT(*) FROM users")? == 1
+    }
+}
+
+test "delete account removes the shared rows and the tenant files, and nobody else's" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let a = sign_in("sub-a", "a@x.com")?
+        let b = sign_in("sub-b", "b@x.com")?
+        let a_id = sql"SELECT id FROM users WHERE google_sub = ${"sub-a"}".scalar<str>()?
+        let b_id = sql"SELECT id FROM users WHERE google_sub = ${"sub-b"}".scalar<str>()?
+        let _ = sql"INSERT INTO push_subscriptions(id, user_id, endpoint, created_at) VALUES(${"p"}, $a_id, ${"https://push/a"}, ${0i64})".exec()?
+        let _ = sql"INSERT INTO timer_due(user_id, due_at) VALUES($a_id, ${1i64})".exec()?
+        std.sys.write_text("$TENANTS/$a_id.db-wal", "")?
+
+        let r = post_as("/settings/account/delete", a, csrf_of(a)?, "confirm=delete")
+        assert r.status == 303
+        assert r.header("Location") == .Some("/")
+        assert (set_cookie_line(r, SESSION_COOKIE) ?? "").contains("Max-Age=0")
+
+        assert count(sql"SELECT COUNT(*) FROM users WHERE id = $a_id")? == 0
+        assert count(sql"SELECT COUNT(*) FROM sessions WHERE user_id = $a_id")? == 0
+        assert count(sql"SELECT COUNT(*) FROM push_subscriptions")? == 0
+        assert count(sql"SELECT COUNT(*) FROM timer_due")? == 0
+        assert !std.sys.Fs.exists("$TENANTS/$a_id.db")?
+        assert !std.sys.Fs.exists("$TENANTS/$a_id.db-wal")?
+        assert std.sys.Fs.exists("$TENANTS/$b_id.db")?
+        assert get_as("/track", a).status == 302
+        assert get_as("/track", b).status == 200
+
+        // Signing in again starts a fresh, empty account.
+        let again = sign_in("sub-a", "a@x.com")?
+        let new_id = sql"SELECT id FROM users WHERE google_sub = ${"sub-a"}".scalar<str>()?
+        assert new_id != a_id
+        assert std.sys.Fs.exists("$TENANTS/$new_id.db")?
+        assert get_as("/track", again).status == 200
+    }
+}
+
+test "two users get two files and each sees only their own profile" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let a = sign_in("sub-a", "a@x.com")?
+        let b = sign_in("sub-b", "b@x.com")?
+        assert tenant_files()? == 2
+        let pa = body_text(get_as("/settings/account", a))
+        let pb = body_text(get_as("/settings/account", b))
+        assert pa.contains("a@x.com") && !pa.contains("b@x.com")
+        assert pb.contains("b@x.com") && !pb.contains("a@x.com")
+    }
+}
+
+// --- Parsing never traps ----------------------------------------------------------------------
+
+test "arbitrary cookie, query and form bytes never trap" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        verify.property(seed: 3, trials: 150) { mut t =>
+            let junk = t.ascii(80).replace("\r", "").replace("\n", "")
+            let q = std.text.from_utf8_lossy(t.bytes(40))
+            let enc = ""
+            std.url.encode_component(mut enc, q)
+            let a = http.call(.Get, "/track", "Cookie: $junk")
+            let b = http.call(.Get, "/oauth/google/redirect?state=$enc&code=$enc", "Cookie: $OAUTH_COOKIE=$junk; $junk")
+            let c = http.call(.Post, "/auth/logout", "Cookie: $SESSION_COOKIE=$junk\r\nOrigin: $ORIGIN\r\nX-Forwarded-For: $junk", "_csrf=$enc&$enc")
+            // Empty header values may be refused by the parser (400) and the sign-in rate limit kicks in
+            // after a burst (429); never a 5xx, never a session.
+            a.status < 500 && (b.status == 400 || b.status == 429) && c.status < 500 && a.status != 200 && c.status != 303
+        }
+    }
+}
+
+test "oauth cookie decoding and client_ip never trap" {
+    verify.property(seed: 5, trials: 400) { mut t =>
+        let s = t.utf8(120)
+        let _ = decode_oauth_cookie(std.bytes.of_str("k"), s, 0)
+        let signed = http.Cookie.sign(std.bytes.of_str("k"), s)
+        let r = decode_oauth_cookie(std.bytes.of_str("k"), signed, 0)
+        r.is_none() || (r ?? OAuthStart { state: "", verifier: "", tz: "", expires_at: 0 }).expires_at > 0
+    }
+}
+
+test "oauth cookie round-trips and rejects other secrets" {
+    let s = OAuthStart { state: "st", verifier: "ver", tz: "Africa/Cairo", expires_at: 1_000 }
+    let v = encode_oauth_cookie(std.bytes.of_str("k1"), s)
+    assert decode_oauth_cookie(std.bytes.of_str("k1"), v, 999) == .Some(s)
+    assert decode_oauth_cookie(std.bytes.of_str("k1"), v, 1_000).is_none()
+    assert decode_oauth_cookie(std.bytes.of_str("k2"), v, 0).is_none()
+}
+
+test "pkce challenge matches RFC 7636 appendix B" {
+    assert pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "clean_tz falls back to UTC for anything that isn't a zone" {
+    provide { std.sys.MemFs } {
+        assert clean_tz(.None) == "UTC"
+        assert clean_tz(.Some("")) == "UTC"
+        assert clean_tz(.Some("../../etc/passwd")) == "UTC"
+        assert clean_tz(.Some("Nowhere/Land")) == "UTC"
     }
 }

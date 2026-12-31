@@ -1,0 +1,12 @@
+namespace ergane.store
+
+/// Wall-clock now as unix milliseconds (UTC), the unit every table stores.
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+/// `n` random bytes as unpadded base64url: cookie- and URL-safe.
+pub fn random_token(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(n)?
+    std.enc.base64_str(raw, .UrlNoPad)
+}

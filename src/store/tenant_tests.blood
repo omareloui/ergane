@@ -1,0 +1,102 @@
+namespace ergane.store
+
+priv const GOOD_ID: str = "0123456789abcdef0123456789abcdef"
+priv const OTHER_ID: str = "fedcba9876543210fedcba9876543210"
+
+test "valid_tenant_id accepts 32 lowercase hex chars only" {
+    assert valid_tenant_id(GOOD_ID)
+    let bad: Vec<str> = [
+        "", "..", "../0123456789abcdef0123456789ab", "0123456789abcdef/0123456789abcde",
+        "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdef0", "0123456789abcdef0123456789abcdeg",
+        "0123456789abcdef 123456789abcdef", "0123456789abcdef0123456789abcdé",
+    ]
+    for s in bad {
+        assert !valid_tenant_id(s)
+        assert (try tenant_path("/d", s)).is_err()
+    }
+}
+
+test "valid_tenant_id never traps and only admits the id alphabet" {
+    verify.property(seed: 7, trials: 500) { mut t =>
+        let s = if t.bool() { t.utf8(40) } else { t.ascii(34) }
+        let ok = valid_tenant_id(s)
+        ok == (s.len() == 32 && all_lower_hex(s))
+    }
+}
+
+priv fn all_lower_hex(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    for c in b {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+test "new tenant ids are valid" {
+    provide { std.sys.Random.Live } {
+        let a = new_tenant_id()?
+        let b = new_tenant_id()?
+        assert valid_tenant_id(a)
+        assert valid_tenant_id(b)
+        assert a != b
+    }
+}
+
+test "tenant_path joins the id under the dir" {
+    assert tenant_path("/app/data/tenants", GOOD_ID)? == "/app/data/tenants/$GOOD_ID.db"
+}
+
+test "tenant_id_of_file reads db, wal and shm names only" {
+    assert tenant_id_of_file("$GOOD_ID.db") == .Some(GOOD_ID)
+    assert tenant_id_of_file("$GOOD_ID.db-wal") == .Some(GOOD_ID)
+    assert tenant_id_of_file("$GOOD_ID.db-shm") == .Some(GOOD_ID)
+    assert tenant_id_of_file("$GOOD_ID.txt").is_none()
+    assert tenant_id_of_file("$GOOD_ID").is_none()
+    assert tenant_id_of_file("ergane.db").is_none()
+    assert tenant_id_of_file("é").is_none()
+}
+
+test "tenant_id_of_file never traps" {
+    verify.property(seed: 11, trials: 500) { mut t =>
+        let s = t.utf8(48)
+        let r = tenant_id_of_file(s)
+        r.is_none() || valid_tenant_id(r ?? "")
+    }
+}
+
+priv fn touch(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, "x")?
+}
+
+test "delete_tenant_files removes the db, wal and shm and tolerates missing ones" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t")?
+        touch("/t/$GOOD_ID.db")?
+        touch("/t/$GOOD_ID.db-wal")?
+        touch("/t/$OTHER_ID.db")?
+        assert delete_tenant_files("/t", GOOD_ID)? == 2
+        assert !std.sys.Fs.exists("/t/$GOOD_ID.db")?
+        assert std.sys.Fs.exists("/t/$OTHER_ID.db")?
+        assert delete_tenant_files("/t", GOOD_ID)? == 0
+        let bad: Option<u64> = try delete_tenant_files("/t", "../x")
+        assert bad.is_none()
+    }
+}
+
+test "sweep_orphans removes files without a users row and keeps the rest" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        let _ = migrate_shared()?
+        let _ = sql"INSERT INTO users(id, google_sub, created_at) VALUES($GOOD_ID, ${"sub"}, ${0i64})".exec()?
+        std.sys.Fs.make_dir_all("/t")?
+        touch("/t/$GOOD_ID.db")?
+        touch("/t/$OTHER_ID.db")?
+        touch("/t/$OTHER_ID.db-wal")?
+        touch("/t/notes.txt")?
+        assert sweep_orphans("/t")? == 2
+        assert std.sys.Fs.exists("/t/$GOOD_ID.db")?
+        assert !std.sys.Fs.exists("/t/$OTHER_ID.db")?
+        assert std.sys.Fs.exists("/t/notes.txt")?
+        assert sweep_orphans("/missing")? == 0
+    }
+}

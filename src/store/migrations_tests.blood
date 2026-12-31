@@ -5,41 +5,68 @@ priv struct TableName {
     name: str
 }
 
-@derive(sql.Row)
-priv struct Probe {
-    id: str
-    email: str
+priv fn table_names() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let tables = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'schema_migrations' ORDER BY name".query_as<TableName>()?
+    [t.name.clone() for t in tables]
 }
 
-test "migrations apply on an empty database and are idempotent" {
+test "shared migrations apply on an empty database and are idempotent" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        assert migrate()? == 1
-        assert migrate()? == 0
-        let tables = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'schema_migrations' ORDER BY name".query_as<TableName>()?
-        let names = [t.name.clone() for t in tables]
-        assert names == [
-            "categories", "clients", "projects", "push_pending", "push_subscriptions",
-            "sessions", "sync_ops", "tasks", "time_entries", "timer_sessions", "users",
+        assert migrate_shared()? == 1
+        assert migrate_shared()? == 0
+        assert table_names()? == ["push_subscriptions", "sessions", "timer_due", "users"]
+    }
+}
+
+test "tenant migrations apply on an empty database and are idempotent" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        assert migrate_tenant()? == 1
+        assert migrate_tenant()? == 0
+        assert table_names()? == [
+            "categories", "clients", "profile", "projects", "push_pending", "sync_ops",
+            "tasks", "time_entries", "timer_sessions",
         ]
     }
 }
 
-test "schema round-trips a row inside a write transaction" {
+test "tenant tables carry no user_id column" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let _ = migrate()?
-        let id = "u1"
-        let found = sql.tx_write { mut tx: sql.Tx =>
-            let _ = tx.exec(sql"INSERT INTO users(id, google_sub, email, name, created_at) VALUES($id, ${"sub-1"}, ${"a@example.com"}, ${"A"}, ${0i64})")?
-            tx.query_one<Probe>(sql"SELECT id, email FROM users WHERE id = $id")?
-        }?
-        assert found.email == "a@example.com"
+        let _ = migrate_tenant()?
+        let n = sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND sql LIKE '%user_id%'".scalar<i64>()?
+        assert n == 0
     }
 }
 
-test "foreign keys are enforced" {
+test "shared foreign keys are enforced and cascade from users" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let _ = migrate()?
-        let r = try sql"INSERT INTO sessions(token_hash, user_id, csrf_token, created_at, last_seen_at, expires_at) VALUES(${"h"}, ${"nobody"}, ${"c"}, ${0i64}, ${0i64}, ${0i64})".exec()
+        let _ = migrate_shared()?
+        let orphan = try sql"INSERT INTO sessions(token_hash, user_id, csrf_token, created_at, last_seen_at, expires_at) VALUES(${"h"}, ${"nobody"}, ${"c"}, ${0i64}, ${0i64}, ${0i64})".exec()
+        assert orphan is .Err(sql.Error.ForeignKeyViolation)
+
+        let _ = sql"INSERT INTO users(id, google_sub, created_at) VALUES(${"u1"}, ${"sub-1"}, ${0i64})".exec()?
+        let _ = sql"INSERT INTO sessions(token_hash, user_id, csrf_token, created_at, last_seen_at, expires_at) VALUES(${"h"}, ${"u1"}, ${"c"}, ${0i64}, ${0i64}, ${0i64})".exec()?
+        let _ = sql"INSERT INTO push_subscriptions(id, user_id, endpoint, created_at) VALUES(${"p1"}, ${"u1"}, ${"https://push"}, ${0i64})".exec()?
+        let _ = sql"INSERT INTO timer_due(user_id, due_at) VALUES(${"u1"}, ${5i64})".exec()?
+        let _ = sql"DELETE FROM users WHERE id = ${"u1"}".exec()?
+        assert sql"SELECT COUNT(*) FROM sessions".scalar<i64>()? == 0
+        assert sql"SELECT COUNT(*) FROM push_subscriptions".scalar<i64>()? == 0
+        assert sql"SELECT COUNT(*) FROM timer_due".scalar<i64>()? == 0
+    }
+}
+
+test "tenant foreign keys are enforced" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = migrate_tenant()?
+        let r = try sql"INSERT INTO tasks(id, project_id, title, created_at, updated_at) VALUES(${"t1"}, ${"nope"}, ${"T"}, ${0i64}, ${0i64})".exec()
         assert r is .Err(sql.Error.ForeignKeyViolation)
+    }
+}
+
+test "profile holds exactly one row" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = migrate_tenant()?
+        let _ = sql"INSERT INTO profile(id, email, name, created_at, updated_at) VALUES(1, ${"a@x"}, ${"A"}, ${0i64}, ${0i64})".exec()?
+        let r = try sql"INSERT INTO profile(id, email, name, created_at, updated_at) VALUES(2, ${"b@x"}, ${"B"}, ${0i64}, ${0i64})".exec()
+        assert r.is_err()
     }
 }

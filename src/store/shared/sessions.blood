@@ -1,0 +1,79 @@
+namespace ergane.store.shared
+
+// Sessions: the cookie holds 32 random bytes (base64url); the table stores sha256 of that text,
+// so a leaked DB can't be replayed as cookies.
+
+/// Session lifetime (30 days), slid forward on use.
+pub const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000
+/// Sliding refresh happens at most this often (1 day).
+pub const SESSION_REFRESH_MS: i64 = 24 * 60 * 60 * 1000
+/// Random bytes in a session token and in a CSRF token.
+const TOKEN_BYTES: u64 = 32
+/// Longest user agent kept.
+const MAX_USER_AGENT: u64 = 256
+/// Longest cookie value considered a token (base64url of 32 bytes is 43 chars).
+const MAX_TOKEN_LEN: u64 = 64
+
+/// A freshly created session: the cookie value and its CSRF token.
+@derive(Eq, Show)
+pub struct NewSession {
+    pub token: str
+    pub csrf: str
+}
+
+/// A live session.
+@derive(sql.Row, Eq, Show)
+pub struct Session {
+    pub user_id: str
+    pub csrf_token: str
+    pub last_seen_at: i64
+    pub expires_at: i64
+}
+
+/// sha256 of the cookie token, as stored.
+pub fn token_hash(token: str) -> Vec<u8> {
+    let h = std.crypto.sha256(std.bytes.of_str(token))
+    h.to_vec()
+}
+
+/// Creates a session for `user_id` and returns its cookie token and CSRF token.
+pub fn create_session(user_id: str, user_agent: Option<str>, now: i64) -> NewSession needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let token = ergane.store.random_token(TOKEN_BYTES)?
+    let csrf = ergane.store.random_token(TOKEN_BYTES)?
+    let hash = token_hash(token)
+    let ua = clip_user_agent(user_agent)
+    let expires = now + SESSION_TTL_MS
+    let _ = sql"INSERT INTO sessions(token_hash, user_id, csrf_token, created_at, last_seen_at, expires_at, user_agent) VALUES($hash, $user_id, $csrf, $now, $now, $expires, $ua)".exec()?
+    NewSession { token, csrf }
+}
+
+priv fn clip_user_agent(ua: Option<str>) -> Option<str> {
+    let .Some(s) = ua else { return .None }
+    if s.len() <= MAX_USER_AGENT { return .Some(s.clone()) }
+    let end = s.floor_char_boundary(MAX_USER_AGENT)
+    .Some(s[..end].clone())
+}
+
+/// The live session for cookie `token`, or `None` when unknown or expired. Slides the expiry
+/// forward when the last refresh is over a day old.
+pub fn lookup_session(token: str, now: i64) -> Option<Session> needs { sql.Db } fails { sql.Error } {
+    if token.is_empty() || token.len() > MAX_TOKEN_LEN { return .None }
+    let hash = token_hash(token)
+    let found = sql"SELECT user_id, csrf_token, last_seen_at, expires_at FROM sessions WHERE token_hash = $hash AND expires_at > $now".query_opt<Session>()?
+    let .Some(s) = found else { return .None }
+    if now - s.last_seen_at < SESSION_REFRESH_MS { return .Some(s) }
+    let expires = now + SESSION_TTL_MS
+    let _ = sql"UPDATE sessions SET last_seen_at = $now, expires_at = $expires WHERE token_hash = $hash".exec()?
+    .Some(Session { last_seen_at: now, expires_at: expires, ..s })
+}
+
+/// Deletes the session for cookie `token` (logout).
+pub fn delete_session(token: str) needs { sql.Db } fails { sql.Error } {
+    let hash = token_hash(token)
+    let _ = sql"DELETE FROM sessions WHERE token_hash = $hash".exec()?
+}
+
+/// Deletes sessions that expired at or before `now`. Returns how many went.
+pub fn purge_expired_sessions(now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM sessions WHERE expires_at <= $now".exec()?
+}

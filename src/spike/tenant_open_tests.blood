@@ -1,0 +1,104 @@
+namespace ergane.spike
+
+// Phase 2 spike: cost of opening a tenant DB per request. Seeds a tenant file with 50k time
+// entries, then times open + (optional) migrate check + one indexed range query + close.
+// Tagged `spike` (slow, prints timings): `scripts/blood test --release --tag spike --show-output`.
+// Results: .plans/notes/phase-2-tenant-open.md.
+
+priv const ENTRIES: i64 = 50_000
+priv const ROUNDS: u64 = 300
+
+priv fn seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, busy_ms: 2_000) } {
+        let _ = ergane.store.migrate_tenant()?
+        let _ = sql"INSERT INTO projects(id, name, billing, currency, hourly_rate, created_at) VALUES(${"p"}, ${"P"}, ${"hourly"}, ${"USD"}, ${5000i64}, ${0i64})".exec()?
+        let _ = sql"INSERT INTO tasks(id, project_id, title, created_at, updated_at) VALUES(${"t"}, ${"p"}, ${"T"}, ${0i64}, ${0i64})".exec()?
+        sql.tx_write { mut tx: sql.Tx =>
+            for i in 0..ENTRIES {
+                let id = "e$i"
+                let start = i * 3_600_000
+                let end = start + 1_800_000
+                let _ = tx.exec(sql"INSERT INTO time_entries(id, task_id, started_at, ended_at, source, rate, created_at, updated_at) VALUES($id, ${"t"}, $start, $end, ${"timer"}, ${5000i64}, $start, $start)")?
+            }
+        }?
+    }
+}
+
+priv fn one_request(path: str, trusted: bool, migrate: bool, from: i64) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, trusted: trusted, busy_ms: 2_000) } {
+        if migrate { let _ = ergane.store.migrate_tenant()? }
+        let to = from + 7 * 24 * 3_600_000
+        sql"SELECT COUNT(*) FROM time_entries WHERE started_at >= $from AND started_at < $to".scalar<i64>()?
+    }
+}
+
+priv fn measure(label: str, path: str, trusted: bool, migrate: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    let times: Vec<u64> = []
+    for r in 0..ROUNDS {
+        let from = (r.to_i64() * 97 % ENTRIES) * 3_600_000
+        let t0 = std.sys.Clock.now()
+        let n = one_request(path, trusted, migrate, from)?
+        let t1 = std.sys.Clock.now()
+        assert n > 0
+        times.push(t1 - t0)
+    }
+    times.sort()
+    let p50 = times.get_cloned(ROUNDS / 2) ?? 0
+    let p95 = times.get_cloned(ROUNDS * 95 / 100) ?? 0
+    let max = times.get_cloned(ROUNDS - 1) ?? 0
+    std.sys.Stdio.eprintln("tenant-open $label: p50=${p50 / 1000}us p95=${p95 / 1000}us max=${max / 1000}us")
+}
+
+/// The same query on one open connection: what the open itself costs is the difference.
+priv fn measure_query_only(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, trusted: true, busy_ms: 2_000) } {
+        let times: Vec<u64> = []
+        for r in 0..ROUNDS {
+            let from = (r.to_i64() * 97 % ENTRIES) * 3_600_000
+            let to = from + 7 * 24 * 3_600_000
+            let t0 = std.sys.Clock.now()
+            let n = sql"SELECT COUNT(*) FROM time_entries WHERE started_at >= $from AND started_at < $to".scalar<i64>()?
+            times.push(std.sys.Clock.now() - t0)
+            assert n > 0
+        }
+        times.sort()
+        let p95 = times.get_cloned(ROUNDS * 95 / 100) ?? 0
+        std.sys.Stdio.eprintln("tenant-open query-only (open once): p95=${p95 / 1000}us")
+    }
+}
+
+/// Open + trivial query on an empty tenant file: open cost without data.
+priv fn measure_empty(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, busy_ms: 2_000) } { let _ = ergane.store.migrate_tenant()? }
+    let times: Vec<u64> = []
+    for _ in 0..ROUNDS {
+        let t0 = std.sys.Clock.now()
+        let n = provide { sql.sqlite.Open(path, trusted: true, busy_ms: 2_000) } {
+            sql"SELECT COUNT(*) FROM time_entries".scalar<i64>()?
+        }
+        times.push(std.sys.Clock.now() - t0)
+        assert n == 0
+    }
+    times.sort()
+    let p95 = times.get_cloned(ROUNDS * 95 / 100) ?? 0
+    std.sys.Stdio.eprintln("tenant-open empty file trusted: p95=${p95 / 1000}us")
+}
+
+@tag("spike")
+@timeout(ms: 600_000)
+test "tenant open + query on a 50k-entry file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ergane-spike")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "tenant.db")
+        let t0 = std.sys.Clock.now()
+        seed(path)?
+        std.sys.Stdio.eprintln("tenant-open seed: ${(std.sys.Clock.now() - t0) / 1_000_000}ms")
+        measure("default+migrate", path, false, true)?
+        measure("trusted+migrate", path, true, true)?
+        measure("trusted", path, true, false)?
+        measure("default", path, false, false)?
+        measure_query_only(path)?
+        measure_empty(std.path.join(std.r#test.TempDir.path(dir), "empty.db"))?
+    }
+}
