@@ -1,0 +1,350 @@
+namespace ergane.store.tenant
+
+// Time entries. One running entry (ended_at NULL) at most: starting a timer stops the running
+// one in the same write transaction. Deletes are tombstones (`deleted_at`) so they can be undone
+// and, later, synced. Runs on the tenant `sql.Db`.
+
+/// An entry with its task and project, for lists, forms and the timer bar.
+@derive(sql.Row, Eq, Show)
+pub struct EntryRow {
+    pub id: str
+    pub task_id: str
+    pub task_title: str
+    pub project_id: str
+    pub project_name: str
+    pub billing: str
+    pub currency: str
+    pub rounding_min: i64
+    pub started_at: i64
+    pub ended_at: Option<i64>
+    pub source: str
+    pub rate: Option<i64>
+    pub note: Option<str>
+    pub flagged: i64
+}
+
+const ENTRY_SELECT: str = """
+    SELECT e.id AS id, e.task_id AS task_id, t.title AS task_title, p.id AS project_id,
+      p.name AS project_name, p.billing AS billing, p.currency AS currency,
+      p.rounding_min AS rounding_min, e.started_at AS started_at, e.ended_at AS ended_at,
+      e.source AS source, e.rate AS rate, e.note AS note, e.flagged AS flagged
+    FROM time_entries e
+    JOIN tasks t ON t.id = e.task_id
+    JOIN projects p ON p.id = t.project_id
+    """
+
+/// What a task's entries need to know: rate inputs and whether it can be tracked.
+@derive(sql.Row, Eq, Show)
+pub struct TaskRateInfo {
+    pub task_id: str
+    pub project_id: str
+    pub status: str
+    pub rate_override: Option<i64>
+    pub billing: str
+    pub hourly_rate: Option<i64>
+    pub project_archived_at: Option<i64>
+}
+
+const TASK_RATE_SELECT: str = """
+    SELECT t.id AS task_id, p.id AS project_id, t.status AS status, t.rate_override AS rate_override,
+      p.billing AS billing, p.hourly_rate AS hourly_rate, p.archived_at AS project_archived_at
+    FROM tasks t JOIN projects p ON p.id = t.project_id
+    """
+
+/// The rate a new entry of this task snapshots.
+pub fn TaskRateInfo.rate(i: TaskRateInfo) -> Option<i64> {
+    let billing = ergane.domain.parse_billing(i.billing) ?? .Hourly
+    ergane.domain.resolve_rate(billing, i.hourly_rate, i.rate_override)
+}
+
+/// Whether time can be tracked on it: not archived, project not archived.
+pub fn TaskRateInfo.trackable(i: TaskRateInfo) -> bool {
+    i.status != "archived" && i.project_archived_at.is_none()
+}
+
+pub fn task_rate_info(task_id: str) -> Option<TaskRateInfo> needs { sql.Db } fails { sql.Error } {
+    sql"${sql.frag(TASK_RATE_SELECT)} WHERE t.id = $task_id".query_opt<TaskRateInfo>()?
+}
+
+/// The running entry, if any.
+pub fn running_entry() -> Option<EntryRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        ${sql.frag(ENTRY_SELECT)}
+        WHERE e.ended_at IS NULL AND e.deleted_at IS NULL
+        ORDER BY e.started_at DESC, e.rowid DESC LIMIT 1
+        """.query_opt<EntryRow>()?
+}
+
+/// A live (not deleted) entry.
+pub fn get_entry(id: str) -> Option<EntryRow> needs { sql.Db } fails { sql.Error } {
+    sql"${sql.frag(ENTRY_SELECT)} WHERE e.id = $id AND e.deleted_at IS NULL".query_opt<EntryRow>()?
+}
+
+/// What `start_timer` did.
+@derive(Copy, Eq, Show)
+pub enum StartResult {
+    Started
+    /// No such task.
+    Missing
+    /// The task or its project is archived.
+    Archived
+}
+
+/// Stops every running entry at `now` (flagging those past `cap`) inside `tx`; how many.
+priv fn stop_running_in(tx: sql.Tx, now: i64, cap: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.exec(sql"""
+        UPDATE time_entries SET ended_at = $now, updated_at = $now,
+          flagged = CASE WHEN $now - started_at > $cap THEN 1 ELSE flagged END
+        WHERE ended_at IS NULL AND deleted_at IS NULL
+        """)?
+}
+
+/// Starts a timer on `task_id`: in one write transaction, stops the running entry (if any) at
+/// `now` and inserts a running entry `id` with the task's current rate. Connections to the same
+/// tenant file serialize on the write lock, so at most one entry is ever left running.
+pub fn start_timer(id: str, task_id: str, now: i64, cap: i64) -> StartResult needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> StartResult {
+        let .Some(info) = tx.query_opt<TaskRateInfo>(sql"${sql.frag(TASK_RATE_SELECT)} WHERE t.id = $task_id")? else {
+            return .Missing
+        }
+        if !info.trackable() { return .Archived }
+        let _ = stop_running_in(tx, now, cap)?
+        let rate = info.rate()
+        let _ = tx.exec(sql"""
+            INSERT INTO time_entries(id, task_id, started_at, ended_at, source, rate, note, flagged, created_at, updated_at)
+            VALUES($id, $task_id, $now, NULL, 'timer', $rate, NULL, 0, $now, $now)
+            """)?
+        .Started
+    })?
+}
+
+/// The entry `stop_timer` stopped.
+@derive(Eq, Show)
+pub struct Stopped {
+    pub id: str
+    pub flagged: bool
+}
+
+/// Stops the running entry at `now`; past `cap` it is flagged for review. `None` when nothing
+/// was running.
+pub fn stop_timer(now: i64, cap: i64) -> Option<Stopped> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Option<Stopped> {
+        let running = tx.query_opt<EntryRow>(sql"""
+            ${sql.frag(ENTRY_SELECT)}
+            WHERE e.ended_at IS NULL AND e.deleted_at IS NULL
+            ORDER BY e.started_at DESC, e.rowid DESC LIMIT 1
+            """)?
+        let .Some(r) = running else { return .None }
+        let _ = stop_running_in(tx, now, cap)?
+        .Some(Stopped { id: r.id.clone(), flagged: ergane.domain.over_cap(r.started_at, now, cap) })
+    })?
+}
+
+/// A manual entry's fields.
+@derive(Eq, Show)
+pub struct EntryFields {
+    pub task_id: str
+    pub started_at: i64
+    pub ended_at: Option<i64>
+    pub rate: Option<i64>
+    pub note: Option<str>
+}
+
+/// Adds a finished manual entry.
+pub fn create_entry(id: str, f: EntryFields, now: i64) needs { sql.Db } fails { sql.Error } {
+    let task_id = f.task_id.clone()
+    let start = f.started_at
+    let end = f.ended_at
+    let rate = f.rate
+    let note = f.note.clone()
+    let _ = sql"""
+        INSERT INTO time_entries(id, task_id, started_at, ended_at, source, rate, note, flagged, created_at, updated_at)
+        VALUES($id, $task_id, $start, $end, 'manual', $rate, $note, 0, $now, $now)
+        """.exec()?
+}
+
+/// Rewrites a live entry's task, times, rate and note; an edit counts as reviewed (clears the
+/// flag). False when there's no such entry.
+pub fn update_entry(id: str, f: EntryFields, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let task_id = f.task_id.clone()
+    let start = f.started_at
+    let end = f.ended_at
+    let rate = f.rate
+    let note = f.note.clone()
+    sql"""
+        UPDATE time_entries SET task_id = $task_id, started_at = $start, ended_at = $end, rate = $rate,
+          note = $note, flagged = 0, updated_at = $now
+        WHERE id = $id AND deleted_at IS NULL
+        """.exec()? > 0
+}
+
+/// Tombstones a live entry; false when there's none.
+pub fn delete_entry(id: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE time_entries SET deleted_at = $now, updated_at = $now WHERE id = $id AND deleted_at IS NULL".exec()? > 0
+}
+
+/// Undoes `delete_entry`. A deleted running entry comes back stopped at its deletion time if
+/// another one is running by now (one running entry at most).
+pub fn restore_entry(id: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let n = tx.exec(sql"UPDATE time_entries SET ended_at = COALESCE(ended_at, deleted_at), deleted_at = NULL, updated_at = $now WHERE id = $id AND deleted_at IS NOT NULL AND ended_at IS NULL")?
+        if n > 0 {
+            // It was running: reopen it only when nothing else runs.
+            let others = tx.scalar<i64>(sql"SELECT COUNT(*) FROM time_entries WHERE ended_at IS NULL AND deleted_at IS NULL")?
+            if others == 0 {
+                let _ = tx.exec(sql"UPDATE time_entries SET ended_at = NULL WHERE id = $id")?
+            }
+            return true
+        }
+        tx.exec(sql"UPDATE time_entries SET deleted_at = NULL, updated_at = $now WHERE id = $id AND deleted_at IS NOT NULL")? > 0
+    })?
+}
+
+/// Clears a finished entry's review flag; with `trim_to`, also ends it `trim_to` ms after its
+/// start. False when there's no such finished, flagged entry.
+pub fn review_entry(id: str, trim_to: Option<i64>, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    match trim_to {
+        .Some(cap) => sql"""
+            UPDATE time_entries SET ended_at = started_at + $cap, flagged = 0, updated_at = $now
+            WHERE id = $id AND deleted_at IS NULL AND ended_at IS NOT NULL AND flagged = 1
+            """.exec()? > 0
+        .None => sql"""
+            UPDATE time_entries SET flagged = 0, updated_at = $now
+            WHERE id = $id AND deleted_at IS NULL AND ended_at IS NOT NULL AND flagged = 1
+            """.exec()? > 0
+    }
+}
+
+/// Finished entries flagged as running past the cap, oldest first.
+pub fn flagged_entries() -> Vec<EntryRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        ${sql.frag(ENTRY_SELECT)}
+        WHERE e.flagged = 1 AND e.deleted_at IS NULL AND e.ended_at IS NOT NULL
+        ORDER BY e.started_at, e.rowid
+        """.query_as<EntryRow>()?
+}
+
+/// Live entries that started in `[from, to)`, newest first.
+pub fn entries_between(from: i64, to: i64) -> Vec<EntryRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        ${sql.frag(ENTRY_SELECT)}
+        WHERE e.deleted_at IS NULL AND e.started_at >= $from AND e.started_at < $to
+        ORDER BY e.started_at DESC, e.rowid DESC
+        """.query_as<EntryRow>()?
+}
+
+/// A project's live entries that started in `[from, to)`, newest first, `limit` from `offset`.
+pub fn project_entries(project_id: str, from: i64, to: i64, limit: i64, offset: i64) -> Vec<EntryRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        ${sql.frag(ENTRY_SELECT)}
+        WHERE p.id = $project_id AND e.deleted_at IS NULL AND e.started_at >= $from AND e.started_at < $to
+        ORDER BY e.started_at DESC, e.rowid DESC
+        LIMIT $limit OFFSET $offset
+        """.query_as<EntryRow>()?
+}
+
+/// Start, end and rate of every live entry of a project in `[from, to)`, for totals.
+@derive(sql.Row, Eq, Show, Copy)
+pub struct SpanRow {
+    pub started_at: i64
+    pub ended_at: Option<i64>
+    pub rate: Option<i64>
+}
+
+pub fn project_spans(project_id: str, from: i64, to: i64) -> Vec<ergane.domain.Span> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT e.started_at AS started_at, e.ended_at AS ended_at, e.rate AS rate
+        FROM time_entries e JOIN tasks t ON t.id = e.task_id
+        WHERE t.project_id = $project_id AND e.deleted_at IS NULL AND e.started_at >= $from AND e.started_at < $to
+        """.query_as<SpanRow>()?
+    let out: Vec<ergane.domain.Span> = []
+    for r in rows {
+        out.push(ergane.domain.Span { started_at: r.started_at, ended_at: r.ended_at, rate: r.rate })
+    }
+    out
+}
+
+/// A task to start from a list.
+@derive(sql.Row, Eq, Show)
+pub struct TaskChoice {
+    pub id: str
+    pub title: str
+    pub project_id: str
+    pub project_name: str
+    pub last_at: i64
+}
+
+/// The last `limit` distinct tasks with time on them that can still be tracked, most recent
+/// first.
+pub fn recent_tasks(limit: i64) -> Vec<TaskChoice> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT t.id AS id, t.title AS title, p.id AS project_id, p.name AS project_name,
+          MAX(e.started_at) AS last_at
+        FROM time_entries e
+        JOIN tasks t ON t.id = e.task_id
+        JOIN projects p ON p.id = t.project_id
+        WHERE e.deleted_at IS NULL AND t.status != 'archived' AND p.archived_at IS NULL
+        GROUP BY t.id
+        ORDER BY last_at DESC
+        LIMIT $limit
+        """.query_as<TaskChoice>()?
+}
+
+/// Open tasks of active projects, by project then task.
+pub fn startable_tasks() -> Vec<TaskChoice> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT t.id AS id, t.title AS title, p.id AS project_id, p.name AS project_name, 0 AS last_at
+        FROM tasks t JOIN projects p ON p.id = t.project_id
+        WHERE t.status = 'open' AND p.archived_at IS NULL
+        ORDER BY p.name COLLATE NOCASE, t.created_at, t.rowid
+        """.query_as<TaskChoice>()?
+}
+
+/// Which entries a rate change rewrites: all of them, or those started at or after `since`.
+@derive(Copy, Eq, Show)
+pub struct Retro {
+    pub since: Option<i64>
+}
+
+/// Sets `rate` on the entries of `task_id` covered by `retro`, inside `tx`; how many.
+priv fn rerate_task_in(tx: sql.Tx, task_id: str, rate: Option<i64>, retro: Retro, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    match retro.since {
+        .Some(since) => tx.exec(sql"UPDATE time_entries SET rate = $rate, updated_at = $now WHERE task_id = $task_id AND started_at >= $since")?
+        .None => tx.exec(sql"UPDATE time_entries SET rate = $rate, updated_at = $now WHERE task_id = $task_id")?
+    }
+}
+
+/// After a project's hourly rate changed: gives the entries of its tasks without their own rate
+/// the project rate. One transaction; how many entries changed.
+pub fn apply_project_rate(project_id: str, retro: Retro, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let .Some(p) = tx.query_opt<Project>(sql"SELECT ${sql.frag(PROJECT_COLS)} FROM projects WHERE id = $project_id")? else {
+            return 0
+        }
+        if p.billing != "hourly" { return 0 }
+        let rate = p.hourly_rate
+        let ids = tx.query_as<IdRow>(sql"SELECT id FROM tasks WHERE project_id = $project_id AND rate_override IS NULL")?
+        let n: i64 = 0
+        for t in ids {
+            n = n + rerate_task_in(tx, t.id, rate, retro, now)?
+        }
+        n
+    })?
+}
+
+/// After a task's rate override changed (or was cleared): gives its entries the task's current
+/// rate. How many entries changed; none for a fixed-price project.
+pub fn apply_task_rate(task_id: str, retro: Retro, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let .Some(info) = tx.query_opt<TaskRateInfo>(sql"${sql.frag(TASK_RATE_SELECT)} WHERE t.id = $task_id")? else {
+            return 0
+        }
+        if info.billing != "hourly" { return 0 }
+        rerate_task_in(tx, task_id, info.rate(), retro, now)?
+    })?
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct IdRow {
+    id: str
+}

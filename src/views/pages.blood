@@ -41,18 +41,6 @@ pub fn message(title: str, text: str, user: Option<NavUser>) -> html.Html {
     page(title, body, user)
 }
 
-/// Placeholder until tracking lands (Phase 4).
-pub fn track(move user: NavUser) -> html.Html {
-    let body = html"""
-        <main>
-        <h1>Track</h1>
-        <p>The timer arrives next. Meanwhile, set up your <a href="/projects">projects</a>,
-        <a href="/clients">clients</a> and <a href="/categories">categories</a>.</p>
-        </main>
-        """
-    page("Track", body, .Some(user))
-}
-
 /// What `/settings/account` shows.
 pub struct AccountView {
     pub email: str

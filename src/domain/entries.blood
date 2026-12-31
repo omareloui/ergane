@@ -1,0 +1,502 @@
+namespace ergane.domain
+
+// Time entries: rate resolution, billable duration (rounding), earnings, validation, and the
+// local-time ↔ UTC conversions behind the entry form and day/week boundaries. Pure: the time
+// zone is passed in, `now` is a number. Parsers work byte by byte and never slice user text.
+
+pub const MS_PER_SEC: i64 = 1_000
+pub const MS_PER_MIN: i64 = 60_000
+pub const MS_PER_HOUR: i64 = 3_600_000
+pub const MS_PER_DAY: i64 = 86_400_000
+/// Longest entry accepted from a form.
+pub const MAX_ENTRY_MS: i64 = 7 * MS_PER_DAY
+/// How far past `now` an entry may end (clock skew between devices).
+pub const FUTURE_SLACK_MS: i64 = 5 * MS_PER_MIN
+/// Longest time/duration input considered.
+const MAX_TIME_INPUT: u64 = 24
+/// Years the entry form accepts; keeps every conversion far from the calendar's limits.
+const MIN_YEAR: i32 = 2000
+const MAX_YEAR: i32 = 2100
+const SECS_PER_DAY: i64 = 86_400
+
+// --- Rates and money ------------------------------------------------------------------------
+
+/// The rate an entry snapshots: an hourly project's task override, else the project rate; a
+/// fixed-price project has none.
+pub fn resolve_rate(billing: Billing, project_rate: Option<i64>, task_override: Option<i64>) -> Option<i64> {
+    match billing {
+        .Fixed => .None
+        .Hourly => match task_override {
+            .Some(r) => .Some(r)
+            .None => project_rate
+        }
+    }
+}
+
+/// `raw_ms` rounded up to the next multiple of `rounding_min` minutes (0 = no rounding).
+/// Negative durations count as 0; an exact multiple stays as it is.
+pub fn billable_ms(raw_ms: i64, rounding_min: i64) -> i64 {
+    if raw_ms <= 0 { return 0 }
+    if rounding_min <= 0 { return raw_ms }
+    let step = rounding_min * MS_PER_MIN
+    let rem = raw_ms % step
+    if rem == 0 { return raw_ms }
+    (try raw_ms.checked_add(step - rem)).ok() ?? raw_ms
+}
+
+/// What `billable_ms` at `rate` (minor units per hour) earns, rounded half-up to a minor unit.
+/// `None` on overflow or negative input; never traps.
+pub fn entry_earnings(rate: i64, billable: i64) -> Option<i64> {
+    if rate < 0 || billable < 0 { return .None }
+    // rate * ms / H == rate * (ms / H) + rate * (ms % H) / H, exactly; the second product stays
+    // below 10^9 * 3.6 * 10^6 for any rate the forms accept.
+    let whole_hours = billable / MS_PER_HOUR
+    let rest = billable % MS_PER_HOUR
+    let a: Option<i64> = try rate.checked_mul(whole_hours)
+    let b: Option<i64> = try rate.checked_mul(rest)
+    let (.Some(x), .Some(y)) = (a, b) else { return .None }
+    let part = (try y.checked_add(MS_PER_HOUR / 2)).ok() ?? return .None
+    try x.checked_add(part / MS_PER_HOUR)
+}
+
+/// One entry for totals: `ended_at` `None` = running (counted up to `now`).
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub started_at: i64
+    pub ended_at: Option<i64>
+    pub rate: Option<i64>
+}
+
+/// Totals of a set of entries of one project.
+@derive(Copy, Eq, Show)
+pub struct Totals {
+    pub raw_ms: i64
+    pub billable_ms: i64
+    /// Sum of entry earnings (hourly projects); `None` if any entry has no rate or a sum
+    /// overflowed.
+    pub earnings: Option<i64>
+}
+
+/// The end used for display: the stored one, or `now` for a running entry (never before start).
+pub fn effective_end(s: Span, now: i64) -> i64 {
+    let end = s.ended_at ?? now
+    if end < s.started_at { s.started_at } else { end }
+}
+
+/// Raw, billable (rounded per entry) and earned totals. Rates are each entry's snapshot.
+pub fn sum_spans(spans: Vec<Span>, rounding_min: i64, now: i64) -> Totals {
+    let raw: i64 = 0
+    let billable: i64 = 0
+    let earned: Option<i64> = .Some(0)
+    for s in spans {
+        let d = effective_end(s, now) - s.started_at
+        let b = billable_ms(d, rounding_min)
+        raw = (try raw.checked_add(d)).ok() ?? raw
+        billable = (try billable.checked_add(b)).ok() ?? billable
+        earned = match (earned, s.rate) {
+            (.Some(total), .Some(r)) => match entry_earnings(r, b) {
+                .Some(e) => try total.checked_add(e)
+                .None => .None
+            }
+            _ => .None
+        }
+    }
+    Totals { raw_ms: raw, billable_ms: billable, earnings: earned }
+}
+
+/// Total raw time of entries, running ones up to `now`.
+pub fn raw_total(spans: Vec<Span>, now: i64) -> i64 {
+    let raw: i64 = 0
+    for s in spans {
+        raw = (try raw.checked_add(effective_end(s, now) - s.started_at)).ok() ?? raw
+    }
+    raw
+}
+
+/// Which entries overlap another one in the list (same order as `spans`).
+pub fn overlapping(spans: Vec<Span>, now: i64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let n = spans.len()
+    for i in 0..n {
+        let .Some(a) = spans.get_cloned(i) else { out.push(false); continue }
+        let a_end = effective_end(a, now)
+        let hit = for j in 0..n {
+            if j == i { continue }
+            let .Some(b) = spans.get_cloned(j) else { continue }
+            if a.started_at < effective_end(b, now) && b.started_at < a_end { break true }
+        } else { false }
+        out.push(hit)
+    }
+    out
+}
+
+// --- Validation and the cap -----------------------------------------------------------------
+
+/// A finished entry's times, or the problem to show.
+pub fn check_entry_times(started_at: i64, ended_at: i64, now: i64) -> Option<str> {
+    if ended_at <= started_at { return .Some("The end has to be after the start.") }
+    if ended_at - started_at > MAX_ENTRY_MS { return .Some("An entry can be at most 7 days long.") }
+    if ended_at > now + FUTURE_SLACK_MS { return .Some("That entry ends in the future.") }
+    .None
+}
+
+/// A running entry's start, or the problem.
+pub fn check_running_start(started_at: i64, now: i64) -> Option<str> {
+    if started_at > now + FUTURE_SLACK_MS { return .Some("A running entry can't start in the future.") }
+    .None
+}
+
+/// The forgotten-timer cap in ms (`max_timer_min` from settings).
+pub fn cap_ms(max_timer_min: i64) -> i64 {
+    std.num.clamp(max_timer_min, 1, 7 * 24 * 60) * MS_PER_MIN
+}
+
+/// Whether an entry started at `started_at` has run past the cap by `at`.
+pub fn over_cap(started_at: i64, at: i64, cap: i64) -> bool {
+    at - started_at > cap
+}
+
+// --- Parsing form input ---------------------------------------------------------------------
+
+/// `YYYY-MM-DD` (what `<input type="date">` sends), within the years the app handles.
+pub fn parse_date_input(raw: str) -> Option<std.time.Date> {
+    let s = raw.trim()
+    if s.len() != 10 { return .None }
+    let d: Option<std.time.Date> = try std.time.parse_date(s)
+    let .Some(date) = d else { return .None }
+    if date.year < MIN_YEAR || date.year > MAX_YEAR { return .None }
+    .Some(date)
+}
+
+/// `H:MM`, `HH:MM` or `HH:MM:SS` (24-hour) as seconds after midnight.
+pub fn parse_clock(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    let n = s.len()
+    if n < 3 || n > 8 { return .None }
+    let parts: Vec<i64> = []
+    let cur: i64 = 0
+    let digits: u64 = 0
+    for i in 0..n {
+        let c = s.byte(i)
+        if is_digit(c) {
+            digits = digits + 1
+            if digits > 2 { return .None }
+            cur = cur * 10 + (c - '0').to_i64()
+        } else if c == ':' {
+            if digits == 0 { return .None }
+            parts.push(cur)
+            cur = 0
+            digits = 0
+        } else {
+            return .None
+        }
+    }
+    if digits == 0 { return .None }
+    parts.push(cur)
+    let h = parts.get_cloned(0) ?? return .None
+    let m = parts.get_cloned(1) ?? return .None
+    let sec = parts.get_cloned(2) ?? 0
+    if parts.len() > 3 || h > 23 || m > 59 || sec > 59 { return .None }
+    // Minutes and seconds take two digits ("9:5" is a typo, not 09:05).
+    if n < 4 { return .None }
+    .Some(h * 3600 + m * 60 + sec)
+}
+
+/// A duration in ms: `1:30` (hours:minutes), `90` (minutes), `45m`, `2h`, `1h30m`, `1.5h`,
+/// `1,5h`. `None` for anything else, zero, or more than 7 days.
+pub fn parse_duration(raw: str) -> Option<i64> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    let n = s.len()
+    if n == 0 || n > MAX_TIME_INPUT { return .None }
+    if s.contains(":") {
+        let colon = s.find(":") ?? return .None
+        if colon == 0 || colon + 3 != n { return .None }
+        let h: i64 = 0
+        for i in 0..colon {
+            let c = s.byte(i)
+            if !is_digit(c) || i >= 3 { return .None }
+            h = h * 10 + (c - '0').to_i64()
+        }
+        let m: i64 = 0
+        for i in colon + 1..n {
+            let c = s.byte(i)
+            if !is_digit(c) { return .None }
+            m = m * 10 + (c - '0').to_i64()
+        }
+        if m > 59 { return .None }
+        return positive_duration(h * MS_PER_HOUR + m * MS_PER_MIN)
+    }
+    // Tokens: a number (optionally with one decimal separator) and an optional unit.
+    let total: i64 = 0
+    let i: u64 = 0
+    let tokens: u64 = 0
+    let saw_unit = false
+    let last_unit: u8 = 0
+    loop {
+        while i < n && s.byte(i) == ' ' { i = i + 1 }
+        if i >= n { break }
+        let whole: i64 = 0
+        let frac: i64 = 0
+        let frac_scale: i64 = 1
+        let digits: u64 = 0
+        let in_frac = false
+        while i < n {
+            let c = s.byte(i)
+            if is_digit(c) {
+                digits = digits + 1
+                if digits > 6 { return .None }
+                if in_frac {
+                    frac = frac * 10 + (c - '0').to_i64()
+                    frac_scale = frac_scale * 10
+                } else {
+                    whole = whole * 10 + (c - '0').to_i64()
+                }
+            } else if (c == '.' || c == ',') && !in_frac {
+                in_frac = true
+            } else {
+                break
+            }
+            i = i + 1
+        }
+        if digits == 0 { return .None }
+        while i < n && s.byte(i) == ' ' { i = i + 1 }
+        let unit: u8 = if i < n { s.byte(i) } else { 'm' }
+        let explicit = i < n
+        if explicit {
+            if unit != 'h' && unit != 'm' { return .None }
+            i = i + 1
+            // `min` / `hr` spellings.
+            if unit == 'm' && i + 1 < n && s.byte(i) == 'i' && s.byte(i + 1) == 'n' { i = i + 2 }
+            if unit == 'h' && i < n && s.byte(i) == 'r' { i = i + 1 }
+            saw_unit = true
+        } else if saw_unit {
+            // A bare number after units ("1h 30") means minutes, but only after hours.
+            if last_unit != 'h' { return .None }
+        }
+        // Each unit once, hours before minutes.
+        if tokens > 0 && (last_unit == 'm' || unit == last_unit) { return .None }
+        let unit_ms = if unit == 'h' { MS_PER_HOUR } else { MS_PER_MIN }
+        let part = whole * unit_ms + frac * unit_ms / frac_scale
+        total = total + part
+        last_unit = unit
+        tokens = tokens + 1
+        if tokens > 2 { return .None }
+    }
+    positive_duration(total)
+}
+
+priv fn positive_duration(ms: i64) -> Option<i64> {
+    if ms <= 0 || ms > MAX_ENTRY_MS { .None } else { .Some(ms) }
+}
+
+// --- Local time ↔ UTC -----------------------------------------------------------------------
+
+/// Unix ms for local `date` at `secs` after midnight in `tz`. A wall time that doesn't exist
+/// (spring-forward gap) is refused; an ambiguous one (fall-back) takes the earlier instant.
+pub fn local_to_utc_ms(tz: time.TimeZone, date: std.time.Date, secs: i64) -> Option<i64> {
+    let local = std.time.days_from_civil(date) * SECS_PER_DAY + secs
+    let offset: i64 = match tz.resolve_local(local) {
+        .Unique(z) => z.offset_secs.to_i64()
+        .Ambiguous { earlier, later } => earlier.offset_secs.to_i64()
+        .Gap { before, after, gap_secs } => return .None
+    }
+    .Some((local - offset) * MS_PER_SEC)
+}
+
+/// Unix ms of the first instant of local `date` in `tz` (when midnight falls in a gap, the end
+/// of the gap).
+pub fn day_start_ms(tz: time.TimeZone, date: std.time.Date) -> i64 {
+    let local = std.time.days_from_civil(date) * SECS_PER_DAY
+    let offset: i64 = match tz.resolve_local(local) {
+        .Unique(z) => z.offset_secs.to_i64()
+        .Ambiguous { earlier, later } => earlier.offset_secs.to_i64()
+        .Gap { before, after, gap_secs } => before.offset_secs.to_i64()
+    }
+    (local - offset) * MS_PER_SEC
+}
+
+/// The local date and seconds after midnight of `ms` in `tz`.
+pub fn local_parts(tz: time.TimeZone, ms: i64) -> (std.time.Date, i64) {
+    // Keep the nanosecond conversion in range (years 1677–2262).
+    let safe = std.num.clamp(ms, -9_000_000_000_000, 9_000_000_000_000)
+    let dt = tz.date_time_at(std.time.Timestamp { ns: safe * 1_000_000 })
+    let secs = dt.time.hour.to_i64() * 3600 + dt.time.minute.to_i64() * 60 + dt.time.second.to_i64()
+    (dt.date, secs)
+}
+
+/// The local date of `ms` in `tz`.
+pub fn local_date(tz: time.TimeZone, ms: i64) -> std.time.Date {
+    local_parts(tz, ms).0
+}
+
+/// `date` plus `n` days.
+pub fn add_days(date: std.time.Date, n: i64) -> std.time.Date {
+    std.time.add_days(date, n)
+}
+
+/// The first day of the week holding `date`; `week_start` is 1 (Monday), 6 (Saturday) or 0
+/// (Sunday).
+pub fn week_start_date(date: std.time.Date, week_start: i64) -> std.time.Date {
+    let idx: i64 = match std.time.weekday(date) {
+        .Mon => 0
+        .Tue => 1
+        .Wed => 2
+        .Thu => 3
+        .Fri => 4
+        .Sat => 5
+        .Sun => 6
+    }
+    let target: i64 = if week_start == 6 { 5 } else if week_start == 0 { 6 } else { 0 }
+    let back = (idx - target + 7) % 7
+    std.time.add_days(date, -back)
+}
+
+/// The UTC ms range `[from, to)` of the local day `date` in `tz`.
+pub fn day_range(tz: time.TimeZone, date: std.time.Date) -> (i64, i64) {
+    (day_start_ms(tz, date), day_start_ms(tz, std.time.add_days(date, 1)))
+}
+
+/// What a manual entry form gave: start, and end (`None` keeps a running entry running).
+@derive(Copy, Eq, Show)
+pub struct EntryTimes {
+    pub started_at: i64
+    pub ended_at: Option<i64>
+}
+
+/// The raw fields of the entry form.
+@derive(Eq, Show)
+pub struct EntryInput {
+    pub date: str
+    pub start: str
+    pub end: str
+    pub duration: str
+}
+
+/// Reads the entry form's date/start/end/duration in `tz`:
+///
+/// - start + end: an end at or before the start is on the next day;
+/// - start + duration;
+/// - end + duration: counted back from the end;
+/// - duration alone: today it ends now, another day it starts at 09:00;
+/// - start alone: only when `allow_running` (editing a running entry), which stays running.
+///
+/// Then checks the result (`check_entry_times`). Never traps on any input.
+pub fn read_entry_times(tz: time.TimeZone, f: EntryInput, allow_running: bool, now: i64) -> Result<EntryTimes, str> {
+    let .Some(date) = parse_date_input(f.date) else { return .Err("Pick a date.") }
+    let has_start = !f.start.trim().is_empty()
+    let has_end = !f.end.trim().is_empty()
+    let has_dur = !f.duration.trim().is_empty()
+    let start_s: Option<i64> = if has_start {
+        let .Some(v) = parse_clock(f.start) else { return .Err("The start time should look like 09:30.") }
+        .Some(v)
+    } else { .None }
+    let end_s: Option<i64> = if has_end {
+        let .Some(v) = parse_clock(f.end) else { return .Err("The end time should look like 17:30.") }
+        .Some(v)
+    } else { .None }
+    let dur: Option<i64> = if has_dur {
+        let .Some(v) = parse_duration(f.duration) else { return .Err("The duration should look like 1:30, 90m or 1.5h.") }
+        .Some(v)
+    } else { .None }
+    let gap = "That time doesn't exist on that day (the clocks change)."
+    let times: EntryTimes = match (start_s, end_s, dur) {
+        (.Some(s), .Some(e), _) => {
+            let .Some(start) = local_to_utc_ms(tz, date, s) else { return .Err(gap) }
+            let end_date = if e <= s { std.time.add_days(date, 1) } else { date }
+            let .Some(end) = local_to_utc_ms(tz, end_date, e) else { return .Err(gap) }
+            EntryTimes { started_at: start, ended_at: .Some(end) }
+        }
+        (.Some(s), .None, .Some(d)) => {
+            let .Some(start) = local_to_utc_ms(tz, date, s) else { return .Err(gap) }
+            EntryTimes { started_at: start, ended_at: .Some(start + d) }
+        }
+        (.None, .Some(e), .Some(d)) => {
+            let .Some(end) = local_to_utc_ms(tz, date, e) else { return .Err(gap) }
+            EntryTimes { started_at: end - d, ended_at: .Some(end) }
+        }
+        (.None, .None, .Some(d)) => {
+            if date == local_date(tz, now) {
+                EntryTimes { started_at: now - d, ended_at: .Some(now) }
+            } else {
+                let .Some(start) = local_to_utc_ms(tz, date, 9 * 3600) else { return .Err(gap) }
+                EntryTimes { started_at: start, ended_at: .Some(start + d) }
+            }
+        }
+        (.Some(s), .None, .None) => {
+            if !allow_running { return .Err("Enter an end time or a duration.") }
+            let .Some(start) = local_to_utc_ms(tz, date, s) else { return .Err(gap) }
+            EntryTimes { started_at: start, ended_at: .None }
+        }
+        _ => return .Err("Enter a start time and an end time, or a duration.")
+    }
+    let problem = match times.ended_at {
+        .Some(end) => check_entry_times(times.started_at, end, now)
+        .None => check_running_start(times.started_at, now)
+    }
+    if problem is .Some(p) { return .Err(p) }
+    .Ok(times)
+}
+
+// --- Formatting -----------------------------------------------------------------------------
+
+priv fn two(mut out: str, n: i64) {
+    if n < 10 { out.push("0") }
+    std.text.push_i64(mut out, n)
+}
+
+/// A duration for lists and totals: `2h 05m`, `45m`, `0m` (rounded down to the minute).
+pub fn format_duration(ms: i64) -> str {
+    let mins = if ms <= 0 { 0 } else { ms / MS_PER_MIN }
+    let h = mins / 60
+    let m = mins % 60
+    let out: str = ""
+    if h > 0 {
+        std.text.push_i64(mut out, h)
+        out.push("h ")
+        two(mut out, m)
+        out.push("m")
+    } else {
+        std.text.push_i64(mut out, m)
+        out.push("m")
+    }
+    out
+}
+
+/// A running timer's elapsed time: `1:02:03` (same as `static/app.js` renders).
+pub fn format_elapsed(ms: i64) -> str {
+    let secs = if ms <= 0 { 0 } else { ms / MS_PER_SEC }
+    let out: str = ""
+    std.text.push_i64(mut out, secs / 3600)
+    out.push(":")
+    two(mut out, secs / 60 % 60)
+    out.push(":")
+    two(mut out, secs % 60)
+    out
+}
+
+/// Seconds after midnight as `HH:MM` (what `<input type="time">` takes).
+pub fn format_clock(secs: i64) -> str {
+    let s = std.num.clamp(secs, 0, SECS_PER_DAY - 1)
+    let out: str = ""
+    two(mut out, s / 3600)
+    out.push(":")
+    two(mut out, s / 60 % 60)
+    out
+}
+
+/// A date as `YYYY-MM-DD`.
+pub fn format_date(d: std.time.Date) -> str {
+    std.time.format_date(d)
+}
+
+/// A date for headings: `Mon 5 Jan 2026`.
+pub fn format_day(d: std.time.Date) -> str {
+    let out: str = std.time.weekday_short(std.time.weekday(d))
+    out.push(" ")
+    std.text.push_i64(mut out, d.day.to_i64())
+    out.push(" ")
+    out.push(std.time.month_short(d.month))
+    out.push(" ")
+    std.text.push_i64(mut out, d.year.to_i64())
+    out
+}

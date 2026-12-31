@@ -17,6 +17,7 @@ pub fn tenant_migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "tenant_init", up: TENANT_0001_INIT },
         sql.Migration { version: 2, name: "tenant_avatar", up: TENANT_0002_AVATAR },
+        sql.Migration { version: 3, name: "tenant_entries_ended", up: TENANT_0003_ENTRIES_ENDED },
     ]
 }
 
@@ -165,4 +166,10 @@ const TENANT_0002_AVATAR: str = """
       source_url TEXT NOT NULL,
       fetched_at INTEGER NOT NULL
     );
+    """
+
+/// Finds the running entry (`ended_at IS NULL`) without scanning every entry; the timer bar asks
+/// on every page.
+const TENANT_0003_ENTRIES_ENDED: str = """
+    CREATE INDEX time_entries_ended ON time_entries(ended_at);
     """

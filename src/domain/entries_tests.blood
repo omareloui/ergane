@@ -1,0 +1,237 @@
+namespace ergane.domain
+
+priv const H: i64 = 3_600_000
+priv const M: i64 = 60_000
+
+test "rate resolution: task override, else project rate; fixed has none" {
+    assert resolve_rate(.Hourly, .Some(2500), .None) == .Some(2500)
+    assert resolve_rate(.Hourly, .Some(2500), .Some(4000)) == .Some(4000)
+    assert resolve_rate(.Hourly, .None, .None) == .None
+    assert resolve_rate(.Fixed, .Some(2500), .Some(4000)) == .None
+}
+
+test "rounding table: none/1/6/15/30, exact multiples stay, 1 ms rounds up" {
+    let cases: Vec<(i64, i64, i64)> = [
+        (0, 7 * M + 1, 7 * M + 1),
+        (1, 7 * M, 7 * M),
+        (1, 7 * M + 1, 8 * M),
+        (1, 1, M),
+        (6, 1, 6 * M),
+        (6, 6 * M, 6 * M),
+        (6, 6 * M + 1, 12 * M),
+        (15, 1, 15 * M),
+        (15, 15 * M, 15 * M),
+        (15, 61 * M, 75 * M),
+        (30, 1, 30 * M),
+        (30, 30 * M, 30 * M),
+        (30, 30 * M + 1, 60 * M),
+        (30, 0, 0),
+        (15, -5, 0),
+    ]
+    for (rounding, raw, want) in cases {
+        assert billable_ms(raw, rounding) == want
+    }
+}
+
+test "earnings round half-up once per entry and never overflow" {
+    // 25.00/h for 1h30m = 37.50
+    assert entry_earnings(2500, 90 * M) == .Some(3750)
+    // 10.00/h for 1 minute = 16.67 cents -> 17
+    assert entry_earnings(1000, M) == .Some(17)
+    // 0.01/h for 30 min = 0.005 -> rounds half up to 0.01
+    assert entry_earnings(1, 30 * M) == .Some(1)
+    assert entry_earnings(1, 30 * M - 1) == .Some(0)
+    assert entry_earnings(0, 10 * H) == .Some(0)
+    assert entry_earnings(-1, H) == .None
+    assert entry_earnings(MAX_MONEY_MINOR, std.i64.MAX).is_none()
+    assert entry_earnings(MAX_MONEY_MINOR, MAX_ENTRY_MS) == .Some(MAX_MONEY_MINOR * 168)
+}
+
+test "totals use each entry's snapshot rate and rounding; running counts to now" {
+    let spans: Vec<Span> = [
+        Span { started_at: 0, ended_at: .Some(61 * M), rate: .Some(6000) },
+        Span { started_at: 2 * H, ended_at: .Some(2 * H + 10 * M), rate: .Some(3000) },
+        Span { started_at: 5 * H, ended_at: .None, rate: .Some(6000) },
+    ]
+    let t = sum_spans(spans, 15, 5 * H + 20 * M)
+    assert t.raw_ms == 61 * M + 10 * M + 20 * M
+    assert t.billable_ms == 75 * M + 15 * M + 30 * M
+    // 75 min at 60 = 75.00, 15 min at 30 = 7.50, 30 min at 60 = 30.00
+    assert t.earnings == .Some(7500 + 750 + 3000)
+    // A fixed-price entry (no rate) makes earnings unknown, not zero.
+    let fixed: Vec<Span> = [Span { started_at: 0, ended_at: .Some(H), rate: .None }]
+    assert sum_spans(fixed, 0, H).earnings.is_none()
+    assert sum_spans([], 0, 0).earnings == .Some(0)
+}
+
+test "overlap marks every entry that shares time with another" {
+    let spans: Vec<Span> = [
+        Span { started_at: 0, ended_at: .Some(H), rate: .None },
+        Span { started_at: H, ended_at: .Some(2 * H), rate: .None },
+        Span { started_at: 90 * M, ended_at: .Some(100 * M), rate: .None },
+        Span { started_at: 5 * H, ended_at: .None, rate: .None },
+    ]
+    assert overlapping(spans, 6 * H) == [false, true, true, false]
+}
+
+test "entry validation: end after start, at most 7 days, not in the future" {
+    assert check_entry_times(0, 1, 10 * H).is_none()
+    assert check_entry_times(5, 5, 10 * H).is_some()
+    assert check_entry_times(5, 4, 10 * H).is_some()
+    assert check_entry_times(0, MAX_ENTRY_MS, MAX_ENTRY_MS).is_none()
+    assert check_entry_times(0, MAX_ENTRY_MS + 1, MAX_ENTRY_MS + 1).is_some()
+    assert check_entry_times(0, H + FUTURE_SLACK_MS, H).is_none()
+    assert check_entry_times(0, H + FUTURE_SLACK_MS + 1, H).is_some()
+    assert check_running_start(H + FUTURE_SLACK_MS + 1, H).is_some()
+}
+
+test "cap: over only past max_timer_min" {
+    let cap = cap_ms(600)
+    assert cap == 10 * H
+    assert !over_cap(0, 10 * H, cap)
+    assert over_cap(0, 10 * H + 1, cap)
+}
+
+test "clock and duration parsing" {
+    assert parse_clock("09:30") == .Some(9 * 3600 + 30 * 60)
+    assert parse_clock("9:05") == .Some(9 * 3600 + 5 * 60)
+    assert parse_clock("23:59:59") == .Some(86_399)
+    assert parse_clock("24:00").is_none()
+    assert parse_clock("9:5").is_none()
+    assert parse_clock("09:60").is_none()
+    assert parse_clock("9").is_none()
+    assert parse_clock("ab:cd").is_none()
+    assert parse_duration("1:30") == .Some(90 * M)
+    assert parse_duration("90") == .Some(90 * M)
+    assert parse_duration("45m") == .Some(45 * M)
+    assert parse_duration("45 min") == .Some(45 * M)
+    assert parse_duration("2h") == .Some(2 * H)
+    assert parse_duration("1h30m") == .Some(90 * M)
+    assert parse_duration("1h 30") == .Some(90 * M)
+    assert parse_duration("1.5h") == .Some(90 * M)
+    assert parse_duration("1,5 h") == .Some(90 * M)
+    assert parse_duration("0").is_none()
+    assert parse_duration("30m 1h").is_none()
+    assert parse_duration("1h 1h").is_none()
+    assert parse_duration("169h").is_none()
+    assert parse_duration("1:3").is_none()
+    assert parse_duration("-5").is_none()
+    assert parse_duration("").is_none()
+}
+
+priv fn input(date: str, start: str, end: str, dur: str) -> EntryInput {
+    EntryInput { date: date.clone(), start: start.clone(), end: end.clone(), duration: dur.clone() }
+}
+
+/// 2026-03-30T00:00:00Z
+priv const MAR_30: i64 = 1_774_828_800_000
+
+test "entry form in UTC: start+end, start+duration, end+duration, past midnight" {
+    let tz = time.TimeZone.utc()
+    let now = MAR_30 + 12 * H
+    let day = MAR_30 - 24 * H
+    let r = read_entry_times(tz, input("2026-03-29", "09:00", "10:30", ""), false, now)
+    assert r == .Ok(EntryTimes { started_at: day + 9 * H, ended_at: .Some(day + 10 * H + 30 * M) })
+    let r2 = read_entry_times(tz, input("2026-03-29", "09:00", "", "1:30"), false, now)
+    assert r2 == .Ok(EntryTimes { started_at: day + 9 * H, ended_at: .Some(day + 10 * H + 30 * M) })
+    let r3 = read_entry_times(tz, input("2026-03-29", "", "10:30", "90m"), false, now)
+    assert r3 == .Ok(EntryTimes { started_at: day + 9 * H, ended_at: .Some(day + 10 * H + 30 * M) })
+    // 22:00–01:00 ends the next day.
+    let r4 = read_entry_times(tz, input("2026-03-29", "22:00", "01:00", ""), false, now)
+    assert r4 == .Ok(EntryTimes { started_at: day + 22 * H, ended_at: .Some(MAR_30 + H) })
+    // Duration alone: today ends now; another day starts at 09:00.
+    let r5 = read_entry_times(tz, input("2026-03-30", "", "", "2h"), false, now)
+    assert r5 == .Ok(EntryTimes { started_at: now - 2 * H, ended_at: .Some(now) })
+    let r6 = read_entry_times(tz, input("2026-03-29", "", "", "2h"), false, now)
+    assert r6 == .Ok(EntryTimes { started_at: day + 9 * H, ended_at: .Some(day + 11 * H) })
+    // Start alone only keeps a running entry running.
+    assert read_entry_times(tz, input("2026-03-30", "09:00", "", ""), false, now).is_err()
+    assert read_entry_times(tz, input("2026-03-30", "09:00", "", ""), true, now) == .Ok(EntryTimes { started_at: MAR_30 + 9 * H, ended_at: .None })
+    // Problems.
+    assert read_entry_times(tz, input("", "09:00", "10:00", ""), false, now).is_err()
+    assert read_entry_times(tz, input("2026-03-31", "09:00", "10:00", ""), false, now).is_err()
+    assert read_entry_times(tz, input("1999-03-31", "09:00", "10:00", ""), false, now).is_err()
+    assert read_entry_times(tz, input("2026-03-29", "", "", ""), false, now).is_err()
+}
+
+/// Mostly time-shaped text: digits and separators, sometimes anything.
+priv fn fuzz_text(mut t: std.Tape, n: u64) -> str {
+    if t.pick(3) == 0 { return t.utf8(n) }
+    let alphabet = "0123456789::--.,hm 0123456789"
+    let out: str = ""
+    let len = t.uint_span(0, n)
+    for _ in 0..len {
+        let i = t.uint_span(0, alphabet.len() - 1)
+        std.text.push_byte(mut out, alphabet.byte(i) & 127)
+    }
+    out
+}
+
+test "entry form parsing never traps" {
+    let tz = time.TimeZone.utc()
+    verify.property(seed: 41, trials: 1500) { mut t =>
+        let f = EntryInput { date: fuzz_text(mut t, 14), start: fuzz_text(mut t, 9), end: fuzz_text(mut t, 9), duration: fuzz_text(mut t, 12) }
+        let now = t.int_span(0, 4_000_000_000_000)
+        let running = t.pick(2) == 0
+        let r = read_entry_times(tz, f, running, now)
+        let _ = parse_duration(fuzz_text(mut t, 30))
+        let _ = parse_clock(fuzz_text(mut t, 10))
+        let _ = parse_date_input(fuzz_text(mut t, 12))
+        match r {
+            .Ok(x) => match x.ended_at {
+                .Some(e) => e > x.started_at && e - x.started_at <= MAX_ENTRY_MS
+                .None => running
+            }
+            .Err(_) => true
+        }
+    }
+}
+
+test "week starts on the chosen day" {
+    // 2026-03-29 is a Sunday.
+    let sun = parse_date_input("2026-03-29") ?? fail std.NotFound {}
+    assert format_date(week_start_date(sun, 1)) == "2026-03-23"
+    assert format_date(week_start_date(sun, 0)) == "2026-03-29"
+    assert format_date(week_start_date(sun, 6)) == "2026-03-28"
+}
+
+test "formatting durations, clocks and days" {
+    assert format_duration(0) == "0m"
+    assert format_duration(59_999) == "0m"
+    assert format_duration(45 * M) == "45m"
+    assert format_duration(2 * H + 5 * M) == "2h 05m"
+    assert format_elapsed(H + 2 * M + 3_000) == "1:02:03"
+    assert format_clock(9 * 3600 + 5 * 60) == "09:05"
+    let d = parse_date_input("2026-01-05") ?? fail std.NotFound {}
+    assert format_day(d) == "Mon 5 Jan 2026"
+}
+
+test "DST in Europe/Berlin: manual entries across the change have the real duration" {
+    provide { std.sys.Host } {
+        let tz = time.load_system("Europe/Berlin")?
+        let now = MAR_30 + 12 * H
+        // Spring forward 2026-03-29 02:00 -> 03:00: 01:00–04:00 local is 2 real hours.
+        let r = read_entry_times(tz, input("2026-03-29", "01:00", "04:00", ""), false, now)
+        let .Ok(t) = r else { fail std.NotFound {} }
+        assert (t.ended_at ?? 0) - t.started_at == 2 * H
+        // 02:30 doesn't exist that day.
+        assert read_entry_times(tz, input("2026-03-29", "02:30", "04:00", ""), false, now).is_err()
+        // The day itself is 23 hours long.
+        let day = parse_date_input("2026-03-29") ?? fail std.NotFound {}
+        let (from, to) = day_range(tz, day)
+        assert to - from == 23 * H
+        // Fall back 2026-10-25 03:00 -> 02:00: 01:00–04:00 local is 4 real hours; 02:30 takes the
+        // earlier (summer time) instant.
+        let later = MAR_30 + 250 * 24 * H
+        let r2 = read_entry_times(tz, input("2026-10-25", "01:00", "04:00", ""), false, later)
+        let .Ok(t2) = r2 else { fail std.NotFound {} }
+        assert (t2.ended_at ?? 0) - t2.started_at == 4 * H
+        let oct = parse_date_input("2026-10-25") ?? fail std.NotFound {}
+        let amb = local_to_utc_ms(tz, oct, 2 * 3600 + 30 * 60) ?? 0
+        // 02:30 CEST = 00:30 UTC
+        assert amb == day_start_ms(time.TimeZone.utc(), oct) + 30 * M
+        // Local parts round-trip.
+        let (d, secs) = local_parts(tz, t.started_at)
+        assert format_date(d) == "2026-03-29" && secs == 3600
+    }
+}

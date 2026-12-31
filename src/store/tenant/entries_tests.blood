@@ -1,0 +1,211 @@
+namespace ergane.store.tenant
+
+priv const HOUR: i64 = 3_600_000
+priv const CAP: i64 = 10 * 3_600_000
+
+priv fn hourly(rate: i64) -> ProjectFields {
+    ProjectFields {
+        client_id: .None, category_id: .None, name: "Website", notes: .None, billing: "hourly",
+        currency: "USD", hourly_rate: .Some(rate), fixed_price: .None, rounding_min: 0,
+    }
+}
+
+priv fn fixed() -> ProjectFields {
+    ProjectFields {
+        client_id: .None, category_id: .None, name: "Wallet", notes: .None, billing: "fixed",
+        currency: "EGP", hourly_rate: .None, fixed_price: .Some(150_000), rounding_min: 0,
+    }
+}
+
+/// p1 (hourly 25.00): t1, t2 (own rate 40.00); p2 (fixed): t3.
+priv fn seed() needs { sql.Db } fails { sql.Error } {
+    let _ = ergane.store.migrate_tenant()?
+    create_project("p1", hourly(2500), 0)?
+    create_task("t1", "p1", "Design", .None, 0)?
+    create_task("t2", "p1", "Build", .Some(4000), 0)?
+    create_project("p2", fixed(), 0)?
+    create_task("t3", "p2", "Stitch", .None, 0)?
+}
+
+priv fn running_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM time_entries WHERE ended_at IS NULL AND deleted_at IS NULL".scalar<i64>()?
+}
+
+priv fn entry(id: str) -> EntryRow needs { sql.Db } fails { sql.Error, std.NotFound } {
+    get_entry(id)? ?? fail std.NotFound {}
+}
+
+test "starting B stops A at B's start; exactly one runs; rates are snapshots" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed()?
+        assert start_timer("e1", "t1", 1_000, CAP)? == .Started
+        assert start_timer("e2", "t2", 5_000, CAP)? == .Started
+        assert running_count()? == 1
+        let a = entry("e1")?
+        assert a.ended_at == .Some(5_000) && a.rate == .Some(2500) && a.flagged == 0
+        let b = running_entry()? ?? fail std.NotFound {}
+        assert b.id == "e2" && b.rate == .Some(4000) && b.source == "timer"
+        // Fixed-price entries have no rate.
+        assert start_timer("e3", "t3", 9_000, CAP)? == .Started
+        assert entry("e3")?.rate.is_none()
+        assert running_count()? == 1
+        // Unknown and archived tasks don't start, and leave the running entry alone.
+        assert start_timer("e4", "nope", 10_000, CAP)? == .Missing
+        assert set_task_status("t1", "archived", 10_000)?
+        assert start_timer("e5", "t1", 10_000, CAP)? == .Archived
+        assert set_project_archived("p1", .Some(10_000))?
+        assert start_timer("e6", "t2", 10_000, CAP)? == .Archived
+        assert (running_entry()? ?? fail std.NotFound {}).id == "e3"
+    }
+}
+
+test "stop is idempotent and flags entries over the cap" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed()?
+        assert stop_timer(1_000, CAP)?.is_none()
+        assert start_timer("e1", "t1", 0, CAP)? == .Started
+        let s = stop_timer(HOUR, CAP)? ?? fail std.NotFound {}
+        assert s.id == "e1" && !s.flagged
+        assert stop_timer(2 * HOUR, CAP)?.is_none()
+        assert entry("e1")?.ended_at == .Some(HOUR)
+
+        // Over the cap: flagged on stop, listed until reviewed.
+        assert start_timer("e2", "t1", 2 * HOUR, CAP)? == .Started
+        let s2 = stop_timer(2 * HOUR + CAP + 1, CAP)? ?? fail std.NotFound {}
+        assert s2.flagged
+        assert entry("e2")?.flagged == 1
+        assert flagged_entries()?.len() == 1
+        // Trim sets the end to start + cap and clears the flag.
+        assert review_entry("e2", .Some(CAP), 0)?
+        let e2 = entry("e2")?
+        assert e2.ended_at == .Some(2 * HOUR + CAP) && e2.flagged == 0
+        assert !review_entry("e2", .None, 0)?
+
+        // Starting another task also flags a forgotten timer; "keep" clears the flag only.
+        assert start_timer("e3", "t1", 20 * HOUR, CAP)? == .Started
+        assert start_timer("e4", "t2", 40 * HOUR, CAP)? == .Started
+        assert entry("e3")?.flagged == 1
+        assert review_entry("e3", .None, 0)?
+        let e3 = entry("e3")?
+        assert e3.flagged == 0 && e3.ended_at == .Some(40 * HOUR)
+        // A running entry can't be reviewed.
+        assert !review_entry("e4", .None, 0)?
+    }
+}
+
+test "manual entries, edits clear the flag, delete and undo" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed()?
+        create_entry("m1", EntryFields { task_id: "t1", started_at: 0, ended_at: .Some(HOUR), rate: .Some(2500), note: .Some("call") }, 5)?
+        let m = entry("m1")?
+        assert m.source == "manual" && m.note == .Some("call") && m.project_id == "p1"
+        assert update_entry("m1", EntryFields { task_id: "t3", started_at: 0, ended_at: .Some(2 * HOUR), rate: .None, note: .None }, 6)?
+        let m2 = entry("m1")?
+        assert m2.task_id == "t3" && m2.ended_at == .Some(2 * HOUR) && m2.rate.is_none()
+        assert !update_entry("missing", EntryFields { task_id: "t1", started_at: 0, ended_at: .None, rate: .None, note: .None }, 6)?
+
+        assert delete_entry("m1", 7)?
+        assert get_entry("m1")?.is_none()
+        assert !delete_entry("m1", 8)?
+        assert entries_between(0, 10 * HOUR)?.is_empty()
+        assert restore_entry("m1", 9)?
+        assert entries_between(0, 10 * HOUR)?.len() == 1
+        assert !restore_entry("m1", 9)?
+
+        // A deleted running entry comes back running only if nothing else runs.
+        assert start_timer("r1", "t1", 3 * HOUR, CAP)? == .Started
+        assert delete_entry("r1", 4 * HOUR)?
+        assert running_entry()?.is_none()
+        assert restore_entry("r1", 5 * HOUR)?
+        assert entry("r1")?.ended_at.is_none()
+        assert delete_entry("r1", 6 * HOUR)?
+        assert start_timer("r2", "t2", 7 * HOUR, CAP)? == .Started
+        assert restore_entry("r1", 8 * HOUR)?
+        assert entry("r1")?.ended_at == .Some(6 * HOUR)
+        assert running_count()? == 1
+    }
+}
+
+test "retro rates: future only, all, since; overrides and fixed projects untouched" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed()?
+        let rows: Vec<(str, str, i64)> = [("a", "t1", 0), ("b", "t1", 10 * HOUR), ("c", "t2", 0), ("d", "t3", 0)]
+        for (id, task, at) in rows {
+            assert start_timer(id, task, at, CAP)? == .Started
+            let _ = stop_timer(at + HOUR, CAP)?
+        }
+        // Future only: the project rate changes, entries keep their snapshot.
+        assert update_project("p1", hourly(3000))?
+        assert entry("a")?.rate == .Some(2500) && entry("b")?.rate == .Some(2500)
+        // Since: only entries started at or after the boundary; the override task is skipped.
+        assert apply_project_rate("p1", Retro { since: .Some(5 * HOUR) }, 1)? == 1
+        assert entry("a")?.rate == .Some(2500) && entry("b")?.rate == .Some(3000)
+        assert entry("c")?.rate == .Some(4000)
+        // All.
+        assert apply_project_rate("p1", Retro { since: .None }, 1)? == 2
+        assert entry("a")?.rate == .Some(3000)
+        // Clearing the override, applied to all: the task's entries get the project rate.
+        assert update_task("t2", "Build", .None, .None, 2)?
+        assert apply_task_rate("t2", Retro { since: .None }, 2)? == 1
+        assert entry("c")?.rate == .Some(3000)
+        // Fixed-price projects never get a rate.
+        assert apply_project_rate("p2", Retro { since: .None }, 3)? == 0
+        assert apply_task_rate("t3", Retro { since: .None }, 3)? == 0
+        assert entry("d")?.rate.is_none()
+    }
+}
+
+test "recent and startable tasks, totals per project" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed()?
+        assert recent_tasks(5)?.is_empty()
+        assert startable_tasks()?.len() == 3
+        assert start_timer("a", "t2", 0, CAP)? == .Started
+        assert start_timer("b", "t1", HOUR, CAP)? == .Started
+        assert start_timer("c", "t2", 2 * HOUR, CAP)? == .Started
+        let _ = stop_timer(3 * HOUR, CAP)?
+        let r = recent_tasks(5)?
+        assert r.len() == 2
+        assert (r.get_cloned(0) ?? fail std.NotFound {}).id == "t2"
+        assert set_task_status("t2", "archived", 0)?
+        assert recent_tasks(5)?.len() == 1
+        assert startable_tasks()?.len() == 2
+
+        let spans = project_spans("p1", 0, 10 * HOUR)?
+        let t = ergane.domain.sum_spans(spans, 0, 10 * HOUR)
+        assert t.raw_ms == 3 * HOUR
+        // a: 1h at 40.00, b: 1h at 25.00, c: 1h at 40.00
+        assert t.earnings == .Some(10_500)
+        assert project_entries("p1", 0, 10 * HOUR, 2, 0)?.len() == 2
+        assert project_entries("p1", 0, 10 * HOUR, 2, 2)?.len() == 1
+        assert project_entries("p2", 0, 10 * HOUR, 50, 0)?.is_empty()
+    }
+}
+
+priv fn start_on(path: str, id: str, task: str, at: i64) -> StartResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, trusted: true, busy_ms: ergane.store.TENANT_BUSY_MS) } {
+        start_timer(id, task, at, CAP)?
+    }
+}
+
+test "concurrent starts on two connections to the same file leave one running" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ergane-entries")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.db")?
+        provide { sql.sqlite.Open(path, busy_ms: ergane.store.TENANT_BUSY_MS) } { seed()? }
+        for round in 0..20 {
+            let at = round.to_i64() * HOUR
+            let a = "a$round"
+            let b = "b$round"
+            scope {
+                let x = fork { start_on(path, a, "t1", at)? }
+                let y = fork { start_on(path, b, "t2", at + 1)? }
+                assert x.join() == .Ok(.Started)
+                assert y.join() == .Ok(.Started)
+            }
+            let n = provide { sql.sqlite.Open(path, busy_ms: ergane.store.TENANT_BUSY_MS) } { running_count()? }
+            assert n == 1
+        }
+    }
+}

@@ -78,9 +78,9 @@ pub fn domain_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> ht
         ROUTE_PROJECTS => projects_list(req, nav)?
         ROUTE_PROJECT_NEW => project_new(nav)?
         ROUTE_PROJECT_CREATE => project_create(req, nav, now)?
-        ROUTE_PROJECT => project_show(req, nav)?
+        ROUTE_PROJECT => project_show(req, nav, now)?
         ROUTE_PROJECT_EDIT => project_edit(req, nav)?
-        ROUTE_PROJECT_UPDATE => project_update(req, nav)?
+        ROUTE_PROJECT_UPDATE => project_update(req, nav, now)?
         ROUTE_PROJECT_ARCHIVE => project_archive(req, .Some(now))?
         ROUTE_PROJECT_UNARCHIVE => project_archive(req, .None)?
         ROUTE_TASK_CREATE => task_create(req, nav, now)?
@@ -348,6 +348,7 @@ priv fn project_new(nav: ergane.views.NavUser) -> http.Response needs { sql.Db }
     let view = ergane.views.ProjectFormView {
         id: .None, name: "", notes: "", client_id: .None, category_id: .None, billing: "hourly",
         currency, hourly_rate: "", fixed_price: "", rounding_min: 0, error: .None, overrides_to_clear: 0,
+        rate_before: "",
     }
     project_form_response(200, view, nav)?
 }
@@ -391,6 +392,7 @@ priv fn read_project(f: Vec<(str, str)>, current: Option<ergane.store.tenant.Pro
         hourly_rate: rate_raw.clone(), fixed_price: price_raw.clone(),
         rounding_min: if ergane.domain.is_rounding_choice(rounding) { rounding } else { 0 },
         error: .None, overrides_to_clear: 0,
+        rate_before: match current { .Some(p) => saved_rate(p), .None => "" },
     }
     let name = match ergane.domain.clean_name(name_raw, "project name") {
         .Ok(n) => n
@@ -445,6 +447,12 @@ priv fn project_create(req: http.Request, nav: ergane.views.NavUser, now: i64) -
     see_other("/projects/$id")
 }
 
+/// A project's saved hourly rate as the form spells it ("" when none).
+priv fn saved_rate(p: ergane.store.tenant.Project) -> str {
+    let e = ergane.domain.currency_exponent(p.currency) ?? 2
+    match p.hourly_rate { .Some(r) => ergane.domain.format_money_plain(r, e), .None => "" }
+}
+
 /// The form for an existing project.
 priv fn project_view(p: ergane.store.tenant.Project) -> ergane.views.ProjectFormView {
     let e = ergane.domain.currency_exponent(p.currency) ?? 2
@@ -461,6 +469,7 @@ priv fn project_view(p: ergane.store.tenant.Project) -> ergane.views.ProjectForm
         rounding_min: p.rounding_min,
         error: .None,
         overrides_to_clear: 0,
+        rate_before: saved_rate(p),
     }
 }
 
@@ -470,7 +479,7 @@ priv fn project_edit(req: http.Request, nav: ergane.views.NavUser) -> http.Respo
     project_form_response(200, project_view(p), nav)?
 }
 
-priv fn project_update(req: http.Request, nav: ergane.views.NavUser) -> http.Response needs { sql.Db } fails { sql.Error } {
+priv fn project_update(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let .Some(id) = path_id(req) else { return not_found() }
     let .Some(current) = ergane.store.tenant.get_project(id)? else { return not_found() }
     let f = form_pairs(req)
@@ -478,30 +487,43 @@ priv fn project_update(req: http.Request, nav: ergane.views.NavUser) -> http.Res
         .Ok(v) => v
         .Err(view) => return project_form_response(400, view, nav)?
     }
+    let retro = match read_retro(f, user_time()?.tz) {
+        .Ok(r) => r
+        .Err(e) => return project_form_response(400, fields_view(id, fields, .Some(e), 0, saved_rate(current)), nav)?
+    }
     // Hourly → fixed drops task rate overrides: ask first.
     if fields.billing == "fixed" && field(f, "clear_overrides") != "1" {
         let n = ergane.store.tenant.count_rate_overrides(id)?
         if n > 0 {
-            let e = ergane.domain.currency_exponent(fields.currency) ?? 2
-            let view = ergane.views.ProjectFormView {
-                id: .Some(id.clone()),
-                name: fields.name.clone(),
-                notes: fields.notes.clone() ?? "",
-                client_id: fields.client_id.clone(),
-                category_id: fields.category_id.clone(),
-                billing: "fixed",
-                currency: fields.currency.clone(),
-                hourly_rate: "",
-                fixed_price: ergane.domain.format_money_plain(fields.fixed_price ?? 0, e),
-                rounding_min: fields.rounding_min,
-                error: .None,
-                overrides_to_clear: n,
-            }
-            return project_form_response(409, view, nav)?
+            return project_form_response(409, fields_view(id, fields, .None, n, saved_rate(current)), nav)?
         }
     }
     if !ergane.store.tenant.update_project(id, fields)? { return not_found() }
+    // Existing entries keep their rate unless the user chose to apply the new one.
+    if retro is .Some(r) {
+        let _ = ergane.store.tenant.apply_project_rate(id, r, now)?
+    }
     see_other("/projects/$id")
+}
+
+/// The project form re-shown from validated fields (confirmation or a retro-rate problem).
+priv fn fields_view(id: str, fields: ergane.store.tenant.ProjectFields, error: Option<str>, overrides: i64, rate_before: str) -> ergane.views.ProjectFormView {
+    let e = ergane.domain.currency_exponent(fields.currency) ?? 2
+    ergane.views.ProjectFormView {
+        id: .Some(id.clone()),
+        name: fields.name.clone(),
+        notes: fields.notes.clone() ?? "",
+        client_id: fields.client_id.clone(),
+        category_id: fields.category_id.clone(),
+        billing: fields.billing.clone(),
+        currency: fields.currency.clone(),
+        hourly_rate: match fields.hourly_rate { .Some(r) => ergane.domain.format_money_plain(r, e), .None => "" },
+        fixed_price: match fields.fixed_price { .Some(v) => ergane.domain.format_money_plain(v, e), .None => "" },
+        rounding_min: fields.rounding_min,
+        error: error.clone(),
+        overrides_to_clear: overrides,
+        rate_before: rate_before.clone(),
+    }
 }
 
 priv fn project_archive(req: http.Request, at: Option<i64>) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -511,7 +533,7 @@ priv fn project_archive(req: http.Request, at: Option<i64>) -> http.Response nee
 }
 
 /// The full project page, with `error` shown in the tasks section.
-priv fn project_page_response(status: u16, p: ergane.store.tenant.Project, error: Option<str>, nav: ergane.views.NavUser) -> http.Response needs { sql.Db } fails { sql.Error } {
+priv fn project_page_response(status: u16, p: ergane.store.tenant.Project, error: Option<str>, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
     let client_name: Option<str> = .None
     if p.client_id is .Some(cid) {
         if ergane.store.tenant.get_client(cid)? is .Some(c) { client_name = .Some(c.name.clone()) }
@@ -521,25 +543,26 @@ priv fn project_page_response(status: u16, p: ergane.store.tenant.Project, error
     let tasks = ergane.store.tenant.list_tasks(p.id)?
     let section = ergane.views.tasks_section(p, tasks, error, nav.csrf)
     let view = ergane.views.ProjectView { project: p.clone(), client_name, category }
-    page_response(status, ergane.views.project_page(view, section, nav))
+    let summary = ergane.views.project_summary(project_summary(p, now)?)
+    page_response(status, ergane.views.project_page(view, summary, section, nav))
 }
 
-priv fn project_show(req: http.Request, nav: ergane.views.NavUser) -> http.Response needs { sql.Db } fails { sql.Error } {
+priv fn project_show(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
     let .Some(id) = path_id(req) else { return not_found() }
     let .Some(p) = ergane.store.tenant.get_project(id)? else { return not_found() }
-    project_page_response(200, p, .None, nav)?
+    project_page_response(200, p, .None, nav, now)?
 }
 
 // --- Tasks ------------------------------------------------------------------------------------
 
 /// After a task action: htmx gets the tasks section (problems shown inline, 200 so htmx swaps
 /// it); plain forms get a redirect, or the project page with the problem.
-priv fn tasks_response(req: http.Request, p: ergane.store.tenant.Project, error: Option<str>, nav: ergane.views.NavUser) -> http.Response needs { sql.Db } fails { sql.Error } {
+priv fn tasks_response(req: http.Request, p: ergane.store.tenant.Project, error: Option<str>, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
     if is_htmx(req) {
         let tasks = ergane.store.tenant.list_tasks(p.id)?
         return page_response(200, ergane.views.tasks_section(p, tasks, error, nav.csrf))
     }
-    if error.is_some() { return project_page_response(400, p, error, nav)? }
+    if error.is_some() { return project_page_response(400, p, error, nav, now)? }
     see_other("/projects/${p.id}")
 }
 
@@ -555,20 +578,20 @@ priv fn task_create(req: http.Request, nav: ergane.views.NavUser, now: i64) -> h
     let .Some(pid) = path_id(req) else { return not_found() }
     let .Some(p) = ergane.store.tenant.get_project(pid)? else { return not_found() }
     if p.archived_at.is_some() {
-        return tasks_response(req, p, .Some("This project is archived; restore it to add tasks."), nav)?
+        return tasks_response(req, p, .Some("This project is archived; restore it to add tasks."), nav, now)?
     }
     let f = form_pairs(req)
     let title = match ergane.domain.clean_name(field(f, "title"), "task title") {
         .Ok(t) => t
-        .Err(e) => return tasks_response(req, p, .Some(e), nav)?
+        .Err(e) => return tasks_response(req, p, .Some(e), nav, now)?
     }
     let rate = match read_override(field(f, "rate_override"), p) {
         .Ok(r) => r
-        .Err(e) => return tasks_response(req, p, .Some(e), nav)?
+        .Err(e) => return tasks_response(req, p, .Some(e), nav, now)?
     }
     let .Some(id) = fresh_id() else { return server_error() }
     ergane.store.tenant.create_task(id, pid, title, rate, now)?
-    tasks_response(req, p, .None, nav)?
+    tasks_response(req, p, .None, nav, now)?
 }
 
 /// The task and its project, if both exist.
@@ -580,7 +603,9 @@ priv fn task_and_project(req: http.Request) -> Option<(ergane.store.tenant.Task,
 }
 
 priv fn task_form(t: ergane.store.tenant.Task, p: ergane.store.tenant.Project, title: str, notes: str, rate: str, error: Option<str>) -> ergane.views.TaskFormView {
+    let e = ergane.domain.currency_exponent(p.currency) ?? 2
     ergane.views.TaskFormView {
+        rate_before: match t.rate_override { .Some(r) => ergane.domain.format_money_plain(r, e), .None => "" },
         id: t.id.clone(),
         project_id: p.id.clone(),
         project_name: p.name.clone(),
@@ -601,7 +626,7 @@ priv fn task_edit(req: http.Request, nav: ergane.views.NavUser) -> http.Response
     page_response(200, ergane.views.task_edit_page(view, nav))
 }
 
-priv fn task_update(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+priv fn task_update(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let .Some((t, p)) = task_and_project(req)? else { return not_found() }
     let f = form_pairs(req)
     let title_raw = field(f, "title")
@@ -615,7 +640,17 @@ priv fn task_update(req: http.Request, nav: ergane.views.NavUser, now: i64) -> h
             return page_response(400, ergane.views.task_edit_page(view, nav))
         }
     }
+    let retro = match read_retro(f, user_time()?.tz) {
+        .Ok(r) => r
+        .Err(e) => {
+            let view = task_form(t, p, title_raw, notes_raw, rate_raw, .Some(e))
+            return page_response(400, ergane.views.task_edit_page(view, nav))
+        }
+    }
     if !ergane.store.tenant.update_task(t.id, title, notes, rate, now)? { return not_found() }
+    if retro is .Some(r) {
+        let _ = ergane.store.tenant.apply_task_rate(t.id, r, now)?
+    }
     see_other("/projects/${p.id}")
 }
 
@@ -638,16 +673,16 @@ priv fn check_task_fields(title_raw: str, notes_raw: str, rate_raw: str, p: erga
 priv fn task_status(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
     let .Some((t, p)) = task_and_project(req)? else { return not_found() }
     let status = field(form_pairs(req), "status")
-    if !ergane.domain.is_task_status(status) { return tasks_response(req, p, .Some("Unknown task state."), nav)? }
+    if !ergane.domain.is_task_status(status) { return tasks_response(req, p, .Some("Unknown task state."), nav, now)? }
     if !ergane.store.tenant.set_task_status(t.id, status, now)? { return not_found() }
-    tasks_response(req, p, .None, nav)?
+    tasks_response(req, p, .None, nav, now)?
 }
 
 priv fn task_delete(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
     let .Some((t, p)) = task_and_project(req)? else { return not_found() }
     match ergane.store.tenant.delete_task(t.id, now)? {
         .Missing => not_found()
-        .Deleted | .Archived => tasks_response(req, p, .None, nav)?
+        .Deleted | .Archived => tasks_response(req, p, .None, nav, now)?
     }
 }
 

@@ -114,6 +114,8 @@ pub struct ProjectFormView {
     pub error: Option<str>
     /// When switching to fixed would clear this many task rate overrides, the form asks first.
     pub overrides_to_clear: i64
+    /// The saved hourly rate (edit): typing a different one offers to apply it to old entries.
+    pub rate_before: str
 }
 
 /// Options for the client/category selects: active rows plus the currently linked one even when
@@ -151,6 +153,7 @@ priv fn project_form(f: ProjectFormView, choices: ProjectFormChoices, csrf: str)
         round_opts.push((v.clone(), rounding_label(m), m == f.rounding_min))
     }
     let hourly = f.billing != "fixed"
+    let retro = if f.id.is_some() { retro_fieldset() } else { html.Html.empty() }
     let confirm = if f.overrides_to_clear > 0 {
         let n = f.overrides_to_clear
         let what = if n == 1 { "1 task has its own rate" } else { "$n tasks have their own rate" }
@@ -169,14 +172,15 @@ priv fn project_form(f: ProjectFormView, choices: ProjectFormChoices, csrf: str)
         <label>Name <input name="name" value="${f.name}" maxlength="120" required autocomplete="off"></label>
         <label>Client <select name="client_id">${Options { items: client_opts }}</select></label>
         <label>Category <select name="category_id">${Options { items: cat_opts }}</select></label>
-        <fieldset x-data="projectForm" data-billing="${f.billing}" class="stack">
+        <fieldset x-data="projectForm" data-billing="${f.billing}" data-rate="${f.rate_before}" class="stack">
         <legend>Billing</legend>
         <div class="segmented">
         <label><input type="radio" name="billing" value="hourly" x-on:change="pick" ${html.flag("checked", hourly)}> Hourly</label>
         <label><input type="radio" name="billing" value="fixed" x-on:change="pick" ${html.flag("checked", !hourly)}> Fixed price</label>
         </div>
         <label>Currency <select name="currency">${Options { items: cur_opts }}</select></label>
-        <label x-show="hourly">Hourly rate <input name="hourly_rate" value="${f.hourly_rate}" inputmode="decimal" autocomplete="off" placeholder="25.00"></label>
+        <label x-show="hourly">Hourly rate <input name="hourly_rate" value="${f.hourly_rate}" inputmode="decimal" autocomplete="off" placeholder="25.00" x-on:input="rateInput"></label>
+        $retro
         <label x-show="fixed">Fixed price <input name="fixed_price" value="${f.fixed_price}" inputmode="decimal" autocomplete="off" placeholder="1500.00"></label>
         $confirm
         </fieldset>
@@ -226,8 +230,9 @@ pub fn tasks_section(p: ergane.store.tenant.Project, tasks: Vec<ergane.store.ten
         }
         let edit = html"<a href=\"/tasks/${t.id}/edit\">Edit</a>"
         if t.status == "open" {
+            let start = if p.archived_at.is_none() { start_button(t.id, csrf, "/projects/${p.id}", "▶") } else { html.Html.empty() }
             open.push(html"""
-                <li class="row task">${status_button(t.id, "done", "✓", "Mark done", csrf)}<span class="grow">${t.title} $rate</span>$edit</li>
+                <li class="row task">${status_button(t.id, "done", "✓", "Mark done", csrf)}<span class="grow">${t.title} $rate</span>$start$edit</li>
                 """)
         } else if t.status == "done" {
             done.push(html"""
@@ -298,7 +303,7 @@ priv fn delete_button(task_id: str, csrf: str) -> html.Html {
 }
 
 /// `/projects/{id}`.
-pub fn project_page(v: ProjectView, tasks: html.Html, nav: NavUser) -> html.Html {
+pub fn project_page(v: ProjectView, summary: html.Html, tasks: html.Html, nav: NavUser) -> html.Html {
     let p = v.project
     let csrf = nav.csrf.clone()
     let client = match v.client_name {
@@ -328,7 +333,7 @@ pub fn project_page(v: ProjectView, tasks: html.Html, nav: NavUser) -> html.Html
         $archived_note
         <p class="meta">$client $cat<span>$money</span><span>$rounding</span></p>
         $notes
-        <section class="card summary"><p class="muted">Hours and earnings show up here once you track time.</p></section>
+        $summary
         $tasks
         <div class="actions">$archive</div>
         </main>
@@ -338,6 +343,8 @@ pub fn project_page(v: ProjectView, tasks: html.Html, nav: NavUser) -> html.Html
 
 /// The task edit form's values.
 pub struct TaskFormView {
+    /// The saved rate override: typing a different one offers to apply it to old entries.
+    pub rate_before: str
     pub id: str
     pub project_id: str
     pub project_name: str
@@ -354,8 +361,11 @@ pub struct TaskFormView {
 pub fn task_edit_page(f: TaskFormView, nav: NavUser) -> html.Html {
     let rate = if f.allow_rate {
         html"""
+            <div x-data="rateChange" data-rate="${f.rate_before}" class="stack">
             <label>Own hourly rate (${f.currency}, blank = project rate)
-            <input name="rate_override" value="${f.rate_override}" inputmode="decimal" autocomplete="off"></label>
+            <input name="rate_override" value="${f.rate_override}" inputmode="decimal" autocomplete="off" x-on:input="rateInput"></label>
+            ${retro_fieldset()}
+            </div>
             """
     } else {
         html.Html.empty()

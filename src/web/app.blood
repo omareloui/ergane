@@ -61,6 +61,7 @@ pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, http.Client
         b.add(.Post, "/settings/account/delete", ROUTE_ACCOUNT_DELETE)?
         b.add(.Get, "/avatar", ROUTE_AVATAR)?
         domain_routes(mut b)?
+        tracking_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -393,10 +394,13 @@ priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>, now: i
         .None => ("", "", "UTC")
     }
     let avatar: Option<str> = if ergane.store.tenant.has_avatar()? { .Some(AVATAR_PATH) } else { .None }
-    let nav = ergane.views.NavUser { name: name.clone(), avatar_url: avatar, csrf: user.csrf.clone() }
+    // `/track` shows the running timer itself; `/timer/bar` is the bar alone.
+    let bar = req.route_id != ROUTE_TRACK
+    let timer: Option<ergane.views.TimerBarView> = if bar { running_bar(now)? } else { .None }
+    let nav = ergane.views.NavUser { name: name.clone(), avatar_url: avatar, csrf: user.csrf.clone(), timer, bar }
     if is_domain_route(req.route_id) { return domain_page(req, nav, now)? }
+    if is_tracking_route(req.route_id) { return tracking_page(req, nav, now)? }
     match req.route_id {
-        ROUTE_TRACK => http.Response.html(200, ergane.views.track(move nav))
         ROUTE_ACCOUNT | ROUTE_ACCOUNT_DELETE => {
             let status: u16 = if error.is_some() { 400 } else { 200 }
             let view = ergane.views.AccountView { email, name, tz, error: error.clone() }

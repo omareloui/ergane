@@ -1,0 +1,350 @@
+namespace ergane.web
+
+// Route-level tests for the timer, entries and retro rates. Helpers (`sign_in`, `post_as`,
+// `htmx_post`, `new_project`, …) live in `app_tests.blood` and `domain_tests.blood`.
+
+/// 2026-03-30T00:00:00Z: the test clock starts at the epoch, which the entry form refuses.
+priv const DAY0_S: i64 = 1_774_828_800
+priv const HOUR_MS: i64 = 3_600_000
+
+priv fn to_day0() needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.seconds(DAY0_S + 9 * 3600))
+}
+
+priv fn advance_min(m: i64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.seconds(m * 60))
+}
+
+priv fn entry_ids(page: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let marker = "id=\"entry-"
+    let from: u64 = 0
+    loop {
+        let .Some(at) = (try page.find_from(marker, from)).ok() else { break }
+        let start = at + marker.len()
+        if start + 32 > page.len() { break }
+        let id = page[start..start + 32].clone()
+        if ergane.store.valid_id(id) { out.push(id) }
+        from = start
+    }
+    out
+}
+
+priv fn tenant_running() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM time_entries WHERE ended_at IS NULL AND deleted_at IS NULL".scalar<i64>()?
+}
+
+/// An hourly project (25 USD, 15-min rounding) with tasks Design and Build; returns
+/// (project, design, build).
+priv fn website(s: str, csrf: str) -> (str, str, str) needs { http.App } fails { std.NotFound } {
+    let p = new_project(s, csrf, "name=Website&client_id=&category_id=&billing=hourly&currency=USD&hourly_rate=25&fixed_price=&rounding_min=15&notes=")?
+    assert post_as("/projects/$p/tasks", s, csrf, "title=Design&rate_override=").status == 303
+    let design = first_task_id(s, p)?
+    assert post_as("/projects/$p/tasks", s, csrf, "title=Build&rate_override=").status == 303
+    let page = body_text(get_as("/projects/$p", s))
+    let all: Vec<str> = []
+    let from: u64 = 0
+    loop {
+        let .Some(at) = (try page.find_from("/tasks/", from)).ok() else { break }
+        let start = at + "/tasks/".len()
+        if start + 32 > page.len() { break }
+        let id = page[start..start + 32].clone()
+        if ergane.store.valid_id(id) && id != design && !all.contains(id) { all.push(id) }
+        from = start
+    }
+    let build = all.get_cloned(0) ?? fail std.NotFound {}
+    (p, design, build)
+}
+
+test "track a day: start, switch, stop, manual entry, totals" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (p, design, build) = website(s, csrf)?
+
+        // Empty state.
+        let t0 = body_text(get_as("/track", s))
+        assert t0.contains("Nothing tracked today")
+        assert t0.contains("Website · Design")
+
+        // Start Design (htmx): an empty answer that tells the bar to refresh.
+        let r = htmx_post("/tasks/$design/start", s, csrf, "back=/projects/$p")
+        assert r.status == 200
+        assert r.header("HX-Trigger") == .Some("timer-changed")
+        let bar = body_text(get_as("/timer/bar", s))
+        assert bar.contains("Design") && bar.contains("x-data=\"timer\"") && bar.contains("/timer/stop")
+        // Every other page carries the bar.
+        assert body_text(get_as("/projects", s)).contains("id=\"timer-bar\"")
+
+        // Switch to Build an hour later (plain form: back where we came from).
+        advance_min(60)
+        let r2 = post_as("/tasks/$build/start", s, csrf, "back=/projects/$p")
+        assert r2.status == 303 && location(r2) == "/projects/$p"
+        let track = body_text(get_as("/track", s))
+        assert track.contains("big-clock")
+        assert entry_ids(track).len() == 2
+
+        // Stop after 30 min; stopping again is a no-op.
+        advance_min(30)
+        let st = htmx_post("/timer/stop", s, csrf, "")
+        assert st.status == 200 && st.header("HX-Trigger") == .Some("timer-changed")
+        assert htmx_post("/timer/stop", s, csrf, "").status == 200
+        assert !body_text(get_as("/timer/bar", s)).contains("x-data=\"timer\"")
+
+        // A manual entry the day before: 1h30m on Design.
+        let m = post_as("/entries/new", s, csrf, "task_id=$design&date=2026-03-29&start=14:00&end=15:30&duration=&note=call")
+        assert m.status == 303
+        assert location(m) == "/projects/$p/entries?from=2026-03-29&to=2026-03-29"
+        // A manual one today goes back to /track; overlapping is allowed and marked.
+        let m2 = post_as("/entries/new", s, csrf, "task_id=$build&date=2026-03-30&start=09:30&end=09:45&duration=&note=")
+        assert m2.status == 303 && location(m2) == "/track"
+
+        let today = body_text(get_as("/track", s))
+        assert today.contains("Today <strong>1h 45m</strong>")
+        assert today.contains("overlaps")
+        // Project totals: 60 + 30 + 90 + 15 raw = 3h 15m; billable rounds each entry up to 15 min.
+        let pp = body_text(get_as("/projects/$p", s))
+        assert pp.contains("Tracked <strong>3h 15m</strong>")
+        assert pp.contains("81.25 USD")
+        let entries = body_text(get_as("/projects/$p/entries", s))
+        assert entries.contains("Tracked <strong>3h 15m</strong>")
+        assert entry_ids(entries).len() == 4
+        let day = body_text(get_as("/projects/$p/entries?from=2026-03-29&to=2026-03-29", s))
+        assert entry_ids(day).len() == 1 && day.contains("call")
+    }
+}
+
+test "starting a task while another runs leaves exactly one running" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, build) = website(s, csrf)?
+        let bodies: Vec<str> = ["task_id=$design", "task_id=$build", "task_id=$design", "task_id=$build"]
+        for body in bodies {
+            assert htmx_post("/timer/start", s, csrf, body).status == 200
+            advance_min(5)
+        }
+        let track = body_text(get_as("/track", s))
+        assert entry_ids(track).len() == 4
+        assert track.split("badge live").len() == 2
+        // Unknown and malformed task ids.
+        assert htmx_post("/timer/start", s, csrf, "task_id=0123456789abcdef0123456789abcdef").status == 404
+        assert htmx_post("/timer/start", s, csrf, "task_id=../x").status == 404
+        assert htmx_post("/tasks/nope/start", s, csrf, "").status == 404
+    }
+}
+
+test "a forgotten timer warns, is flagged on stop, and can be trimmed or kept" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (p, design, _) = website(s, csrf)?
+        // Shortest cap the settings allow: 30 min.
+        assert post_as("/settings", s, csrf, "tz=UTC&week_start=1&pomo_work_min=25&pomo_short_break_min=5&pomo_long_break_min=15&pomo_cycles_before_long=4&max_timer_min=30").status == 303
+
+        assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
+        advance_min(29)
+        assert !body_text(get_as("/timer/bar", s)).contains("forgot to stop")
+        advance_min(2 * 60)
+        assert body_text(get_as("/timer/bar", s)).contains("forgot to stop")
+
+        let st = htmx_post("/timer/stop", s, csrf, "")
+        assert st.status == 200 && st.header("HX-Redirect") == .Some("/track#review")
+        let track = body_text(get_as("/track", s))
+        assert track.contains("Forgot to stop?") && track.contains("Trim to 30m")
+        // The review form's entry.
+        let review_id = id_after(track, "action=\"/entries/")?
+        assert post_as("/entries/$review_id/review", s, csrf, "action=trim").status == 303
+        let after = body_text(get_as("/track", s))
+        assert !after.contains("Forgot to stop?")
+        assert body_text(get_as("/projects/$p", s)).contains("Tracked <strong>30m</strong>")
+        // Reviewed entries can't be reviewed again; unknown actions are refused.
+        assert post_as("/entries/$review_id/review", s, csrf, "action=keep").status == 404
+        assert post_as("/entries/$review_id/review", s, csrf, "action=shred").status == 400
+
+        // Keep: the full time stays, the flag goes.
+        assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
+        advance_min(45)
+        assert post_as("/timer/stop", s, csrf, "").status == 303
+        let t2 = body_text(get_as("/track", s))
+        let id2 = id_after(t2, "action=\"/entries/")?
+        assert post_as("/entries/$id2/review", s, csrf, "action=keep").status == 303
+        assert !body_text(get_as("/track", s)).contains("Forgot to stop?")
+        assert body_text(get_as("/projects/$p", s)).contains("Tracked <strong>1h 15m</strong>")
+    }
+}
+
+test "edit an entry, delete it with undo" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (p, design, build) = website(s, csrf)?
+        assert post_as("/entries/new", s, csrf, "task_id=$design&date=2026-03-30&start=08:00&end=09:00&duration=&note=").status == 303
+        let id = (entry_ids(body_text(get_as("/track", s))).get_cloned(0)) ?? fail std.NotFound {}
+
+        let form = body_text(get_as("/entries/$id/edit", s))
+        assert form.contains("value=\"08:00\"") && form.contains("value=\"09:00\"") && form.contains("value=\"25.00\"")
+        // Move it to Build, 30 min longer, own rate 50.
+        let u = post_as("/entries/$id/edit", s, csrf, "task_id=$build&date=2026-03-30&start=07:30&end=09:00&duration=&rate=50&note=moved")
+        assert u.status == 303
+        let pp = body_text(get_as("/projects/$p", s))
+        assert pp.contains("Tracked <strong>1h 30m</strong>") && pp.contains("75.00 USD")
+        // Bad input re-shows the form.
+        let bad = post_as("/entries/$id/edit", s, csrf, "task_id=$build&date=2026-03-30&start=10:00&end=&duration=&rate=&note=")
+        assert bad.status == 400 && body_text(bad).contains("end time or a duration")
+        let bad_rate = post_as("/entries/$id/edit", s, csrf, "task_id=$build&date=2026-03-30&start=08:00&end=09:00&duration=&rate=lots&note=")
+        assert bad_rate.status == 400
+
+        // Delete (htmx): the undo toast, and the lists refresh.
+        let d = delete_as("/entries/$id", s, csrf)
+        assert d.status == 200 && d.header("HX-Trigger") == .Some("timer-changed")
+        assert body_text(d).contains("/entries/$id/restore")
+        assert entry_ids(body_text(get_as("/track", s))).is_empty()
+        assert get_as("/entries/$id/edit", s).status == 404
+        assert delete_as("/entries/$id", s, csrf).status == 404
+        assert htmx_post("/entries/$id/restore", s, csrf, "").status == 200
+        assert entry_ids(body_text(get_as("/track", s))).len() == 1
+        assert htmx_post("/entries/$id/restore", s, csrf, "").status == 404
+        // No-JS delete.
+        assert post_as("/entries/$id/delete", s, csrf, "").status == 303
+        assert entry_ids(body_text(get_as("/track", s))).is_empty()
+    }
+}
+
+test "entry form validation" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, _) = website(s, csrf)?
+        assert body_text(get_as("/entries/new?task=$design", s)).contains("selected>Website · Design")
+        let cases: Vec<(str, str)> = [
+            ("task_id=&date=2026-03-30&start=08:00&end=09:00&duration=", "Pick a task"),
+            ("task_id=$design&date=&start=08:00&end=09:00&duration=", "Pick a date"),
+            ("task_id=$design&date=2026-03-30&start=8&end=09:00&duration=", "start time"),
+            ("task_id=$design&date=2026-03-30&start=08:00&end=&duration=lots", "duration"),
+            ("task_id=$design&date=2026-03-30&start=&end=&duration=", "duration"),
+            ("task_id=$design&date=2026-03-31&start=08:00&end=09:00&duration=", "future"),
+            ("task_id=$design&date=2026-03-20&start=08:00&end=&duration=200h", "duration"),
+        ]
+        for (body, says) in cases {
+            let r = post_as("/entries/new", s, csrf, "$body&note=")
+            assert r.status == 400
+            assert body_text(r).contains(says)
+        }
+        // An unknown task id is a 404.
+        assert post_as("/entries/new", s, csrf, "task_id=0123456789abcdef0123456789abcdef&date=2026-03-30&start=08:00&end=09:00&duration=&note=").status == 404
+    }
+}
+
+test "retro rate changes: future only, all, since" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (p, design, _) = website(s, csrf)?
+        assert post_as("/entries/new", s, csrf, "task_id=$design&date=2026-03-20&start=08:00&end=09:00&duration=&note=").status == 303
+        assert post_as("/entries/new", s, csrf, "task_id=$design&date=2026-03-28&start=08:00&end=09:00&duration=&note=").status == 303
+        let edit = "name=Website&client_id=&category_id=&billing=hourly&currency=USD&fixed_price=&rounding_min=15&notes="
+        // The edit form offers the choice.
+        assert body_text(get_as("/projects/$p/edit", s)).contains("name=\"apply\"")
+        // Future only (the default): 2 × 25.
+        assert post_as("/projects/$p/edit", s, csrf, "$edit&hourly_rate=30&apply=future").status == 303
+        assert body_text(get_as("/projects/$p", s)).contains("50.00 USD")
+        // Since 2026-03-25: 25 + 30.
+        assert post_as("/projects/$p/edit", s, csrf, "$edit&hourly_rate=30&apply=since&since_date=2026-03-25").status == 303
+        assert body_text(get_as("/projects/$p", s)).contains("55.00 USD")
+        // All: 2 × 40.
+        assert post_as("/projects/$p/edit", s, csrf, "$edit&hourly_rate=40&apply=all").status == 303
+        assert body_text(get_as("/projects/$p", s)).contains("80.00 USD")
+        // "Since" needs a date.
+        let bad = post_as("/projects/$p/edit", s, csrf, "$edit&hourly_rate=40&apply=since&since_date=")
+        assert bad.status == 400 && body_text(bad).contains("Pick the date")
+        // A task override applied to all of its entries.
+        assert post_as("/tasks/$design/edit", s, csrf, "title=Design&notes=&rate_override=10&apply=all").status == 303
+        assert body_text(get_as("/projects/$p", s)).contains("20.00 USD")
+        // Clearing it, applied to all: back to the project rate.
+        assert post_as("/tasks/$design/edit", s, csrf, "title=Design&notes=&rate_override=&apply=all").status == 303
+        assert body_text(get_as("/projects/$p", s)).contains("80.00 USD")
+    }
+}
+
+test "fixed-price projects: entries have no rate, the page shows the effective rate" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let p = new_project(s, csrf, "name=Wallet&client_id=&category_id=&billing=fixed&currency=EGP&hourly_rate=&fixed_price=1500&rounding_min=0&notes=")?
+        assert post_as("/projects/$p/tasks", s, csrf, "title=Stitch&rate_override=").status == 303
+        let t = first_task_id(s, p)?
+        assert body_text(get_as("/projects/$p", s)).contains("Effective rate <strong>—</strong>")
+        assert post_as("/entries/new", s, csrf, "task_id=$t&date=2026-03-29&start=08:00&end=11:00&duration=&note=").status == 303
+        let page = body_text(get_as("/projects/$p", s))
+        assert page.contains("1,500.00 EGP") && page.contains("500.00 EGP/h")
+        let id = (entry_ids(body_text(get_as("/projects/$p/entries", s))).get_cloned(0)) ?? fail std.NotFound {}
+        // No rate field for a fixed-price entry.
+        assert !body_text(get_as("/entries/$id/edit", s)).contains("name=\"rate\"")
+    }
+}
+
+test "user B can't start, stop, edit, delete or move entries onto user A's tasks" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let a = sign_in("sub-a", "a@x.com")?
+        let ca = csrf_of(a)?
+        let (pa, design_a, _) = website(a, ca)?
+        assert htmx_post("/tasks/$design_a/start", a, ca, "").status == 200
+        let ea = (entry_ids(body_text(get_as("/track", a))).get_cloned(0)) ?? fail std.NotFound {}
+
+        let b = sign_in("sub-b", "b@x.com")?
+        let cb = csrf_of(b)?
+        let (_, design_b, _) = website(b, cb)?
+        assert post_as("/entries/new", b, cb, "task_id=$design_b&date=2026-03-30&start=07:00&end=08:00&duration=&note=").status == 303
+        let eb = (entry_ids(body_text(get_as("/track", b))).get_cloned(0)) ?? fail std.NotFound {}
+
+        assert htmx_post("/tasks/$design_a/start", b, cb, "").status == 404
+        assert htmx_post("/timer/start", b, cb, "task_id=$design_a").status == 404
+        assert get_as("/entries/$ea/edit", b).status == 404
+        assert post_as("/entries/$ea/edit", b, cb, "task_id=$design_b&date=2026-03-30&start=07:00&end=08:00&duration=&note=").status == 404
+        assert delete_as("/entries/$ea", b, cb).status == 404
+        assert post_as("/entries/$ea/delete", b, cb, "").status == 404
+        assert htmx_post("/entries/$ea/restore", b, cb, "").status == 404
+        assert post_as("/entries/$ea/review", b, cb, "action=keep").status == 404
+        assert get_as("/projects/$pa/entries", b).status == 404
+        // Moving B's own entry onto A's task, or creating one there.
+        assert post_as("/entries/$eb/edit", b, cb, "task_id=$design_a&date=2026-03-30&start=07:00&end=08:00&duration=&note=").status == 404
+        assert post_as("/entries/new", b, cb, "task_id=$design_a&date=2026-03-30&start=07:00&end=08:00&duration=&note=").status == 404
+        // B stopping their (nonexistent) timer leaves A's running.
+        assert htmx_post("/timer/stop", b, cb, "").status == 200
+        assert body_text(get_as("/timer/bar", a)).contains("x-data=\"timer\"")
+        assert !body_text(get_as("/track", b)).contains("big-clock")
+    }
+}
+
+test "tracking routes need a session and CSRF" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        assert http.call(.Get, "/track").status == 302
+        assert http.call(.Get, "/timer/bar", "HX-Request: true").status == 401
+        let s = sign_in("sub-a", "a@x.com")?
+        let _ = csrf_of(s)?
+        assert post_as("/timer/stop", s, "wrong", "").status == 403
+        let r = http.call(.Post, "/timer/stop", "Cookie: $SESSION_COOKIE=$s\r\nContent-Type: application/x-www-form-urlencoded", "")
+        assert r.status == 403
+        assert get_as("/entries/xyz/edit", s).status == 404
+        assert get_as("/projects/xyz/entries", s).status == 404
+    }
+}

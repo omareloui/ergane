@@ -1,0 +1,437 @@
+namespace ergane.views
+
+// Time tracking: the running-timer bar (every signed-in page), /track, entry lists, the entry
+// form, a project's entries, and the undo toast. The timer counts on the client from
+// `started_at` (Alpine `timer` in static/app.js), corrected by the server clock it was sent.
+
+/// The running entry as the bar shows it.
+pub struct TimerBarView {
+    pub task_id: str
+    pub task_title: str
+    pub project_id: str
+    pub project_name: str
+    pub started_at: i64
+    /// Server clock when the page was rendered (the client computes its skew from it).
+    pub now: i64
+    pub cap_ms: i64
+}
+
+priv fn timer_label(t: TimerBarView) -> str {
+    let ms = t.now - t.started_at
+    if ergane.domain.over_cap(t.started_at, t.now, t.cap_ms) {
+        "Running ${ms / ergane.domain.MS_PER_HOUR}h — forgot to stop?"
+    } else {
+        ergane.domain.format_elapsed(ms)
+    }
+}
+
+/// The ticking part: elapsed time, warning past the cap.
+priv fn timer_clock(t: TimerBarView, class: str) -> html.Html {
+    let over = ergane.domain.over_cap(t.started_at, t.now, t.cap_ms)
+    let warn = if over { " warn" } else { "" }
+    html"""
+        <span class="$class$warn" x-data="timer" data-started="${t.started_at}" data-now="${t.now}" data-cap="${t.cap_ms}" x-bind:class="cls" x-text="label" role="timer">${timer_label(t)}</span>
+        """
+}
+
+priv fn stop_form(csrf: str, class: str) -> html.Html {
+    html"""
+        <form method="post" action="/timer/stop" hx-post="/timer/stop" hx-swap="none" class="inline">
+        ${csrf_input(csrf)}<button type="submit" class="$class">Stop</button>
+        </form>
+        """
+}
+
+/// `#timer-bar`: the running entry with a stop button, or an empty slot. Re-fetched from
+/// `/timer/bar` whenever a response says `timer-changed`.
+pub fn timer_bar(t: Option<TimerBarView>, csrf: str) -> html.Html {
+    let inner = match t {
+        .Some(r) => html"""
+            <div class="timer-bar">
+            <a class="grow" href="/projects/${r.project_id}"><strong>${r.task_title}</strong> <small class="muted">${r.project_name}</small></a>
+            ${timer_clock(r, "elapsed")}
+            ${stop_form(csrf, "primary")}
+            </div>
+            """
+        .None => html.Html.empty()
+    }
+    html"""
+        <div id="timer-bar" hx-get="/timer/bar" hx-trigger="timer-changed from:body" hx-swap="outerHTML">$inner</div>
+        """
+}
+
+/// A start button for a task. `back` is where plain (no-JS) forms return to.
+pub fn start_button(task_id: str, csrf: str, back: str, label: str) -> html.Html {
+    html"""
+        <form method="post" action="/tasks/$task_id/start" hx-post="/tasks/$task_id/start" hx-swap="none" class="inline">
+        ${csrf_input(csrf)}<input type="hidden" name="back" value="$back">
+        <button type="submit" class="icon start" title="Start timer" aria-label="Start timer">$label</button>
+        </form>
+        """
+}
+
+// --- Entries ----------------------------------------------------------------------------------
+
+/// An entry as lists show it (times already in the user's zone).
+pub struct EntryItem {
+    pub id: str
+    pub task_title: str
+    pub project_id: str
+    pub project_name: str
+    /// `Mon 5 Jan 2026`
+    pub day: str
+    pub start: str
+    /// `None` while running.
+    pub end: Option<str>
+    pub duration: str
+    pub earnings: Option<str>
+    pub note: Option<str>
+    pub overlaps: bool
+    pub flagged: bool
+}
+
+priv fn entry_meta(e: EntryItem) -> html.Html {
+    let end = match e.end {
+        .Some(x) => x.clone()
+        .None => "now"
+    }
+    let note = match e.note {
+        .Some(n) => html"<span class=\"note\">$n</span>"
+        .None => html.Html.empty()
+    }
+    let money = match e.earnings {
+        .Some(m) => html"<span>$m</span>"
+        .None => html.Html.empty()
+    }
+    let overlap = if e.overlaps { html"<span class=\"badge\" title=\"This entry overlaps another one\">overlaps</span>" } else { html.Html.empty() }
+    let flag = if e.flagged { html"<span class=\"badge\">needs review</span>" } else { html.Html.empty() }
+    let running = if e.end.is_none() { html"<span class=\"badge live\">running</span>" } else { html.Html.empty() }
+    html"<span class=\"meta\"><span>${e.start}–$end</span>$money$running$overlap$flag$note</span>"
+}
+
+/// One entry row with edit and delete (delete answers with the undo toast).
+pub fn entry_row(e: EntryItem, csrf: str, show_project: bool) -> html.Html {
+    let project = if show_project {
+        html" <a class=\"muted\" href=\"/projects/${e.project_id}\">${e.project_name}</a>"
+    } else {
+        html.Html.empty()
+    }
+    html"""
+        <li class="row entry" id="entry-${e.id}">
+        <div class="grow"><strong>${e.task_title}</strong>$project
+        ${entry_meta(e)}</div>
+        <span class="dur">${e.duration}</span>
+        <a href="/entries/${e.id}/edit" class="button quiet">Edit</a>
+        <form method="post" action="/entries/${e.id}/delete" hx-delete="/entries/${e.id}" hx-target="#toast" hx-swap="innerHTML" class="inline">
+        ${csrf_input(csrf)}<button type="submit" class="quiet">Delete</button>
+        </form>
+        </li>
+        """
+}
+
+/// The toast after a delete, with undo.
+pub fn deleted_toast(id: str, csrf: str) -> html.Html {
+    html"""
+        <div class="toast" role="status" x-data="toast">
+        <span>Entry deleted.</span>
+        <form method="post" action="/entries/$id/restore" hx-post="/entries/$id/restore" hx-target="#toast" hx-swap="innerHTML" class="inline">
+        ${csrf_input(csrf)}<button type="submit">Undo</button>
+        </form>
+        </div>
+        """
+}
+
+/// Entries forgotten past the cap, with keep / trim / set end.
+priv fn flagged_section(items: Vec<EntryItem>, cap_label: str, csrf: str) -> html.Html {
+    if items.is_empty() { return html.Html.empty() }
+    let rows: Vec<html.Html> = []
+    for e in items {
+        let end = e.end.clone() ?? ""
+        rows.push(html"""
+            <li class="row">
+            <div class="grow"><strong>${e.task_title}</strong> <small class="muted">${e.project_name}</small>
+            <span class="meta"><span>${e.day}</span><span>${e.start}–$end</span><span>${e.duration}</span></span></div>
+            <div class="actions">
+            ${review_button(e.id, "keep", "Keep", csrf)}
+            ${review_button(e.id, "trim", "Trim to $cap_label", csrf)}
+            <a class="button" href="/entries/${e.id}/edit">Set end</a>
+            </div>
+            </li>
+            """)
+    }
+    html"""
+        <section class="card flagged" id="review">
+        <h2>Forgot to stop?</h2>
+        <p class="muted">These timers ran longer than $cap_label. Keep the time, trim it, or set the real end.</p>
+        <ul class="list">$rows</ul>
+        </section>
+        """
+}
+
+priv fn review_button(id: str, action: str, label: str, csrf: str) -> html.Html {
+    html"""
+        <form method="post" action="/entries/$id/review" class="inline">
+        ${csrf_input(csrf)}<input type="hidden" name="action" value="$action">
+        <button type="submit">$label</button>
+        </form>
+        """
+}
+
+// --- /track -----------------------------------------------------------------------------------
+
+/// A task offered for a quick start.
+pub struct TaskPick {
+    pub id: str
+    pub title: str
+    pub project_name: str
+}
+
+/// What `/track` shows.
+pub struct TrackView {
+    pub running: Option<TimerBarView>
+    pub running_task_id: Option<str>
+    pub flagged: Vec<EntryItem>
+    pub recent: Vec<TaskPick>
+    pub tasks: Vec<TaskPick>
+    pub today: Vec<EntryItem>
+    pub today_total: str
+    pub week_total: str
+    /// `YYYY-MM-DD` in the user's zone, for the add-entry link.
+    pub today_date: str
+    pub cap_label: str
+}
+
+/// `/track`: the running timer (large), review, quick start, today's entries and totals. The
+/// `#track` section re-renders itself on `timer-changed`.
+pub fn track_page(v: TrackView, nav: NavUser) -> html.Html {
+    let csrf = nav.csrf.clone()
+    let running = match v.running {
+        .Some(r) => html"""
+            <section class="card running">
+            <p class="muted">Running</p>
+            <p class="task"><strong>${r.task_title}</strong> <a class="muted" href="/projects/${r.project_id}">${r.project_name}</a></p>
+            ${timer_clock(r, "big-clock")}
+            ${stop_form(csrf, "primary wide")}
+            </section>
+            """
+        .None => html.Html.empty()
+    }
+    let recent: Vec<html.Html> = []
+    for t in v.recent {
+        if v.running_task_id == .Some(t.id.clone()) { continue }
+        recent.push(html"""
+            <li class="row">${start_button(t.id, csrf, "/track", "▶")}<span class="grow">${t.title} <small class="muted">${t.project_name}</small></span></li>
+            """)
+    }
+    let recent_block = if recent.is_empty() {
+        html.Html.empty()
+    } else {
+        html"<h2>Recent</h2><ul class=\"list\">$recent</ul>"
+    }
+    let start_any = if v.tasks.is_empty() {
+        html"<p class=\"empty\">No open tasks yet. Add tasks to a <a href=\"/projects\">project</a> to track time on them.</p>"
+    } else {
+        let opts: Vec<(str, str, bool)> = []
+        for t in v.tasks {
+            opts.push((t.id.clone(), "${t.project_name} · ${t.title}", false))
+        }
+        html"""
+            <form method="post" action="/timer/start" hx-post="/timer/start" hx-swap="none" class="start-any">
+            ${csrf_input(csrf)}
+            <select name="task_id" aria-label="Task">${Options { items: opts }}</select>
+            <button type="submit" class="primary">Start</button>
+            </form>
+            """
+    }
+    let rows: Vec<html.Html> = []
+    for e in v.today {
+        rows.push(entry_row(e, csrf, true))
+    }
+    let today = if rows.is_empty() {
+        html"<p class=\"empty\">Nothing tracked today.</p>"
+    } else {
+        html"<ul class=\"list\">$rows</ul>"
+    }
+    let body = html"""
+        <main>
+        <div id="track" hx-get="/track" hx-select="#track" hx-target="this" hx-swap="outerHTML" hx-trigger="timer-changed from:body">
+        ${flagged_section(v.flagged, v.cap_label, csrf)}
+        $running
+        $start_any
+        $recent_block
+        <div class="head"><h2>Today</h2><a class="button" href="/entries/new?date=${v.today_date}">Add entry</a></div>
+        <p class="totals"><span>Today <strong>${v.today_total}</strong></span><span>This week <strong>${v.week_total}</strong></span></p>
+        $today
+        </div>
+        </main>
+        """
+    page("Track", body, .Some(nav.clone()))
+}
+
+// --- Entry form -------------------------------------------------------------------------------
+
+/// The manual entry form's values, as typed (re-shown on errors).
+pub struct EntryFormView {
+    /// `None` when adding.
+    pub id: Option<str>
+    pub tasks: Vec<(str, str, bool)>
+    pub date: str
+    pub start: str
+    pub end: str
+    pub duration: str
+    pub note: str
+    /// Hourly entries only (edit): blank = the task's current rate.
+    pub rate: Option<str>
+    pub currency: str
+    pub running: bool
+    pub error: Option<str>
+}
+
+/// `/entries/new` and `/entries/{id}/edit`.
+pub fn entry_form_page(f: EntryFormView, nav: NavUser) -> html.Html {
+    let (title, action, button) = match f.id {
+        .Some(id) => ("Edit entry", "/entries/$id/edit", "Save")
+        .None => ("Add entry", "/entries/new", "Add entry")
+    }
+    let rate = match f.rate {
+        .Some(r) => html"""
+            <label>Rate (${f.currency}/h, blank = the task's current rate)
+            <input name="rate" value="$r" inputmode="decimal" autocomplete="off"></label>
+            """
+        .None => html.Html.empty()
+    }
+    let end_hint = if f.running { "End (blank keeps it running)" } else { "End" }
+    let body = html"""
+        <main>
+        <p><a href="/track">← Track</a></p>
+        <h1>$title</h1>
+        <form method="post" action="$action" class="card stack">
+        ${csrf_input(nav.csrf)}
+        ${error_box(f.error)}
+        <label>Task <select name="task_id" required>${Options { items: f.tasks.clone() }}</select></label>
+        <label>Date <input type="date" name="date" value="${f.date}" required></label>
+        <div class="pair">
+        <label>Start <input type="time" name="start" value="${f.start}"></label>
+        <label>$end_hint <input type="time" name="end" value="${f.end}"></label>
+        </div>
+        <label>Or duration <input name="duration" value="${f.duration}" placeholder="1:30, 90m or 1.5h" autocomplete="off"></label>
+        <p class="muted small">An end before the start is the next day. A duration alone ends now
+        (today) or starts at 09:00 (other days). Overlapping entries are allowed.</p>
+        $rate
+        <label>Note <textarea name="note" rows="2" maxlength="4000">${f.note}</textarea></label>
+        <button type="submit" class="primary">$button</button>
+        </form>
+        </main>
+        """
+    page(title, body, .Some(nav.clone()))
+}
+
+// --- Project entries --------------------------------------------------------------------------
+
+/// What `/projects/{id}/entries` shows.
+pub struct ProjectEntriesView {
+    pub project_id: str
+    pub project_name: str
+    pub from: str
+    pub to: str
+    pub items: Vec<EntryItem>
+    pub total: str
+    pub billable: str
+    pub earnings: Option<str>
+    pub page: i64
+    pub has_next: bool
+    /// The page's own URL (re-fetched on `timer-changed`).
+    pub self_url: str
+}
+
+priv fn page_link(v: ProjectEntriesView, page: i64) -> str {
+    "/projects/${v.project_id}/entries?from=${v.from}&to=${v.to}&page=$page"
+}
+
+/// A project's entries in a date range, grouped by day, with totals and paging.
+pub fn project_entries_page(v: ProjectEntriesView, nav: NavUser) -> html.Html {
+    let csrf = nav.csrf.clone()
+    let rows: Vec<html.Html> = []
+    let day: str = ""
+    for e in v.items {
+        if e.day != day {
+            day = e.day.clone()
+            rows.push(html"<li class=\"day\">$day</li>")
+        }
+        rows.push(entry_row(e, csrf, false))
+    }
+    let list = if rows.is_empty() {
+        html"<p class=\"empty\">No entries in this range.</p>"
+    } else {
+        html"<ul class=\"list\">$rows</ul>"
+    }
+    let earnings = match v.earnings {
+        .Some(m) => html"<span>Earned <strong>$m</strong></span>"
+        .None => html.Html.empty()
+    }
+    let prev = if v.page > 1 { html"<a class=\"button\" href=\"${page_link(v, v.page - 1)}\">← Newer</a>" } else { html.Html.empty() }
+    let next = if v.has_next { html"<a class=\"button\" href=\"${page_link(v, v.page + 1)}\">Older →</a>" } else { html.Html.empty() }
+    let body = html"""
+        <main>
+        <p><a href="/projects/${v.project_id}">← ${v.project_name}</a></p>
+        <div class="head"><h1>Entries</h1><a class="button" href="/entries/new">Add entry</a></div>
+        <form method="get" action="/projects/${v.project_id}/entries" class="filters">
+        <label>From <input type="date" name="from" value="${v.from}"></label>
+        <label>To <input type="date" name="to" value="${v.to}"></label>
+        <button type="submit">Show</button>
+        </form>
+        <div id="entries" hx-get="${v.self_url}" hx-select="#entries" hx-target="this" hx-swap="outerHTML" hx-trigger="timer-changed from:body">
+        <p class="totals"><span>Tracked <strong>${v.total}</strong></span><span>Billable <strong>${v.billable}</strong></span>$earnings</p>
+        $list
+        <div class="actions">$prev$next</div>
+        </div>
+        </main>
+        """
+    page("Entries · ${v.project_name}", body, .Some(nav.clone()))
+}
+
+// --- Project summary --------------------------------------------------------------------------
+
+/// The totals card on a project page (all time).
+pub struct ProjectSummary {
+    pub total: str
+    pub billable: str
+    /// Hourly: what the entries earned. Fixed: the price.
+    pub earnings: Option<str>
+    /// Fixed: price / billable hours (`—` at 0 h).
+    pub effective_rate: Option<str>
+    pub entries_url: str
+}
+
+pub fn project_summary(s: ProjectSummary) -> html.Html {
+    let earnings = match s.earnings {
+        .Some(m) => html"<span>Earnings <strong>$m</strong></span>"
+        .None => html.Html.empty()
+    }
+    let rate = match s.effective_rate {
+        .Some(r) => html"<span>Effective rate <strong>$r</strong></span>"
+        .None => html.Html.empty()
+    }
+    html"""
+        <section class="card summary">
+        <p class="totals"><span>Tracked <strong>${s.total}</strong></span><span>Billable <strong>${s.billable}</strong></span>$earnings$rate</p>
+        <p><a href="${s.entries_url}">All entries →</a></p>
+        </section>
+        """
+}
+
+// --- Retro rate choice ------------------------------------------------------------------------
+
+/// Shown when a rate field changes (Alpine `rateChange`/`projectForm`): which existing entries
+/// get the new rate. Hidden without JS, where "future only" applies.
+pub fn retro_fieldset() -> html.Html {
+    html"""
+        <fieldset class="stack retro" x-show="rateChanged" x-cloak>
+        <legend>Apply the new rate to</legend>
+        <label class="check"><input type="radio" name="apply" value="future" checked> New entries only</label>
+        <label class="check"><input type="radio" name="apply" value="all"> All entries, past ones too</label>
+        <label class="check"><input type="radio" name="apply" value="since"> Entries since
+        <input type="date" name="since_date" class="narrow" aria-label="Since date"></label>
+        </fieldset>
+        """
+}
