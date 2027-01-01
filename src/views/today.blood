@@ -303,7 +303,7 @@ priv fn hero_slot(v: TodayView, csrf: str) -> html.Html {
         }
     }
     html"""
-        <div id="hero" class="col gap-2 mb-4" hx-get="/today" hx-select="#hero" hx-select-oob="#side" hx-trigger="timer-changed from:body" hx-swap="outerHTML transition:true">
+        <div id="hero" class="col gap-2 mb-4" hx-get="/today" hx-select="#hero" hx-select-oob="#side" hx-trigger="timer-changed from:body" hx-swap="outerHTML transition:true" hx-disinherit="*">
         $inner
         <button type="button" class="btn" data-sheet="start-sheet">${icon("play")}Quick start</button>
         </div>
@@ -335,7 +335,7 @@ priv fn side(v: TodayView, csrf: str) -> html.Html {
     let heading = if v.is_today { "Today's entries" } else { "Entries" }
     let trigger = if v.is_today { "plan-changed from:body" } else { "plan-changed from:body, timer-changed from:body" }
     html"""
-        <div id="side" hx-get="/today?day=${v.day}" hx-select="#side" hx-trigger="$trigger" hx-swap="outerHTML transition:true">
+        <div id="side" hx-get="/today?day=${v.day}" hx-select="#side" hx-trigger="$trigger" hx-swap="outerHTML transition:true" hx-disinherit="*">
         $unplanned_block
         <details class="card" id="entries"><summary>$heading · <span class="tnum">${v.entries_total}</span></summary>$list</details>
         </div>

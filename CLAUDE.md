@@ -218,6 +218,8 @@ Tests are `*_tests.blood` beside the code.
   `html.Buffer`; names from `icon_names()`, unknown → empty. Icon-only buttons need `aria-label`.
 - Numbers: `.tnum`; LED digits `.led` (Doto subset: digits and `: . , % h m s + − —` only).
 - Entry rows go in `entry_list` (carries `hx-target="#toast"` for every row's delete).
+- htmx inherits `hx-select`: a region that re-fetches itself with `hx-select` (`#report`,
+  `#entries`, `#hero`, `#side`) carries `hx-disinherit="*"`, else its rows' deletes lose the toast.
 - Previews: `scripts/blood test --tag spike src/web/payload_tests.blood` writes seeded pages to
   `target/preview/` and prints fragment sizes (see `.plans/notes/phase-9-foundations.md`).
 

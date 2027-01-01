@@ -674,7 +674,7 @@ pub fn project_entries_page(v: ProjectEntriesView, nav: NavUser) -> html.Html {
         <label class="field"><span>To</span><input type="date" name="to" value="${v.to}"></label>
         <button type="submit" class="btn span-all">Show</button>
         </form>
-        <div id="entries" hx-get="${v.self_url}" hx-select="#entries" hx-target="this" hx-swap="outerHTML transition:true" hx-trigger="timer-changed from:body">
+        <div id="entries" hx-get="${v.self_url}" hx-select="#entries" hx-target="this" hx-swap="outerHTML transition:true" hx-trigger="timer-changed from:body" hx-disinherit="*">
         <p class="row wrap gap-2 mb-2"><span class="chip">Tracked <strong>${v.total}</strong></span><span class="chip">Billable <strong>${v.billable}</strong></span>$earnings</p>
         <div class="col gap-3">$list</div>
         <div class="row gap-2 jc-sb mt-4">$prev$next</div>

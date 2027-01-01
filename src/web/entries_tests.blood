@@ -227,7 +227,13 @@ test "entries: the starter starts a task by title, reusing an open one, and show
         let (website, _, _) = website(s, csrf)?
         let idle = body_text(get_as("/entries", s))
         assert idle.contains("id=\"starter\"") && idle.contains("placeholder=\"What are you working on?\"")
-        assert idle.contains("hx-trigger=\"timer-changed from:body\"")
+        // Self-refreshing regions don't pass their hx-select on to row deletes (the undo toast
+        // would come back empty).
+        assert idle.contains("hx-select=\"#report\" hx-target=\"this\" hx-swap=\"outerHTML transition:true\" hx-trigger=\"timer-changed from:body\" hx-disinherit=\"*\"")
+        assert body_text(get_as("/projects/$website/entries", s)).contains("hx-trigger=\"timer-changed from:body\" hx-disinherit=\"*\"")
+        let today = body_text(get_as("/today", s))
+        assert today.contains("hx-select=\"#side\" hx-trigger=\"plan-changed from:body\" hx-swap=\"outerHTML transition:true\" hx-disinherit=\"*\"")
+        assert today.contains("hx-select-oob=\"#side\" hx-trigger=\"timer-changed from:body\" hx-swap=\"outerHTML transition:true\" hx-disinherit=\"*\"")
         // An open task of that title (any case) is reused.
         assert htmx_post("/timer/start", s, csrf, "title=design&project_id=$website").status == 200
         let running = body_text(get_as("/entries", s))
