@@ -123,3 +123,11 @@ test "topbar titles carry a stable view-transition name" {
     let out = topbar("Projects", html.Html.empty()).into_str()
     assert out.contains("<h1 class=\"vt-title\">Projects</h1>")
 }
+
+test "brand_mark references the logo symbol in the sprite" {
+    assert brand_mark().into_str().contains("/static/icons/sprite.svg#logo")
+    provide { std.sys.Host } {
+        let sprite = std.sys.Fs.read_text("static/icons/sprite.svg")?
+        assert sprite.contains("<symbol id=\"logo\"")
+    }
+}

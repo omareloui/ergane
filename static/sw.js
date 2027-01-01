@@ -33,6 +33,8 @@ const PRECACHE = [
   "/static/vendor/doto-1.000-subset.woff2",
   "/static/icons/sprite.svg",
   "/static/icons/icon.svg",
+  "/static/icons/favicon.svg",
+  "/favicon.ico",
   "/static/icons/icon-192.png",
   "/static/icons/icon-512.png",
   "/static/icons/maskable-512.png",

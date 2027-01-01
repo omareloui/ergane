@@ -397,3 +397,14 @@ test "the service worker is stamped with the commit; the manifest is installable
         }
     }
 }
+
+test "the favicon is served from the root" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        std.sys.Fs.make_dir_all("/srv/static/icons")?
+        std.sys.write_text("/srv/static/icons/favicon.ico", "ico")?
+        let f = http.call(.Get, "/favicon.ico")
+        assert f.status == 200
+        assert body_text(f) == "ico"
+    }
+}

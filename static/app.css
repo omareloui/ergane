@@ -139,6 +139,7 @@
   }
   .app.public { padding-bottom: var(--s-6); display: block; }
   .brand { display: grid; place-items: center; width: 40px; height: 40px; border-radius: var(--r-md); background: var(--accent); color: var(--accent-fg) !important; font: 800 var(--t-lg); text-decoration: none; }
+  .brand .mark { width: 62%; height: 62%; fill: currentColor; }
   .avatar { border-radius: 50%; object-fit: cover; }
 
   .topbar {
@@ -306,9 +307,16 @@
   .prose ul { padding-left: var(--s-5); }
   .prose li + li { margin-top: var(--s-2); }
 
-  /* Google sign-in button: light theme per Google's branding guidelines. */
-  .gsi { display: inline-flex; align-items: center; gap: 0.75rem; padding: 0 0.75rem; height: 40px; border: 1px solid #747775; border-radius: 4px; background: #fff; color: #1f1f1f !important; font: 500 14px/20px Roboto, Arial, sans-serif; text-decoration: none; }
-  .gsi:hover { background: #f8f8f8; }
+  /* Google sign-in button: Google's pill shape, dark theme on dark pages and light theme on light
+     ones (the only colours the branding guidelines allow). */
+  .gsi { display: inline-flex; align-items: center; gap: 0.75rem; padding: 0 1rem 0 0.75rem; height: 40px; border: 1px solid #8e918f; border-radius: var(--r-pill); background: #131314; color: #e3e3e3 !important; font: 500 14px/20px Roboto, Arial, sans-serif; text-decoration: none; }
+  .gsi:hover { background: #1f1f20; }
+  :root[data-theme="light"] .gsi { border-color: #747775; background: #fff; color: #1f1f1f !important; }
+  :root[data-theme="light"] .gsi:hover { background: #f8f8f8; }
+  @media (prefers-color-scheme: light) {
+    :root[data-theme="system"] .gsi { border-color: #747775; background: #fff; color: #1f1f1f !important; }
+    :root[data-theme="system"] .gsi:hover { background: #f8f8f8; }
+  }
 }
 
 @layer utilities {

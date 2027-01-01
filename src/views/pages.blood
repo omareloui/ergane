@@ -21,7 +21,7 @@ pub fn landing(sign_in_enabled: bool) -> html.Html {
     let body = html"""
         <main class="col ai-c tc gap-5 pt-6">
         <div class="card glow hero col ai-c gap-4 w-full mt-6">
-        <span class="brand size-12 t-xl">E</span>
+        <span class="brand size-12 t-xl">${brand_mark()}</span>
         <h1 class="t-2xl fw-7">Ergane</h1>
         <p class="fg-2">Time tracking for freelance work: projects, tasks and time entries, with
         hourly or fixed-price earnings.</p>

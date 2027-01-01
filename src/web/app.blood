@@ -16,6 +16,7 @@ const ROUTE_ACCOUNT_DELETE: u32 = 10
 const ROUTE_AVATAR: u32 = 11
 const ROUTE_SW: u32 = 80
 const ROUTE_MANIFEST: u32 = 81
+const ROUTE_FAVICON: u32 = 82
 
 /// What the app needs from config at request time.
 pub struct AppState {
@@ -75,6 +76,7 @@ pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, http.Client
         b.add(.Get, "/avatar", ROUTE_AVATAR)?
         b.add(.Get, "/sw.js", ROUTE_SW)?
         b.add(.Get, "/manifest.webmanifest", ROUTE_MANIFEST)?
+        b.add(.Get, "/favicon.ico", ROUTE_FAVICON)?
         domain_routes(mut b)?
         tracking_routes(mut b)?
         session_routes(mut b)?
@@ -94,6 +96,7 @@ pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, http.Client
             ROUTE_STATIC => static_file(state.static_dir, req)
             ROUTE_SW => service_worker(state.static_dir, state.commit, req)
             ROUTE_MANIFEST => manifest()
+            ROUTE_FAVICON => favicon(state.static_dir, req)
             ROUTE_OFFLINE => offline_shell()
             ROUTE_PRIVACY => http.Response.html(200, ergane.views.privacy(state.contact_email))
             ROUTE_TERMS => http.Response.html(200, ergane.views.terms(state.contact_email))

@@ -40,7 +40,7 @@ pub fn offline_page() -> html.Html {
     let body = html"""
         <main class="offline" x-data="offline" x-cloak>
         <header class="topbar">
-        <span class="brand">E</span>
+        <span class="brand">${brand_mark()}</span>
         <h1 class="vt-title">Ergane</h1>
         <span class="chip" x-bind:class="netClass" x-text="netLabel">Offline</span>
         </header>

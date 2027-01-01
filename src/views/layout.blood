@@ -63,7 +63,8 @@ pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
         <title>$title · Ergane</title>
         <link rel="stylesheet" href="/static/app.css">
         <link rel="manifest" href="/manifest.webmanifest">
-        <link rel="icon" href="/static/icons/icon.svg" type="image/svg+xml">
+        <link rel="icon" href="/favicon.ico" sizes="32x32">
+        <link rel="icon" href="/static/icons/favicon.svg" type="image/svg+xml">
         <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
         ${theme_color(theme)}
         <meta name="apple-mobile-web-app-capable" content="yes">
@@ -153,7 +154,7 @@ priv fn rail(u: NavUser) -> html.Html {
     }
     html"""
         <nav class="rail" aria-label="Main">
-        <a href="/today" class="brand mb-3" title="Ergane" aria-label="Ergane, today">E</a>
+        <a href="/today" class="brand mb-3" title="Ergane" aria-label="Ergane, today">${brand_mark()}</a>
         ${rail_link("/today", "Today", "today", s, "today")}
         ${rail_link("/dashboard", "Dashboard", "chart", s, "dashboard")}
         ${rail_link("/entries", "Entries", "clock", s, "entries")}
@@ -227,6 +228,19 @@ pub fn legal_links() -> html.Html {
 }
 
 // --- Icons ------------------------------------------------------------------------------------
+
+/// The Ergane mark (sprite `#logo`), filled with the text color: the `.brand` tile makes it
+/// the accent foreground. Decorative; the tile or the heading beside it names the app.
+pub fn brand_mark() -> html.Html {
+    let buf = html.Buffer.new()
+    buf.element_with("svg", { t =>
+        t.attr("class", "mark")
+        t.attr("aria-hidden", "true")
+    }) { s =>
+        s.element("use", [("href", "/static/icons/sprite.svg#logo")], "")
+    }
+    buf.finish()
+}
 
 /// Names in `static/icons/sprite.svg` (the set in .plans/10-design-system.md).
 pub fn icon_names() -> Vec<str> {

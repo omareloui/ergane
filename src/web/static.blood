@@ -45,3 +45,13 @@ pub fn manifest() -> http.Response {
         .with_content_type("application/manifest+json")
         .with_header("Cache-Control", "no-cache")
 }
+
+/// `GET /favicon.ico`: browsers and crawlers ask the root for it whatever the page links.
+pub fn favicon(root: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let options = http.FileOptions {
+        index: .None,
+        cache_control: .Some(REVALIDATE),
+        redirect_trailing_slash: false,
+    }
+    http.serve_file(std.path.OsPath.from_str(root), "/icons/favicon.ico", req, options)
+}
