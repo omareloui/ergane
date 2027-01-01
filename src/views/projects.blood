@@ -75,7 +75,8 @@ priv fn project_card(p: ergane.store.tenant.ProjectListItem, st: Option<ProjectC
         """
 }
 
-/// `/projects`: project cards grouped by client, with category/client/archived filters;
+/// `/projects`: project cards grouped by client, with category/client/archived filters that swap
+/// `#report` on change (htmx; the Filter button is the no-JS fallback, see `range_seg`);
 /// archived projects in a collapsed group at the end.
 pub fn projects_page(v: ProjectsView, nav: NavUser) -> html.Html {
     let filter = v.filter
@@ -134,16 +135,19 @@ pub fn projects_page(v: ProjectsView, nav: NavUser) -> html.Html {
     let title = if filter.archived { "Archived projects" } else { "Projects" }
     let body = html"""
         <main>
+        <div id="report">
         ${topbar(title, sheet_button("/projects/new", "Project", "btn primary"))}
-        <form method="get" action="/projects" class="g-2 md:g-3 gap-2 ai-c mb-4">
+        <form method="get" action="/projects" class="g-2 md:g-3 gap-2 ai-c mb-4"
+          hx-get="/projects" hx-trigger="change" hx-target="#report" hx-select="#report" hx-swap="outerHTML transition:true" hx-push-url="true">
         <select name="category" aria-label="Category">${Options { items: cat_opts }}</select>
         <select name="client" aria-label="Client">${Options { items: client_opts }}</select>
         <label class="row gap-2"><input type="checkbox" name="archived" value="1" ${html.flag("checked", filter.archived)}> Archived</label>
-        <button type="submit" class="btn">Filter</button>
+        <button type="submit" class="btn" data-nojs>Filter</button>
         </form>
         $empty
         <div class="grid md:g-2 gap-3" data-stagger>$cards</div>
         $archived_block
+        </div>
         </main>
         """
     page(title, body, .Some(nav.clone()))
