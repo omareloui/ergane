@@ -21,6 +21,10 @@ default:
 run *args:
     {{ blood }} run {{ args }}
 
+# `run`, restarted whenever src/ (or package.*, .env) changes
+watch *args:
+    {{ blood }} watch {{ args }}
+
 check:
     {{ blood }} check
 
