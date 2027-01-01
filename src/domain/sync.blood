@@ -15,7 +15,8 @@ pub const MAX_SYNC_OPS: u64 = 500
 /// Earliest time an op may carry (2000-01-01): anything before is a broken device clock.
 pub const MIN_SYNC_MS: i64 = 946_684_800_000
 
-/// An op as the device sends it. Every field is present (null when unused).
+/// An op as the device sends it. Every field is present (null when unused). The plan fields
+/// (Phase 14) default to null: devices still running the older script don't send them.
 @derive(std.Json, Eq, Show)
 pub struct RawOp {
     pub op_id: str
@@ -27,6 +28,16 @@ pub struct RawOp {
     pub ended_at: Option<i64>
     pub note: Option<str>
     pub source: Option<str>
+    pub item_id: Option<str> = .None
+    pub day: Option<str> = .None
+    /// The device's position (a hint: the server derives its own).
+    pub position: Option<i64> = .None
+    pub after_id: Option<str> = .None
+    pub estimate_min: Option<i64> = .None
+    pub done: Option<bool> = .None
+    /// `plan_carry`: the new item ids, one per carried task, and those tasks, in order.
+    pub item_ids: Option<Vec<str>> = .None
+    pub task_ids: Option<Vec<str>> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -49,6 +60,26 @@ pub enum OpKind {
     UpdateEntry
     /// Delete an entry (last write wins).
     DeleteEntry
+    /// Plan `task_id` on `day` as item `item_id` (a task planned already moves instead).
+    PlanAdd
+    /// Move item `item_id` right after `after_id` (empty = to the top).
+    PlanMove
+    /// Set (or clear) item `item_id`'s estimate for its day.
+    PlanEstimate
+    /// Check item `item_id` off (`done`) or back on; its task follows.
+    PlanCheck
+    /// Remove item `item_id` (a tombstone).
+    PlanRemove
+    /// Add the day before's undone items to `day` (`carry`: new item id + task, in order).
+    PlanCarry
+}
+
+/// Whether an op kind is a plan op (vs a timer/entry op).
+pub fn is_plan_kind(k: OpKind) -> bool {
+    match k {
+        .PlanAdd | .PlanMove | .PlanEstimate | .PlanCheck | .PlanRemove | .PlanCarry => true
+        _ => false
+    }
 }
 
 pub fn parse_op_kind(s: str) -> Option<OpKind> {
@@ -57,6 +88,12 @@ pub fn parse_op_kind(s: str) -> Option<OpKind> {
     if s == "create_entry" { return .Some(.CreateEntry) }
     if s == "update_entry" { return .Some(.UpdateEntry) }
     if s == "delete_entry" { return .Some(.DeleteEntry) }
+    if s == "plan_add" { return .Some(.PlanAdd) }
+    if s == "plan_move" { return .Some(.PlanMove) }
+    if s == "plan_estimate" { return .Some(.PlanEstimate) }
+    if s == "plan_check" { return .Some(.PlanCheck) }
+    if s == "plan_remove" { return .Some(.PlanRemove) }
+    if s == "plan_carry" { return .Some(.PlanCarry) }
     .None
 }
 
@@ -76,6 +113,18 @@ pub struct SyncOp {
     pub note: Option<str>
     /// `timer`, `manual`, `pomodoro` or `countdown`.
     pub source: str
+    /// Plan ops: the item (empty for `PlanCarry`).
+    pub item_id: str = ""
+    /// `PlanAdd`/`PlanCarry`: the local day, `YYYY-MM-DD`, near today.
+    pub day: str = ""
+    /// `PlanMove` (and optionally `PlanAdd`): the item to go after; empty = top (move) / end (add).
+    pub after_id: str = ""
+    /// `PlanAdd`/`PlanEstimate`: minutes, clamped to 1..=1440; `None` = none / cleared.
+    pub estimate_min: Option<i64> = .None
+    /// `PlanCheck`: checked off (true) or back on.
+    pub done: bool = false
+    /// `PlanCarry`: (new item id, task id) pairs, in order.
+    pub carry: Vec<(str, str)> = []
 }
 
 /// One op of a batch after checking.
@@ -126,6 +175,7 @@ pub fn check_op(r: RawOp, now: i64) -> Checked {
     if id.is_empty() { return bad("", "bad op id") }
     let .Some(kind) = parse_op_kind(r.kind) else { return bad(id, "unknown kind") }
     if !time_ok(r.client_ts, now) { return bad(id, "bad client time") }
+    if is_plan_kind(kind) { return check_plan_op(r, id, kind, now) }
     let entry_id = r.entry_id.clone() ?? ""
     let needs_entry = kind != .Stop
     if (needs_entry || !entry_id.is_empty()) && !is_hex_id(entry_id) { return bad(id, "bad entry id") }
@@ -175,6 +225,71 @@ pub fn check_op(r: RawOp, now: i64) -> Checked {
             .Good(SyncOp { op_id: id, kind, client_ts: r.client_ts, entry_id, task_id, started_at: s, ended_at: r.ended_at, note, source })
         }
         .DeleteEntry => .Good(SyncOp { op_id: id, kind, client_ts: r.client_ts, entry_id, task_id: "", started_at: 0, ended_at: .None, note: .None, source: "" })
+        _ => bad(id, "unknown kind")
+    }
+}
+
+/// An optional id field: empty when missing, `None` when present but not an id.
+priv fn opt_id(v: Option<str>) -> Option<str> {
+    let s = v ?? return .Some("")
+    if is_hex_id(s) { .Some(s.clone()) } else { .None }
+}
+
+/// A plan day: a date within `PLAN_DAY_WINDOW` (+1 for zones ahead of UTC) of `now`'s UTC date.
+priv fn sync_day(v: Option<str>, now: i64) -> Option<str> {
+    let raw = v ?? return .None
+    let today = local_date(time.TimeZone.utc(), now)
+    let d = parse_date_input(raw) ?? return .None
+    let diff = std.time.days_from_civil(d) - std.time.days_from_civil(today)
+    if diff < -(PLAN_DAY_WINDOW + 1) || diff > PLAN_DAY_WINDOW + 1 { return .None }
+    .Some(format_date(d))
+}
+
+/// Checks a plan op (`id` and the client time are already checked).
+priv fn check_plan_op(r: RawOp, id: str, kind: OpKind, now: i64) -> Checked {
+    let base = SyncOp {
+        op_id: id.clone(), kind, client_ts: r.client_ts, entry_id: "", task_id: "", started_at: 0,
+        ended_at: .None, note: .None, source: "",
+    }
+    let estimate: Option<i64> = match r.estimate_min {
+        .Some(m) => {
+            if m < 1 { return bad(id, "bad estimate") }
+            .Some(clamp_estimate(m))
+        }
+        .None => .None
+    }
+    if kind == .PlanCarry {
+        let day = sync_day(r.day, now) ?? return bad(id, "bad day")
+        let items = r.item_ids.clone() ?? return bad(id, "no items")
+        let tasks = r.task_ids.clone() ?? return bad(id, "no items")
+        if items.len() != tasks.len() || items.len().to_i64() > MAX_PLAN_ITEMS { return bad(id, "bad items") }
+        let pairs: Vec<(str, str)> = []
+        for i in 0..items.len() {
+            let item = items.get_cloned(i) ?? ""
+            let task = tasks.get_cloned(i) ?? ""
+            if !is_hex_id(item) { return bad(id, "bad item id") }
+            if !is_hex_id(task) { return bad(id, "bad task id") }
+            pairs.push((item, task))
+        }
+        return .Good(SyncOp { day, carry: pairs, ..base })
+    }
+    let item = r.item_id.clone() ?? ""
+    if !is_hex_id(item) { return bad(id, "bad item id") }
+    let after = opt_id(r.after_id) ?? return bad(id, "bad after id")
+    match kind {
+        .PlanAdd => {
+            let day = sync_day(r.day, now) ?? return bad(id, "bad day")
+            let task = r.task_id.clone() ?? ""
+            if !is_hex_id(task) { return bad(id, "bad task id") }
+            .Good(SyncOp { task_id: task, item_id: item, day, after_id: after, estimate_min: estimate, ..base })
+        }
+        .PlanMove => .Good(SyncOp { item_id: item, after_id: after, ..base })
+        .PlanEstimate => .Good(SyncOp { item_id: item, estimate_min: estimate, ..base })
+        .PlanCheck => {
+            let done = r.done ?? return bad(id, "no done")
+            .Good(SyncOp { item_id: item, done, ..base })
+        }
+        _ => .Good(SyncOp { item_id: item, ..base })
     }
 }
 

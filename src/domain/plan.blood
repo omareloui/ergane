@@ -2,7 +2,7 @@ namespace ergane.domain
 
 // Estimates and the day plan: input rules (estimates, the working day) and the pure layout that
 // turns a day's ordered plan, the time tracked that day and `now` into timeline blocks. The same
-// math runs offline in Phase 14 (`static/offline-core.js`); both run
+// math runs offline (`ErganeCore.layout` in `static/offline-core.js`); both run
 // `tests/fixtures/plan_vectors.json`. Times are unix ms; arithmetic saturates, never traps.
 
 /// Longest estimate, minutes (a day).

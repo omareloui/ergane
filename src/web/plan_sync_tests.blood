@@ -1,0 +1,276 @@
+namespace ergane.web
+
+// Offline day plan (Phase 14): the `plan_*` sync ops end to end through `App.Ergane`. Helpers
+// come from offline_tests (J, sync_ok, snapshot_of), plan_tests (PLAN_DAY0, seed_plan) and the
+// other route tests.
+
+priv const PS_I1: str = "a1000000000000000000000000000001"
+priv const PS_I2: str = "a1000000000000000000000000000002"
+priv const PS_I3: str = "a1000000000000000000000000000003"
+priv const PS_C1: str = "c1000000000000000000000000000001"
+priv const PS_C2: str = "c1000000000000000000000000000002"
+
+/// A fresh op id for op number `n`.
+priv fn ps_op(n: i64) -> str {
+    "b000000000000000000000000${100000 + n}f"
+}
+
+/// Plan item ids on `day` in the snapshot, in order.
+priv fn ps_day(d: OfflineData, day: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in d.plan {
+        if i.day == day { out.push(i.id.clone()) }
+    }
+    out
+}
+
+priv fn ps_item(d: OfflineData, id: str) -> Option<ergane.store.tenant.OfflinePlanItem> {
+    for i in d.plan {
+        if i.id == id { return .Some(i.clone()) }
+    }
+    .None
+}
+
+priv fn ps_task_status(d: OfflineData, id: str) -> str {
+    for t in d.tasks {
+        if t.id == id { return t.status.clone() }
+    }
+    ""
+}
+
+priv fn ps_task_id(d: OfflineData, title: str) -> str {
+    for t in d.tasks {
+        if t.title == title { return t.id.clone() }
+    }
+    ""
+}
+
+priv fn ps_reason(r: SyncReply, i: u64) -> str {
+    match r.results.get_cloned(i) {
+        .Some(x) => x.reason.clone()
+        .None => ""
+    }
+}
+
+/// Website (Design, Build) plus a third task, Ship; returns (project, design, build, ship).
+priv fn ps_setup(s: str, csrf: str) -> (str, str, str, str) needs { http.App } fails { std.NotFound } {
+    let (p, design, build) = website(s, csrf)?
+    assert post_as("/projects/$p/tasks", s, csrf, "title=Ship&rate_override=").status == 303
+    let ship = ps_task_id(snapshot_of(s)?, "Ship")
+    assert ship.len() == 32
+    (p, design, build, ship)
+}
+
+test "offline plan ops: add, move, estimate, check, remove, carry; a replay changes nothing" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, build, ship) = ps_setup(s, csrf)?
+        let d0 = snapshot_of(s)?
+        assert d0.plan.is_empty()
+        assert d0.settings.day_start_min == 480 && d0.settings.day_end_min == 1320 && d0.settings.carry_dismissed_day.is_none()
+        assert ps_task_status(d0, design) == "open"
+        let acct = d0.account.clone()
+        let t = ergane.store.now_ms()
+        let day: str = PLAN_DAY0
+        let ops: Vec<J> = [
+            J { op: ps_op(1), kind: "plan_add", ts: t, task: .Some(design.clone()), item: .Some(PS_I1), day: .Some(day.clone()), est: .Some(45) },
+            J { op: ps_op(2), kind: "plan_add", ts: t + 1, task: .Some(build.clone()), item: .Some(PS_I2), day: .Some(day.clone()) },
+            J { op: ps_op(3), kind: "plan_add", ts: t + 2, task: .Some(ship.clone()), item: .Some(PS_I3), day: .Some(day.clone()) },
+            J { op: ps_op(4), kind: "plan_move", ts: t + 3, item: .Some(PS_I3) },
+            J { op: ps_op(5), kind: "plan_estimate", ts: t + 4, item: .Some(PS_I2), est: .Some(60) },
+            J { op: ps_op(6), kind: "plan_check", ts: t + 5, item: .Some(PS_I1), done: .Some(true) },
+            J { op: ps_op(7), kind: "plan_remove", ts: t + 6, item: .Some(PS_I2) },
+        ]
+        let r = sync_ok(s, csrf, acct, ops)?
+        assert statuses(r) == ["applied", "applied", "applied", "applied", "applied", "applied", "applied"]
+        assert ps_day(r.data, day) == [PS_I3, PS_I1]
+        let i1 = ps_item(r.data, PS_I1) ?? fail std.NotFound {}
+        assert i1.estimate_min == .Some(45) && i1.done_at == .Some(t + 5) && i1.updated_at == t + 5
+        assert ps_task_status(r.data, design) == "done"
+        // The laptop's /today shows the same plan.
+        let page = body_text(get_as("/today", s))
+        assert page.contains("id=\"plan-$PS_I3\"") && page.contains("id=\"plan-$PS_I1\"") && !page.contains("id=\"plan-$PS_I2\"")
+        // The answer got lost; the device sends it all again.
+        let again = sync_ok(s, csrf, acct, [
+            J { op: ps_op(1), kind: "plan_add", ts: t, task: .Some(design.clone()), item: .Some(PS_I1), day: .Some(day.clone()), est: .Some(45) },
+            J { op: ps_op(7), kind: "plan_remove", ts: t + 6, item: .Some(PS_I2) },
+        ])?
+        assert statuses(again) == ["duplicate", "duplicate"]
+        assert ps_day(again.data, day) == [PS_I3, PS_I1]
+        // Un-checking reopens the task.
+        let un = sync_ok(s, csrf, acct, [J { op: ps_op(8), kind: "plan_check", ts: t + 7, item: .Some(PS_I1), done: .Some(false) }])?
+        assert statuses(un) == ["applied"]
+        assert ps_task_status(un.data, design) == "open"
+        assert (ps_item(un.data, PS_I1) ?? fail std.NotFound {}).done_at.is_none()
+
+        // Next day, offline: carry yesterday's undone items (Ship, Design); a task planned there
+        // already is skipped, and carrying again adds nothing.
+        advance_min(24 * 60)
+        let t1 = ergane.store.now_ms()
+        let day1 = "2026-03-31"
+        let c = sync_ok(s, csrf, acct, [
+            J { op: ps_op(9), kind: "plan_add", ts: t1, task: .Some(design.clone()), item: .Some(PS_I2), day: .Some(day1.clone()) },
+            J { op: ps_op(10), kind: "plan_carry", ts: t1 + 1, day: .Some(day1.clone()), items: [PS_C1, PS_C2], tasks: [ship.clone(), design.clone()] },
+        ])?
+        // Item ids are per item, not per day: I2 (removed yesterday) can't be re-added elsewhere.
+        assert statuses(c) == ["ignored", "applied"]
+        assert ps_day(c.data, day1) == [PS_C1, PS_C2]
+        // The day before is in the snapshot too (yesterday, today, tomorrow).
+        assert ps_day(c.data, day) == [PS_I3, PS_I1]
+        let c2 = sync_ok(s, csrf, acct, [J { op: ps_op(11), kind: "plan_carry", ts: t1 + 2, day: .Some(day1.clone()), items: [ps_op(90), ps_op(91)], tasks: [ship.clone(), design.clone()] }])?
+        assert statuses(c2) == ["ignored"] && ps_reason(c2, 0) == "nothing to carry"
+        assert ps_day(c2.data, day1) == [PS_C1, PS_C2]
+    }
+}
+
+test "plan conflicts: last write wins both ways, move after a removed item, merged add, check vs task edit" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, build, ship) = ps_setup(s, csrf)?
+        let acct = snapshot_of(s)?.account
+        let before = ergane.store.now_ms()
+        advance_min(10)
+        // Online: Design and Build planned at t.
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$design").status == 200
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$build").status == 200
+        let online = ps_day(snapshot_of(s)?, PLAN_DAY0)
+        let a = online.get_cloned(0) ?? fail std.NotFound {}
+        let b = online.get_cloned(1) ?? fail std.NotFound {}
+        let t = ergane.store.now_ms()
+        // An estimate made offline before the online add loses; a later one wins.
+        let lww = sync_ok(s, csrf, acct, [
+            J { op: ps_op(1), kind: "plan_estimate", ts: before, item: .Some(a.clone()), est: .Some(30) },
+            J { op: ps_op(2), kind: "plan_estimate", ts: t, item: .Some(a.clone()), est: .Some(50) },
+        ])?
+        assert statuses(lww) == ["ignored", "applied"] && ps_reason(lww, 0) == "newer edit"
+        assert (ps_item(lww.data, a) ?? fail std.NotFound {}).estimate_min == .Some(50)
+
+        // Build removed online; offline, Ship was added and Design moved after Build: Build is
+        // gone, so Design goes to the end.
+        assert delete_as("/plan/items/$b", s, csrf).status == 200
+        let mv = sync_ok(s, csrf, acct, [
+            J { op: ps_op(3), kind: "plan_add", ts: t + 1, task: .Some(ship.clone()), item: .Some(PS_I1), day: .Some(PLAN_DAY0) },
+            J { op: ps_op(4), kind: "plan_move", ts: t + 2, item: .Some(a.clone()), after: .Some(b.clone()) },
+        ])?
+        assert statuses(mv) == ["applied", "applied"]
+        assert ps_day(mv.data, PLAN_DAY0) == [PS_I1, a.clone()]
+
+        // Another device planned Design offline too: merged into the existing item.
+        let merged = sync_ok(s, csrf, acct, [J { op: ps_op(5), kind: "plan_add", ts: t + 3, task: .Some(design.clone()), item: .Some(PS_I2), day: .Some(PLAN_DAY0), est: .Some(20) }])?
+        assert statuses(merged) == ["applied"]
+        assert (merged.results.get_cloned(0) ?? fail std.NotFound {}).merged_into == a.clone()
+        assert ps_day(merged.data, PLAN_DAY0) == [PS_I1, a.clone()]
+        assert (ps_item(merged.data, a) ?? fail std.NotFound {}).estimate_min == .Some(20)
+
+        // Ship checked offline at t+4, but its task was edited online later: the item is
+        // checked, the task keeps the server's status.
+        advance_min(10)
+        assert post_as("/tasks/$ship/edit", s, csrf, "title=Ship2&notes=&rate_override=&estimate_min=&estimate_custom=").status == 303
+        let ck = sync_ok(s, csrf, acct, [
+            J { op: ps_op(6), kind: "plan_check", ts: t + 4, item: .Some(PS_I1), done: .Some(true) },
+            J { op: ps_op(7), kind: "plan_check", ts: ergane.store.now_ms(), item: .Some(a.clone()), done: .Some(true) },
+        ])?
+        assert statuses(ck) == ["applied", "applied"]
+        assert (ps_item(ck.data, PS_I1) ?? fail std.NotFound {}).done_at == .Some(t + 4)
+        assert ps_task_status(ck.data, ship) == "open"
+        assert ps_task_status(ck.data, design) == "done"
+    }
+}
+
+test "phone checks X offline, laptop removes X: earlier check stays removed, later one resurrects" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let laptop = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(laptop)?
+        let (_, design, _) = website(laptop, csrf)?
+        let phone = sign_in("sub-a", "a@x.com")?
+        let phone_csrf = csrf_of(phone)?
+        let acct = snapshot_of(phone)?.account
+        assert htmx_post("/plan/$PLAN_DAY0/items", laptop, csrf, "task_id=$design").status == 200
+        let x = ps_day(snapshot_of(phone)?, PLAN_DAY0).get_cloned(0) ?? fail std.NotFound {}
+        // Phone (offline) checks X now; five minutes later the laptop removes it.
+        let checked_at = ergane.store.now_ms()
+        advance_min(5)
+        assert delete_as("/plan/items/$x", laptop, csrf).status == 200
+        advance_min(5)
+        let early = sync_ok(phone, phone_csrf, acct, [J { op: ps_op(1), kind: "plan_check", ts: checked_at, item: .Some(x.clone()), done: .Some(true) }])?
+        assert statuses(early) == ["ignored"] && ps_reason(early, 0) == "item removed"
+        assert ps_day(early.data, PLAN_DAY0).is_empty()
+        assert ps_task_status(early.data, design) == "open"
+        // Checked again on the phone after the remove: it comes back, checked.
+        let later = ergane.store.now_ms()
+        let late = sync_ok(phone, phone_csrf, acct, [J { op: ps_op(2), kind: "plan_check", ts: later, item: .Some(x.clone()), done: .Some(true) }])?
+        assert statuses(late) == ["applied"]
+        let back = ps_item(late.data, x) ?? fail std.NotFound {}
+        assert back.done_at == .Some(later)
+        assert ps_task_status(late.data, design) == "done"
+        assert body_text(get_as("/today", laptop)).contains("id=\"plan-$x\"")
+    }
+}
+
+test "plan ops: foreign and closed tasks, unknown items, bad fields, the day cap, mixed with timer ops" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let a = sign_in("sub-a", "a@x.com")?
+        let ca = csrf_of(a)?
+        let (pa, design_a, build_a) = website(a, ca)?
+        assert htmx_post("/plan/$PLAN_DAY0/items", a, ca, "task_id=$design_a").status == 200
+        let item_a = ps_day(snapshot_of(a)?, PLAN_DAY0).get_cloned(0) ?? fail std.NotFound {}
+        let b = sign_in("sub-b", "b@x.com")?
+        let cb = csrf_of(b)?
+        let (_, design_b, build_b) = website(b, cb)?
+        let acct_b = snapshot_of(b)?.account
+        let now = ergane.store.now_ms()
+        // B naming A's task or A's item: rejected (those ids don't exist in B's file).
+        let cross = sync_ok(b, cb, acct_b, [
+            J { op: ps_op(1), kind: "plan_add", ts: now, task: .Some(design_a.clone()), item: .Some(PS_I1), day: .Some(PLAN_DAY0) },
+            J { op: ps_op(2), kind: "plan_move", ts: now, item: .Some(item_a.clone()) },
+            J { op: ps_op(3), kind: "plan_estimate", ts: now, item: .Some(item_a.clone()), est: .Some(15) },
+            J { op: ps_op(4), kind: "plan_check", ts: now, item: .Some(item_a.clone()), done: .Some(true) },
+            J { op: ps_op(5), kind: "plan_remove", ts: now, item: .Some(item_a.clone()) },
+        ])?
+        assert statuses(cross) == ["rejected", "rejected", "rejected", "rejected", "rejected"]
+        assert ps_reason(cross, 0) == "unknown task" && ps_reason(cross, 1) == "unknown item" && ps_reason(cross, 4) == "unknown item"
+        let da = snapshot_of(a)?
+        assert ps_day(da, PLAN_DAY0) == [item_a.clone()]
+        assert (ps_item(da, item_a) ?? fail std.NotFound {}).done_at.is_none() && ps_task_status(da, design_a) == "open"
+
+        // An archived task can't be planned; bad fields are rejected one by one.
+        assert htmx_post("/tasks/$build_b/status", b, cb, "status=archived").status == 200
+        let bad = sync_ok(b, cb, acct_b, [
+            J { op: ps_op(6), kind: "plan_add", ts: now, task: .Some(build_b.clone()), item: .Some(PS_I1), day: .Some(PLAN_DAY0) },
+            J { op: ps_op(7), kind: "plan_add", ts: now, task: .Some(design_b.clone()), item: .Some(PS_I1), day: .Some("2020-01-01") },
+            J { op: ps_op(8), kind: "plan_add", ts: now, task: .Some(design_b.clone()), item: .Some("nope"), day: .Some(PLAN_DAY0) },
+            J { op: ps_op(9), kind: "plan_check", ts: now, item: .Some(PS_I1) },
+            J { op: ps_op(10), kind: "plan_estimate", ts: now, item: .Some(PS_I1), est: .Some(0) },
+            J { op: ps_op(11), kind: "plan_move", ts: now, item: .Some(PS_I1), after: .Some("../x") },
+        ])?
+        assert statuses(bad) == ["rejected", "rejected", "rejected", "rejected", "rejected", "rejected"]
+        assert ps_reason(bad, 0) == "task closed" && ps_reason(bad, 1) == "bad day" && ps_reason(bad, 2) == "bad item id"
+        assert ps_reason(bad, 3) == "no done" && ps_reason(bad, 4) == "bad estimate" && ps_reason(bad, 5) == "bad after id"
+
+        // Airplane mode: plan Design, start it, check it off, stop — one batch.
+        let mixed = sync_ok(b, cb, acct_b, [
+            J { op: ps_op(12), kind: "plan_add", ts: now, task: .Some(design_b.clone()), item: .Some(PS_I1), day: .Some(PLAN_DAY0), est: .Some(30) },
+            J { op: ps_op(13), kind: "start", ts: now + 1, entry: .Some(E1), task: .Some(design_b.clone()), start: .Some(now + 1) },
+            J { op: ps_op(14), kind: "plan_check", ts: now + 2, item: .Some(PS_I1), done: .Some(true) },
+            J { op: ps_op(15), kind: "stop", ts: now + 3, entry: .Some(E1), end: .Some(now + 3) },
+        ])?
+        assert statuses(mixed) == ["applied", "applied", "applied", "applied"]
+        assert ps_day(mixed.data, PLAN_DAY0) == [PS_I1] && mixed.data.entries.len() == 1
+
+        // A full day refuses one more item.
+        seed_plan(a, pa, PLAN_DAY0, ergane.domain.MAX_PLAN_ITEMS - 1)?
+        let acct_a = da.account.clone()
+        let full = sync_ok(a, ca, acct_a, [J { op: ps_op(16), kind: "plan_add", ts: now, task: .Some(build_a.clone()), item: .Some(PS_I2), day: .Some(PLAN_DAY0) }])?
+        assert statuses(full) == ["rejected"] && ps_reason(full, 0) == "day plan full"
+    }
+}

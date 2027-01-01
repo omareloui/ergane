@@ -4,6 +4,37 @@ namespace ergane.views
 // (so it can sit in the cache): the Alpine `offline` component (static/offline.js) renders the
 // timer, today's entries and the entry form from IndexedDB, and queues every change for
 // `/api/sync`. No interpolation of data anywhere: the markup is static (icons are constants).
+// `html` renders holes inside `<template>` empty (and refuses `<svg>` in one), so the timeline's
+// row template is a constant (`PLAN_ROW`) inserted as trusted markup.
+
+/// One `/offline` timeline block (Alpine `x-for` over `blocks`, see static/offline.js): the same
+/// markup and classes as `block()` on `/today`. Static: no data, icons written out.
+const PLAN_ROW: str = """
+    <template x-for="b in blocks" x-bind:key="b.id">
+    <li x-bind:class="b.cls" x-dur="b.dur">
+    <span class="led dim t-2xl tr" x-text="b.hour"></span>
+    <span class="bar" aria-hidden="true" x-text="b.initial"></span>
+    <div class="card row ai-s gap-2">
+    <details class="grow min-0">
+    <summary class="col ai-s gap-1 fg"><strong x-bind:class="b.titleClass" x-text="b.title"></strong><span class="row wrap gap-2 t-sm fg-2"><span class="tnum" x-text="b.span"></span><span x-text="b.project"></span>
+    <span class="chip" x-show="b.dashed">no estimate</span><span class="chip" x-bind:class="b.chipClass" x-show="b.chip" x-text="b.chip"></span><span class="chip warn" x-show="b.pending">not synced</span></span></summary>
+    <div class="row wrap gap-2 mt-2">
+    <button type="button" class="btn icon round accent sm" aria-label="Start timer" x-show="b.canStart" x-bind:data-task="b.task_id" x-on:click="startItem"><svg class="ic" aria-hidden="true"><use href="/static/icons/sprite.svg#i-play"></use></svg></button>
+    <button type="button" class="btn ghost icon sm" aria-label="Move up" data-dir="up" x-show="b.canUp" x-bind:data-id="b.id" x-on:click="moveItem"><svg class="ic" aria-hidden="true"><use href="/static/icons/sprite.svg#i-arrow-up"></use></svg></button>
+    <button type="button" class="btn ghost icon sm" aria-label="Move down" data-dir="down" x-show="b.canDown" x-bind:data-id="b.id" x-on:click="moveItem"><svg class="ic" aria-hidden="true"><use href="/static/icons/sprite.svg#i-arrow-down"></use></svg></button>
+    <button type="button" class="btn ghost icon sm" aria-label="Remove from plan" x-bind:data-id="b.id" x-on:click="removeItem"><svg class="ic" aria-hidden="true"><use href="/static/icons/sprite.svg#i-trash"></use></svg></button>
+    <button type="button" class="btn sm" data-min="15" x-bind:data-id="b.id" x-on:click="estimateItem">15m</button>
+    <button type="button" class="btn sm" data-min="30" x-bind:data-id="b.id" x-on:click="estimateItem">30m</button>
+    <button type="button" class="btn sm" data-min="45" x-bind:data-id="b.id" x-on:click="estimateItem">45m</button>
+    <button type="button" class="btn sm" data-min="60" x-bind:data-id="b.id" x-on:click="estimateItem">60m</button>
+    <button type="button" class="btn sm" data-min="90" x-bind:data-id="b.id" x-on:click="estimateItem">90m</button>
+    </div>
+    </details>
+    <button type="button" class="btn icon round sm ck" x-bind:aria-pressed="b.pressed" x-bind:aria-label="b.checkLabel" x-bind:data-id="b.id" x-on:click="checkItem"><svg class="ic" aria-hidden="true"><use href="/static/icons/sprite.svg#i-check"></use></svg></button>
+    </div>
+    </li>
+    </template>
+    """
 
 pub fn offline_page() -> html.Html {
     let body = html"""
@@ -67,6 +98,26 @@ pub fn offline_page() -> html.Html {
         </div>
         <p class="fg-2" x-show="noTasks">No open tasks saved on this device. Add tasks while online.</p>
 
+        <section class="col gap-3" aria-label="Day plan">
+        <h2>Plan</h2>
+        <p class="alert row wrap gap-2 ai-c" x-show="hasCarry"><span class="grow" x-text="carryLabel"></span>
+        <button type="button" class="btn primary sm" x-on:click="carry">Add to today</button>
+        <button type="button" class="btn ghost sm" x-on:click="dismissCarry">Dismiss</button></p>
+        <ol class="timeline" x-show="hasPlan">
+        <li class="row gap-2 fg-3 t-sm">${icon("sunrise")}<span class="tnum" x-text="dayStartLabel"></span></li>
+        ${html.Html.raw_trusted(PLAN_ROW.clone())}
+        <li class="row gap-2 fg-3 t-sm">${icon("moon")}<span class="tnum" x-text="dayEndLabel"></span></li>
+        </ol>
+        <p class="fg-2" x-show="noPlan">Nothing planned today.</p>
+        <div class="row wrap gap-2" x-show="hasPlan"><span class="chip">Planned <strong x-text="plannedLabel"></strong></span><span class="chip">Left <strong x-text="remainingLabel"></strong></span><span class="chip">Tracked <strong x-text="trackedLabel"></strong></span></div>
+        <div class="row gap-2" x-show="hasPlannable">
+        <select aria-label="Task to plan" x-model="planTask" class="grow min-0"><option value="">Add a task to the plan…</option>
+        <template x-for="t in plannable" x-bind:key="t.id"><option x-bind:value="t.id" x-text="t.label"></option></template>
+        </select>
+        <button type="button" class="btn primary" x-on:click="addToPlan">${icon("plus")}Add</button>
+        </div>
+        </section>
+
         <div class="row gap-2"><h2 class="grow">Today</h2><button type="button" class="btn" x-on:click="openAdd">Add entry</button></div>
         <p class="row"><span class="chip">Today <strong x-text="todayTotal"></strong></span></p>
 
@@ -109,3 +160,4 @@ pub fn offline_page() -> html.Html {
         """
     page("Offline", body, .None)
 }
+

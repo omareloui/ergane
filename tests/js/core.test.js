@@ -73,7 +73,10 @@ test("the earliest stop wins; edits and deletes are last-write-wins", () => {
 
 test("ops carry every field the server decodes", () => {
   const o = C.makeOp({ kind: "stop", ended_at: T0 }, T0, "x");
-  assert.deepEqual(Object.keys(o).sort(), ["client_ts", "ended_at", "entry_id", "kind", "note", "op_id", "source", "started_at", "task_id"]);
+  assert.deepEqual(Object.keys(o).sort(), [
+    "after_id", "client_ts", "day", "done", "ended_at", "entry_id", "estimate_min", "item_id", "item_ids", "kind",
+    "note", "op_id", "position", "source", "started_at", "task_id", "task_ids",
+  ]);
   assert.equal(o.entry_id, null);
   assert.equal(o.note, null);
 });

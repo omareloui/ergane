@@ -23,6 +23,20 @@ priv struct J {
     end: Option<i64> = .None
     note: Option<str> = .None
     source: Option<str> = .None
+    // Plan ops (Phase 14): sent only on `plan_*` kinds, as an older client omits them.
+    item: Option<str> = .None
+    day: Option<str> = .None
+    after: Option<str> = .None
+    est: Option<i64> = .None
+    done: Option<bool> = .None
+    items: Vec<str> = []
+    tasks: Vec<str> = []
+}
+
+priv fn jlist(v: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for x in v { parts.push("\"$x\"") }
+    "[${std.text.join(parts, ",")}]"
 }
 
 priv fn jstr(v: Option<str>) -> str {
@@ -40,7 +54,15 @@ priv fn jnum(v: Option<i64>) -> str {
 }
 
 priv fn op_json(j: J) -> str {
-    "{\"op_id\":\"${j.op}\",\"kind\":\"${j.kind}\",\"client_ts\":${j.ts},\"entry_id\":${jstr(j.entry)},\"task_id\":${jstr(j.task)},\"started_at\":${jnum(j.start)},\"ended_at\":${jnum(j.end)},\"note\":${jstr(j.note)},\"source\":${jstr(j.source)}}"
+    let done = match j.done {
+        .Some(true) => "true"
+        .Some(false) => "false"
+        .None => "null"
+    }
+    let plan = if j.kind.starts_with("plan_") {
+        ",\"item_id\":${jstr(j.item)},\"day\":${jstr(j.day)},\"position\":null,\"after_id\":${jstr(j.after)},\"estimate_min\":${jnum(j.est)},\"done\":$done,\"item_ids\":${jlist(j.items)},\"task_ids\":${jlist(j.tasks)}"
+    } else { "" }
+    "{\"op_id\":\"${j.op}\",\"kind\":\"${j.kind}\",\"client_ts\":${j.ts},\"entry_id\":${jstr(j.entry)},\"task_id\":${jstr(j.task)},\"started_at\":${jnum(j.start)},\"ended_at\":${jnum(j.end)},\"note\":${jstr(j.note)},\"source\":${jstr(j.source)}$plan}"
 }
 
 priv fn batch(account: str, ops: Vec<J>) -> str {
@@ -130,6 +152,11 @@ test "the offline page is public, cacheable and holds no user data" {
         assert page.contains("class=\"dock rel inset-0 vt-dock\"") && page.contains("x-show=\"hasDock\"")
         assert page.contains("x-on:click=\"resume\"") && page.contains("x-show=\"canPause\"")
         assert !page.contains("hx-headers") && !page.contains("_csrf")
+        // The day plan (Phase 14): Alpine rows over IndexedDB; icons written out inside <template>.
+        assert page.contains("aria-label=\"Day plan\"") && page.contains("x-for=\"b in blocks\"") && page.contains("x-dur=\"b.dur\"")
+        assert page.contains("x-on:click=\"checkItem\"") && page.contains("x-on:click=\"addToPlan\"") && page.contains("x-on:click=\"carry\"")
+        assert page.contains("data-task=\"b.task_id\"") || page.contains("x-bind:data-task=\"b.task_id\" x-on:click=\"startItem\"><svg class=\"ic\" aria-hidden=\"true\"><use href=\"/static/icons/sprite.svg#i-play\"></use></svg>")
+        assert page.contains("x-on:click=\"checkItem\"><svg class=\"ic\" aria-hidden=\"true\"><use href=\"/static/icons/sprite.svg#i-check\"></use></svg>")
         // Signed in, it's the same bytes: nothing personal is ever cached.
         let s = sign_in("sub-a", "a@x.com")?
         assert body_text(get_as("/offline", s)) == page
@@ -341,7 +368,7 @@ test "random sync bodies get a 4xx or a 200, never a crash" {
         let s = sign_in("sub-a", "a@x.com")?
         let csrf = csrf_of(s)?
         let acct = snapshot_of(s)?.account
-        let pieces: Vec<str> = ["{", "}", "[", "]", ",", ":", "\"ops\"", "\"account\"", "\"$acct\"", "\"kind\"", "\"start\"", "\"stop\"", "null", "1", "-9223372036854775808", "\"$OP1\"", "\"op_id\"", "\"client_ts\""]
+        let pieces: Vec<str> = ["{", "}", "[", "]", ",", ":", "\"ops\"", "\"account\"", "\"$acct\"", "\"kind\"", "\"start\"", "\"stop\"", "null", "1", "-9223372036854775808", "\"$OP1\"", "\"op_id\"", "\"client_ts\"", "\"plan_add\"", "\"plan_carry\"", "\"plan_move\"", "\"item_id\"", "\"item_ids\"", "\"day\"", "\"2026-03-30\"", "\"done\"", "true", "\"estimate_min\""]
         verify.property(seed: 31, trials: 200) { mut t =>
             let n = t.uint_span(0, 40)
             let body: str = ""

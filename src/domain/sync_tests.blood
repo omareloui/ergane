@@ -128,3 +128,70 @@ test "well-formed batches with arbitrary values never trap" {
         true
     }
 }
+
+priv fn plan_raw(kind: str) -> RawOp {
+    RawOp {
+        item_id: .Some(ID_A), day: .Some("2026-03-30"), task_id: .Some(ID_T), entry_id: .None, started_at: .None,
+        ..raw(kind, NOW)
+    }
+}
+
+test "an op from an older client (no plan fields) still decodes" {
+    let body = "{\"account\":\"x\",\"ops\":[{\"op_id\":\"$ID_A\",\"kind\":\"plan_check\",\"client_ts\":$NOW,\"entry_id\":null,\"task_id\":null,\"started_at\":null,\"ended_at\":null,\"note\":null,\"source\":null}]}"
+    let b = match read_sync_batch(std.bytes.of_str(body)) {
+        .Ok(b) => b
+        .Err(_) => fail std.NotFound {}
+    }
+    let op = b.ops.get_cloned(0) ?? fail std.NotFound {}
+    assert op.item_id.is_none() && op.done.is_none() && op.item_ids.is_none()
+    assert reason(check_op(op, NOW)) == "bad item id"
+}
+
+test "plan ops are checked one by one" {
+    let add = good(check_op(RawOp { estimate_min: .Some(5000), ..plan_raw("plan_add") }, NOW)) ?? fail std.NotFound {}
+    assert add.kind == .PlanAdd && add.item_id == ID_A && add.task_id == ID_T && add.day == "2026-03-30"
+    assert add.estimate_min == .Some(MAX_ESTIMATE_MIN) && add.after_id.is_empty()
+    assert reason(check_op(RawOp { estimate_min: .Some(0), ..plan_raw("plan_add") }, NOW)) == "bad estimate"
+    assert reason(check_op(RawOp { day: .Some("2026-3-30"), ..plan_raw("plan_add") }, NOW)) == "bad day"
+    assert reason(check_op(RawOp { day: .Some("2030-01-01"), ..plan_raw("plan_add") }, NOW)) == "bad day"
+    assert reason(check_op(RawOp { day: .None, ..plan_raw("plan_add") }, NOW)) == "bad day"
+    assert reason(check_op(RawOp { task_id: .None, ..plan_raw("plan_add") }, NOW)) == "bad task id"
+    assert reason(check_op(RawOp { item_id: .Some("x"), ..plan_raw("plan_move") }, NOW)) == "bad item id"
+    assert reason(check_op(RawOp { after_id: .Some("../x"), ..plan_raw("plan_move") }, NOW)) == "bad after id"
+    let mv = good(check_op(RawOp { after_id: .Some(ID_B), ..plan_raw("plan_move") }, NOW)) ?? fail std.NotFound {}
+    assert mv.after_id == ID_B
+    // Estimate: null clears.
+    let clear = good(check_op(plan_raw("plan_estimate"), NOW)) ?? fail std.NotFound {}
+    assert clear.kind == .PlanEstimate && clear.estimate_min.is_none()
+    assert reason(check_op(plan_raw("plan_check"), NOW)) == "no done"
+    let ck = good(check_op(RawOp { done: .Some(true), ..plan_raw("plan_check") }, NOW)) ?? fail std.NotFound {}
+    assert ck.done
+    assert good(check_op(plan_raw("plan_remove"), NOW)).is_some()
+    // Carry: pairs of ids, same length, at most a day's cap.
+    let carry = good(check_op(RawOp { item_ids: .Some([ID_A, ID_B]), task_ids: .Some([ID_T, ID_T]), ..plan_raw("plan_carry") }, NOW)) ?? fail std.NotFound {}
+    assert carry.carry == [(ID_A, ID_T), (ID_B, ID_T)] && carry.day == "2026-03-30"
+    assert reason(check_op(plan_raw("plan_carry"), NOW)) == "no items"
+    assert reason(check_op(RawOp { item_ids: .Some([ID_A]), task_ids: .Some([]), ..plan_raw("plan_carry") }, NOW)) == "bad items"
+    assert reason(check_op(RawOp { item_ids: .Some(["nope"]), task_ids: .Some([ID_T]), ..plan_raw("plan_carry") }, NOW)) == "bad item id"
+    let many: Vec<str> = []
+    for _ in 0..101 { many.push(ID_A.clone()) }
+    assert reason(check_op(RawOp { item_ids: .Some(many.clone()), task_ids: .Some(many), ..plan_raw("plan_carry") }, NOW)) == "bad items"
+}
+
+test "well-formed plan batches with arbitrary values never trap" {
+    let kinds: Vec<str> = ["plan_add", "plan_move", "plan_estimate", "plan_check", "plan_remove", "plan_carry"]
+    let days: Vec<str> = ["2026-03-30", "2026-02-30", "9999-99-99", "", "2026-03-30x", "x"]
+    verify.property(seed: 79, trials: 1_000) { mut t =>
+        let kind = kinds.get_cloned(t.uint_span(0, 5)) ?? "x"
+        let day = days.get_cloned(t.uint_span(0, 5)) ?? ""
+        let est = t.draw<i64>()
+        let pos = t.draw<i64>()
+        let done = if t.uint_span(0, 1) == 0 { "true" } else { "null" }
+        let body = "{\"account\":\"a\",\"ops\":[{\"op_id\":\"$ID_A\",\"kind\":\"$kind\",\"client_ts\":$NOW,\"entry_id\":null,\"task_id\":\"$ID_T\",\"started_at\":null,\"ended_at\":null,\"note\":null,\"source\":null,\"item_id\":\"$ID_B\",\"day\":\"$day\",\"position\":$pos,\"after_id\":null,\"estimate_min\":$est,\"done\":$done,\"item_ids\":[\"$ID_A\"],\"task_ids\":[\"$ID_T\"]}]}"
+        match read_sync_batch(std.bytes.of_str(body)) {
+            .Ok(batch) => { let _ = check_ops(batch.ops, NOW) }
+            .Err(_) => {}
+        }
+        true
+    }
+}

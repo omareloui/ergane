@@ -145,6 +145,30 @@ Tests are `*_tests.blood` beside the code.
   `PRECACHE`. DevTools "Offline" doesn't apply to SW fetches: stop the server to test offline.
 - Sign-out and account delete clear IndexedDB + caches before submitting (offline.js).
 
+## Offline day plan (Phase 14)
+
+- Snapshot adds `plan` (live items for yesterday/today/tomorrow in the user's zone),
+  `tasks[].status/estimate_min`, `settings.day_start_min/day_end_min/carry_dismissed_day`.
+  IndexedDB is v2: new `plan` store (key `id`, index `day`); `onupgradeneeded` branches on
+  `oldVersion`, so add a `< 3` step for the next store, never edit the earlier ones.
+- Ops: `plan_add|plan_move|plan_estimate|plan_check|plan_remove|plan_carry`, applied in the same
+  sync tx (`src/store/tenant/plan_sync.blood`). Every op carries `item_id, day, position,
+  after_id, estimate_min, done, item_ids, task_ids` (null when unused); the server defaults them
+  to null (`RawOp` field defaults) so older clients still decode. Add is idempotent by the
+  device's `item_id`; a task already planned that day merges (`merged_into` in the result; the
+  client retargets its queued ops). Move/estimate/check are LWW on the item (`updated_at` =
+  `client_ts`); an op later than a remove resurrects the item; check moves the task only if the
+  task's `updated_at` ≤ `client_ts`. Sync renumbering writes positions only (never `updated_at`).
+  Unknown items are rejected; plan ops count toward the 100/day cap.
+- Layout math exists twice: `src/domain/plan.blood` and `ErganeCore.layout/taskTimes` in
+  `static/offline-core.js`; both run `tests/fixtures/plan_vectors.json`. The local reducer
+  (`applyPlanOp`) mirrors `plan_sync.blood`: change them together (`tests/js/plan.test.js`).
+- `/offline`'s timeline row is the constant `PLAN_ROW` inserted with `html.Html.raw_trusted`:
+  `html` renders holes inside `<template>` empty and refuses a literal `<svg>` there (the whole
+  page goes blank). Block heights: the Alpine directive `x-dur` (offline.js) sets `--dur` via CSSOM
+  (`x-bind:style` would trip the no-inline-style test).
+- Carry "Dismiss" offline is local to the device (`meta.carry_hidden_day`); there is no op for it.
+
 ## Limits (Phase 8)
 
 - Caps per user (`src/store/tenant/limits.blood`): 500 projects, 5,000 tasks/project, 200 entries
@@ -231,7 +255,7 @@ Tests are `*_tests.blood` beside the code.
 - Layout is pure (`ergane.domain.layout` in `src/domain/plan.blood`): done at its tracked time,
   running = active/overrun from its first start, the rest packed from `max(cursor, now)`, missed
   on past days, no estimate = 30 min dashed. `tests/fixtures/plan_vectors.json` is the shared
-  fixture (Phase 14 runs it in `offline-core.js` too): change both sides together.
+  fixture (`offline-core.js` runs it too): change both sides together.
 - Write routes in `src/web/plan.blood` (`GET /plan`, `/plan/{day}` = 301 to `/today?day=`).
   Writes answer `HX-Trigger: plan-changed`; checking the running task keeps it running and
   answers a Stop toast. Cap: 100 live items/day (`plan_quota` in `quota_refusal`).

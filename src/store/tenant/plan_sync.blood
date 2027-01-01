@@ -1,0 +1,269 @@
+namespace ergane.store.tenant
+
+// Offline day plan (Phase 14): the `plan_*` sync ops, applied inside `apply_sync`'s write tx.
+//
+// - `plan_add` is idempotent by the device's `item_id`. A task already planned that day is moved
+//   instead (the result names the item it merged into, so the device can retarget its queue).
+// - Move, estimate and check are last-write-wins on the item: `client_ts` against `updated_at`
+//   (synced writes store `client_ts` as `updated_at`, like entries).
+// - Remove is a tombstone. An op on a removed item that is *later* than the remove brings it back
+//   (unless its task was planned again that day, or the day is full); an older one is ignored.
+// - Check moves the task to `done`/`open` only when the task's own `updated_at` ≤ `client_ts`: a
+//   later edit of the task on the server wins.
+// - Positions from the device are hints: the server places items itself. Renumbering a day writes
+//   positions only (never `updated_at`), so it can't make another item's next op lose its LWW.
+// - Unknown items on move/estimate/check/remove are rejected (not recorded), as for entries.
+
+@derive(sql.Row, Eq, Show)
+priv struct ItemState {
+    id: str
+    day: str
+    task_id: str
+    estimate_min: Option<i64>
+    updated_at: i64
+    deleted_at: Option<i64>
+}
+
+priv fn item_state(tx: sql.Tx, id: str) -> Option<ItemState> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<ItemState>(sql"""
+        SELECT id, day, task_id, estimate_min, updated_at, deleted_at FROM plan_items WHERE id = $id
+        """)?
+}
+
+/// The live item planning `task_id` on `day`, other than `except`.
+priv fn live_item_for(tx: sql.Tx, day: str, task_id: str, except: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    for r in positions_in(tx, day)? {
+        if r.task_id == task_id && r.id != except { return .Some(r.id.clone()) }
+    }
+    .None
+}
+
+/// Puts live item `id` of `day` at `to` in the day's order (`After` an item that isn't live there
+/// = the end). Writes positions only.
+priv fn place_item(tx: sql.Tx, id: str, day: str, to: ergane.domain.MoveTo) needs { sql.Db } fails { sql.Error } {
+    let rows = positions_in(tx, day)?
+    let ids: Vec<str> = [r.id.clone() for r in rows]
+    let order = match ergane.domain.reorder(ids, id, to) {
+        .Some(o) => o
+        .None => ergane.domain.reorder(ids, id, .Bottom) ?? return
+    }
+    let before: Option<i64> = .None
+    let after: Option<i64> = .None
+    let seen = false
+    for oid in order {
+        if oid == id { seen = true; continue }
+        let pos = position_of(rows, oid)
+        if !seen { before = pos } else if after.is_none() { after = pos }
+    }
+    if ergane.domain.position_between(before, after) is .Some(p) {
+        let _ = tx.exec(sql"UPDATE plan_items SET position = $p WHERE id = $id")?
+        return
+    }
+    let i: i64 = 0
+    for oid in order {
+        i = i + 1
+        let p = i * ergane.domain.POSITION_STEP
+        let _ = tx.exec(sql"UPDATE plan_items SET position = $p WHERE id = $oid")?
+    }
+}
+
+/// Where an add goes: after `after_id` when given, else the end.
+priv fn add_slot(after_id: str) -> ergane.domain.MoveTo {
+    if after_id.is_empty() { .Bottom } else { .After(after_id.clone()) }
+}
+
+/// Whether a task can be planned: open, project not archived.
+priv fn plannable_task(tx: sql.Tx, task_id: str) -> Result<(), str> needs { sql.Db } fails { sql.Error } {
+    let .Some(info) = tx.query_opt<TaskRateInfo>(sql"${sql.frag(TASK_RATE_SELECT)} WHERE t.id = $task_id")? else {
+        return .Err("unknown task")
+    }
+    if info.status != "open" || info.project_archived_at.is_some() { return .Err("task closed") }
+    .Ok(())
+}
+
+priv fn day_full(tx: sql.Tx, day: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT COUNT(*) FROM plan_items WHERE day = $day AND deleted_at IS NULL")? >= ergane.domain.MAX_PLAN_ITEMS
+}
+
+/// Brings a removed item back (at its old place), or why not.
+priv fn revive(tx: sql.Tx, it: ItemState) -> Result<(), str> needs { sql.Db } fails { sql.Error } {
+    if live_item_for(tx, it.day, it.task_id, it.id)?.is_some() { return .Err("planned again") }
+    if day_full(tx, it.day)? { return .Err("day plan full") }
+    let id = it.id.clone()
+    let _ = tx.exec(sql"UPDATE plan_items SET deleted_at = NULL WHERE id = $id")?
+    .Ok(())
+}
+
+/// The live item an op on `op.item_id` works on, after the LWW checks (reviving a removed item
+/// when the op is later than the remove), or the op's result.
+priv fn target_item(tx: sql.Tx, op: ergane.domain.SyncOp) -> Result<ItemState, OpResult> needs { sql.Db } fails { sql.Error } {
+    let .Some(it) = item_state(tx, op.item_id)? else { return .Err(result(op.op_id, "rejected", "unknown item")) }
+    if it.deleted_at.is_some() {
+        if op.client_ts <= it.updated_at { return .Err(result(op.op_id, "ignored", "item removed")) }
+        if revive(tx, it)? is .Err(why) { return .Err(result(op.op_id, "ignored", why)) }
+        return .Ok(it)
+    }
+    if op.client_ts < it.updated_at { return .Err(result(op.op_id, "ignored", "newer edit")) }
+    .Ok(it)
+}
+
+pub fn apply_plan_op(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64) -> OpResult needs { sql.Db } fails { sql.Error } {
+    match op.kind {
+        .PlanAdd => apply_plan_add(tx, op, now)?
+        .PlanMove => apply_plan_move(tx, op)?
+        .PlanEstimate => apply_plan_estimate(tx, op)?
+        .PlanCheck => apply_plan_check(tx, op)?
+        .PlanRemove => apply_plan_remove(tx, op, now)?
+        .PlanCarry => apply_plan_carry(tx, op, now)?
+        _ => result(op.op_id, "rejected", "unknown kind")
+    }
+}
+
+priv fn apply_plan_add(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64) -> OpResult needs { sql.Db } fails { sql.Error } {
+    let ts = op.client_ts
+    let est = op.estimate_min
+    if item_state(tx, op.item_id)? is .Some(it) {
+        // The same item again (another op id): only a re-add after a remove does anything.
+        if it.deleted_at.is_none() || it.day != op.day || it.task_id != op.task_id { return result(op.op_id, "ignored", "item exists") }
+        if ts <= it.updated_at { return result(op.op_id, "ignored", "item removed") }
+        if revive(tx, it)? is .Err(why) { return result(op.op_id, "ignored", why) }
+        place_item(tx, it.id, it.day, add_slot(op.after_id))?
+        let id = it.id.clone()
+        let _ = tx.exec(sql"UPDATE plan_items SET estimate_min = COALESCE($est, estimate_min), updated_at = $ts WHERE id = $id")?
+        return result(op.op_id, "applied", "")
+    }
+    if plannable_task(tx, op.task_id)? is .Err(why) { return result(op.op_id, "rejected", why) }
+    if live_item_for(tx, op.day, op.task_id, "")? is .Some(existing) {
+        // Planned already (on another device): a move of that item, last write wins.
+        let .Some(it) = item_state(tx, existing)? else { return result(op.op_id, "ignored", "") }
+        if ts >= it.updated_at {
+            place_item(tx, existing, op.day, add_slot(op.after_id))?
+            let _ = tx.exec(sql"UPDATE plan_items SET estimate_min = COALESCE($est, estimate_min), updated_at = $ts WHERE id = $existing")?
+        }
+        return OpResult { merged_into: existing.clone(), ..result(op.op_id, "applied", "") }
+    }
+    if day_full(tx, op.day)? { return result(op.op_id, "rejected", "day plan full") }
+    let id = op.item_id.clone()
+    let day = op.day.clone()
+    let task = op.task_id.clone()
+    let _ = tx.exec(sql"""
+        INSERT INTO plan_items(id, day, task_id, position, estimate_min, done_at, created_at, updated_at)
+        VALUES($id, $day, $task, 0, $est, NULL, $now, $ts)
+        """)?
+    place_item(tx, id, day, add_slot(op.after_id))?
+    result(op.op_id, "applied", "")
+}
+
+priv fn apply_plan_move(tx: sql.Tx, op: ergane.domain.SyncOp) -> OpResult needs { sql.Db } fails { sql.Error } {
+    let it = match target_item(tx, op)? {
+        .Ok(it) => it
+        .Err(r) => return r
+    }
+    let to: ergane.domain.MoveTo = if op.after_id.is_empty() { .Top } else { .After(op.after_id.clone()) }
+    place_item(tx, it.id, it.day, to)?
+    let id = it.id.clone()
+    let ts = op.client_ts
+    let _ = tx.exec(sql"UPDATE plan_items SET updated_at = $ts WHERE id = $id")?
+    result(op.op_id, "applied", "")
+}
+
+priv fn apply_plan_estimate(tx: sql.Tx, op: ergane.domain.SyncOp) -> OpResult needs { sql.Db } fails { sql.Error } {
+    let it = match target_item(tx, op)? {
+        .Ok(it) => it
+        .Err(r) => return r
+    }
+    let id = it.id.clone()
+    let est = op.estimate_min
+    let ts = op.client_ts
+    let _ = tx.exec(sql"UPDATE plan_items SET estimate_min = $est, updated_at = $ts WHERE id = $id")?
+    result(op.op_id, "applied", "")
+}
+
+priv fn apply_plan_check(tx: sql.Tx, op: ergane.domain.SyncOp) -> OpResult needs { sql.Db } fails { sql.Error } {
+    let it = match target_item(tx, op)? {
+        .Ok(it) => it
+        .Err(r) => return r
+    }
+    let id = it.id.clone()
+    let task = it.task_id.clone()
+    let ts = op.client_ts
+    // The task follows unless it was edited on the server after the check.
+    if op.done {
+        let _ = tx.exec(sql"UPDATE plan_items SET done_at = $ts, updated_at = $ts WHERE id = $id")?
+        let _ = tx.exec(sql"UPDATE tasks SET status = 'done', updated_at = $ts WHERE id = $task AND status = 'open' AND updated_at <= $ts")?
+    } else {
+        let _ = tx.exec(sql"UPDATE plan_items SET done_at = NULL, updated_at = $ts WHERE id = $id")?
+        let _ = tx.exec(sql"UPDATE tasks SET status = 'open', updated_at = $ts WHERE id = $task AND status = 'done' AND updated_at <= $ts")?
+    }
+    result(op.op_id, "applied", "")
+}
+
+priv fn apply_plan_remove(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64) -> OpResult needs { sql.Db } fails { sql.Error } {
+    let .Some(it) = item_state(tx, op.item_id)? else { return result(op.op_id, "rejected", "unknown item") }
+    if it.deleted_at.is_some() { return result(op.op_id, "ignored", "already removed") }
+    if op.client_ts < it.updated_at { return result(op.op_id, "ignored", "newer edit") }
+    let id = it.id.clone()
+    let ts = op.client_ts
+    let _ = tx.exec(sql"UPDATE plan_items SET deleted_at = $now, updated_at = $ts WHERE id = $id")?
+    result(op.op_id, "applied", "")
+}
+
+/// The day before `day` (`YYYY-MM-DD`, already checked).
+priv fn day_before(day: str) -> str {
+    match ergane.domain.parse_date_input(day) {
+        .Some(d) => ergane.domain.format_date(ergane.domain.add_days(d, -1))
+        .None => ""
+    }
+}
+
+priv fn apply_plan_carry(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64) -> OpResult needs { sql.Db } fails { sql.Error } {
+    let day = op.day.clone()
+    let from = day_before(day)
+    let ts = op.client_ts
+    let added: i64 = 0
+    for (item, task) in op.carry {
+        if item_state(tx, item)?.is_some() { continue }
+        if plannable_task(tx, task)?.is_err() { continue }
+        if live_item_for(tx, day, task, "")?.is_some() { continue }
+        if day_full(tx, day)? { break }
+        // The day before's estimate override comes along, as online.
+        let est: Option<i64> = match live_item_for(tx, from, task, "")? {
+            .Some(prev) => match item_state(tx, prev)? {
+                .Some(p) => p.estimate_min
+                .None => .None
+            }
+            .None => .None
+        }
+        let _ = tx.exec(sql"""
+            INSERT INTO plan_items(id, day, task_id, position, estimate_min, done_at, created_at, updated_at)
+            VALUES($item, $day, $task, 0, $est, NULL, $now, $ts)
+            """)?
+        place_item(tx, item, day, .Bottom)?
+        added = added + 1
+    }
+    if added == 0 { return result(op.op_id, "ignored", "nothing to carry") }
+    result(op.op_id, "applied", "")
+}
+
+// --- Offline snapshot -------------------------------------------------------------------------
+
+/// A live plan item as the offline page keeps it.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct OfflinePlanItem {
+    pub id: str
+    pub day: str
+    pub task_id: str
+    pub position: i64
+    pub estimate_min: Option<i64>
+    pub done_at: Option<i64>
+    pub updated_at: i64
+}
+
+/// Live items on days `from..=to` (`YYYY-MM-DD` compares as text), in order.
+pub fn offline_plan(from: str, to: str) -> Vec<OfflinePlanItem> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, day, task_id, position, estimate_min, done_at, updated_at
+        FROM plan_items WHERE deleted_at IS NULL AND day >= $from AND day <= $to
+        ORDER BY day, position, rowid
+        """.query_as<OfflinePlanItem>()?
+}

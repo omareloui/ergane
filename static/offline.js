@@ -1,9 +1,9 @@
 // Ergane offline: the device's copy of the timer and recent entries (IndexedDB), the queue of
 // changes made without a connection, and the sync loop that sends them to /api/sync.
 //
-// IndexedDB `ergane`: `meta` (account, csrf, settings, session, skew, errors), `projects`,
-// `tasks`, `entries` (the server's snapshot with queued ops applied on top), `ops` (the queue,
-// in order). Every signed-in page keeps it fresh; /offline renders from it. Pure logic lives in
+// IndexedDB `ergane` (v2): `meta` (account, csrf, settings, session, skew, errors), `projects`,
+// `tasks`, `entries` and `plan` (the server's snapshot with queued ops applied on top; `plan`
+// holds yesterday, today and tomorrow, indexed by `day`), `ops` (the queue, in order). Every signed-in page keeps it fresh; /offline renders from it. Pure logic lives in
 // offline-core.js (ErganeCore).
 //
 // Sync runs when the connection comes back, when the app regains focus, after each change while
@@ -14,7 +14,8 @@
   if (!C || !("indexedDB" in window)) return;
 
   const DB = "ergane";
-  const STORES = ["meta", "projects", "tasks", "entries", "ops"];
+  const STORES = ["meta", "projects", "tasks", "entries", "plan", "ops"];
+  const DB_VERSION = 2;
   const SYNC_EVERY_MS = 60000;
   const REFRESH_AFTER_MS = 60000;
   // Ops per /api/sync batch (the server takes up to 500 and 256 KB); the rest follow at once.
@@ -28,14 +29,18 @@
   function openDb() {
     if (dbPromise) return dbPromise;
     dbPromise = new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB, 1);
-      req.onupgradeneeded = () => {
+      const req = indexedDB.open(DB, DB_VERSION);
+      req.onupgradeneeded = (ev) => {
         const db = req.result;
-        db.createObjectStore("meta", { keyPath: "k" });
-        db.createObjectStore("projects", { keyPath: "id" });
-        db.createObjectStore("tasks", { keyPath: "id" });
-        db.createObjectStore("entries", { keyPath: "id" });
-        db.createObjectStore("ops", { keyPath: "seq", autoIncrement: true });
+        if (ev.oldVersion < 1) {
+          db.createObjectStore("meta", { keyPath: "k" });
+          db.createObjectStore("projects", { keyPath: "id" });
+          db.createObjectStore("tasks", { keyPath: "id" });
+          db.createObjectStore("entries", { keyPath: "id" });
+          db.createObjectStore("ops", { keyPath: "seq", autoIncrement: true });
+        }
+        // v2 (Phase 14): the day plan. Queued ops and the snapshot stay; the next refresh fills it.
+        if (ev.oldVersion < 2) db.createObjectStore("plan", { keyPath: "id" }).createIndex("day", "day");
       };
       req.onsuccess = () => {
         const db = req.result;
@@ -105,6 +110,7 @@
         projects: await getAll(s.projects),
         tasks: await getAll(s.tasks),
         entries: await getAll(s.entries),
+        plan: await getAll(s.plan),
         ops: await getAll(s.ops),
       };
     });
@@ -113,13 +119,16 @@
   // --- State shared with the Alpine components ---------------------------------------------
 
   const listeners = new Set();
-  let state = { meta: {}, projects: [], tasks: [], entries: [], ops: [] };
+  let state = { meta: {}, projects: [], tasks: [], entries: [], plan: [], ops: [] };
   const net = { online: navigator.onLine, signedOut: false, syncing: false, loaded: false };
 
+  // Bumped on every reload: caches over `state` key on it.
+  let version = 0;
   async function reload() {
     try {
       state = await snapshot();
     } catch (_) {}
+    version += 1;
     if (isOfflinePage()) C.applyTheme(document, state.meta.settings);
     net.loaded = true;
     for (const fn of listeners) {
@@ -136,8 +145,11 @@
 
   // --- Snapshot from the server ------------------------------------------------------------
 
-  /** Stores a server snapshot and re-applies the ops still queued on top of it. */
-  async function storeSnapshot(data, keepOps) {
+  /**
+   * Stores a server snapshot and re-applies the ops still queued on top of it. `remap` (item id →
+   * item id) retargets queued plan ops at the items the server merged their adds into.
+   */
+  async function storeSnapshot(data, keepOps, remap) {
     await tx(STORES, "readwrite", async (s) => {
       const acct = await done(s.meta.get("account"));
       const otherAccount = acct && acct.v && acct.v !== data.account;
@@ -147,9 +159,18 @@
       }
       let ops = otherAccount ? [] : await getAll(s.ops);
       if (keepOps) ops = ops.filter((o) => keepOps(o));
-      for (const n of ["projects", "tasks", "entries", "ops"]) s[n].clear();
+      if (remap && remap.size) {
+        ops = ops.map((o) => ({
+          ...o,
+          item_id: remap.get(o.item_id) || o.item_id,
+          after_id: remap.get(o.after_id) || o.after_id,
+        }));
+      }
+      for (const n of ["projects", "tasks", "entries", "plan", "ops"]) s[n].clear();
       for (const p of data.projects || []) s.projects.put(p);
-      for (const t of data.tasks || []) s.tasks.put(t);
+      const planned = C.applyPlanOps({ plan: data.plan || [], tasks: data.tasks || [] }, ops);
+      for (const t of planned.tasks) s.tasks.put(t);
+      for (const i of planned.plan) s.plan.put(i);
       const merged = C.applyOps(data.entries || [], ops);
       for (const e of merged) s.entries.put(e);
       for (const o of ops) s.ops.put(o);
@@ -202,9 +223,12 @@
   // --- The queue ----------------------------------------------------------------------------
 
   function describe(op) {
-    const task = state.tasks.find((t) => t.id === op.task_id);
+    const item = op.item_id ? state.plan.find((i) => i.id === op.item_id) : null;
+    const task = state.tasks.find((t) => t.id === (op.task_id || (item && item.task_id)));
     const what = {
       start: "Start", stop: "Stop", create_entry: "New entry", update_entry: "Edit", delete_entry: "Delete",
+      plan_add: "Plan", plan_move: "Reorder plan", plan_estimate: "Estimate", plan_remove: "Remove from plan",
+      plan_check: op.done ? "Check off" : "Uncheck", plan_carry: "Carry over",
     }[op.kind] || op.kind;
     const tz = (state.meta.settings && state.meta.settings.tz) || "UTC";
     const at = op.started_at || op.ended_at || op.client_ts;
@@ -215,10 +239,16 @@
   async function queue(fieldsList, extraMeta) {
     const ts = now();
     const ops = fieldsList.map((f) => C.makeOp(f, ts, C.newId()));
-    await tx(["entries", "ops", "meta"], "readwrite", async (s) => {
+    await tx(["entries", "plan", "tasks", "ops", "meta"], "readwrite", async (s) => {
       const entries = C.applyOps(await getAll(s.entries), ops);
       s.entries.clear();
       for (const e of entries) s.entries.put(e);
+      if (ops.some((o) => o.kind.startsWith("plan_"))) {
+        const planned = C.applyPlanOps({ plan: await getAll(s.plan), tasks: await getAll(s.tasks) }, ops);
+        s.plan.clear();
+        for (const i of planned.plan) s.plan.put(i);
+        for (const t of planned.tasks) s.tasks.put(t);
+      }
       for (const o of ops) s.ops.add(o);
       if (extraMeta) {
         for (const k of Object.keys(extraMeta)) await putMeta(s.meta, k, extraMeta[k]);
@@ -307,7 +337,13 @@
         }
         await tx(["meta"], "readwrite", (s) => putMeta(s.meta, "errors", errors.slice(-50)));
       }
-      await storeSnapshot(r.body.data, (o) => !sentIds.has(o.op_id));
+      // A plan_add merged into an item the server already had: later ops follow that item.
+      const remap = new Map();
+      for (const x of r.body.results) {
+        const op = x.merged_into && ops.find((o) => o.op_id === x.op_id);
+        if (op && op.item_id) remap.set(op.item_id, x.merged_into);
+      }
+      await storeSnapshot(r.body.data, (o) => !sentIds.has(o.op_id), remap);
       if (queued.length > ops.length) scheduleSync(0);
       return true;
     } catch (_) {
@@ -391,15 +427,20 @@
     const hadOps = state.ops.length > 0;
     const ok = await sync();
     // Changes made offline just landed: let the server-rendered parts show them.
-    if (hadOps && ok && signedIn() && window.htmx) window.htmx.trigger(document.body, "timer-changed");
+    if (hadOps && ok && signedIn() && window.htmx) {
+      window.htmx.trigger(document.body, "timer-changed");
+      window.htmx.trigger(document.body, "plan-changed");
+    }
   });
 
   // An online change (htmx) makes the snapshot stale: refresh it shortly after.
-  document.addEventListener("timer-changed", () => {
+  function refreshSoon() {
     if (!signedIn()) return;
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => refresh(), 1000);
-  });
+  }
+  document.addEventListener("timer-changed", refreshSoon);
+  document.addEventListener("plan-changed", refreshSoon);
   let refreshTimer = null;
 
   // An htmx request that couldn't reach the server: carry on offline.
@@ -459,6 +500,76 @@
     }
     out.sort((a, b) => a.label.localeCompare(b.label));
     return out;
+  }
+
+  // --- The day plan ----------------------------------------------------------------------------
+
+  const STATE_CHIPS = { active: ["now", "on"], overrun: ["over estimate", "warn"], missed: ["missed", "warn"] };
+
+  /** `day`'s timeline from the device's copy: blocks (ready to render) and the sums. */
+  let planCache = { key: "", view: null };
+  function planView(day, t) {
+    const key = `${version}|${day}|${t}`;
+    if (planCache.key !== key) planCache = { key, view: layPlan(day, t) };
+    return planCache.view;
+  }
+
+  function layPlan(day, t) {
+    const zone = tz();
+    const s = state.meta.settings || {};
+    const bounds = C.dayBounds(zone, day, s.day_start_min == null ? 480 : s.day_start_min, s.day_end_min == null ? 1320 : s.day_end_min);
+    const items = C.planDay(state.plan, day);
+    const task = (id) => state.tasks.find((x) => x.id === id) || null;
+    const spans = state.entries
+      .filter((e) => C.localDate(zone, e.started_at) === day)
+      .sort((a, b) => a.started_at - b.started_at)
+      .map((e) => ({ task_id: e.task_id, start: e.started_at, end: e.ended_at }));
+    const run = state.entries.find((e) => e.ended_at == null);
+    const running = run ? { task_id: run.task_id, started_at: run.started_at } : null;
+    const lay = C.layout(
+      items.map((i) => {
+        const tk = task(i.task_id);
+        const est = i.estimate_min != null ? i.estimate_min : tk && tk.estimate_min != null ? tk.estimate_min : null;
+        return { item_id: i.id, task_id: i.task_id, estimate_min: est, done: i.done_at != null };
+      }),
+      C.taskTimes(spans, t), running, t, bounds,
+    );
+    let lastHour = "";
+    const blocks = lay.blocks.map((b, k) => {
+      const item = items[k];
+      const tk = task(b.task_id);
+      const p = tk ? state.projects.find((x) => x.id === tk.project_id) : null;
+      const done = b.state === "done";
+      let cls = `block ${b.state}`;
+      if (b.state === "overrun") cls += " active";
+      if (!b.estimated) cls += " dashed";
+      if (done || b.state === "missed") cls += " o-50";
+      cls += ` t-${(p && p.color) || "none"}`;
+      const hour = C.localClock(zone, b.start).slice(0, 2);
+      const chip = STATE_CHIPS[b.state] || ["", ""];
+      const isRunning = !!running && running.task_id === b.task_id;
+      const view = {
+        id: b.item_id, task_id: b.task_id,
+        title: tk ? tk.title : "A task", project: p ? p.name : "",
+        initial: p ? Array.from(p.name)[0] || "" : "",
+        hour: hour === lastHour ? "" : hour,
+        span: `${C.localClock(zone, b.start)}–${C.localClock(zone, b.end)} (${C.formatDuration(b.end - b.start)})`,
+        cls, dur: Math.round((b.end - b.start) / C.MS_PER_MIN),
+        titleClass: done ? "strike" : "",
+        dashed: !b.estimated, chip: chip[0], chipClass: chip[1],
+        pressed: done ? "true" : "false", checkLabel: done ? "Mark not done" : "Mark done",
+        canStart: !done && !isRunning && !!tk && !!tk.startable,
+        canUp: k > 0, canDown: k < lay.blocks.length - 1,
+        pending: !!item.pending,
+      };
+      lastHour = hour;
+      return view;
+    });
+    return {
+      blocks, planned: C.formatDuration(lay.planned_ms), remaining: C.formatDuration(lay.remaining_ms),
+      tracked: C.formatDuration(lay.tracked_ms), dayStart: C.localClock(zone, bounds.start),
+      dayEnd: bounds.end >= bounds.day_to ? "24:00" : C.localClock(zone, bounds.end),
+    };
   }
 
   /** The session shown: one started on this device, else the server's (if still current). */
@@ -534,6 +645,12 @@
   // --- Alpine components ---------------------------------------------------------------------
 
   document.addEventListener("alpine:init", () => {
+    // `x-dur="expr"`: a timeline block's length in minutes → `--dur` (its height), as app.js
+    // does for server-rendered `data-dur`. CSSOM only: the CSP blocks style attributes.
+    window.Alpine.directive("dur", (el, { expression }, { effect, evaluateLater }) => {
+      const get = evaluateLater(expression);
+      effect(() => get((v) => el.style.setProperty("--dur", String(Number(v) || 0))));
+    });
     // Every signed-in page: offline badge, changes waiting, refused changes.
     window.Alpine.data("syncStatus", () => ({
       tick: 0,
@@ -777,6 +894,107 @@
         if ("Notification" in window && Notification.permission === "default") {
           Notification.requestPermission().catch(() => {});
         }
+      },
+      // Day plan (today, from the device's copy)
+      planTask: "",
+      get planDayKey() {
+        return C.localDate(tz(), this.t);
+      },
+      get plan() {
+        // Laid out per minute: the clock ticks every second, the timeline needn't.
+        const minute = Math.floor(this.t / C.MS_PER_MIN) * C.MS_PER_MIN;
+        void this.tick;
+        return planView(this.planDayKey, minute);
+      },
+      get blocks() {
+        return this.plan.blocks;
+      },
+      get hasPlan() {
+        return this.blocks.length > 0;
+      },
+      get noPlan() {
+        return this.ready && !this.hasPlan;
+      },
+      get dayStartLabel() {
+        return this.plan.dayStart;
+      },
+      get dayEndLabel() {
+        return this.plan.dayEnd;
+      },
+      get plannedLabel() {
+        return this.plan.planned;
+      },
+      get remainingLabel() {
+        return this.plan.remaining;
+      },
+      get trackedLabel() {
+        return this.plan.tracked;
+      },
+      get plannable() {
+        if (this.tick < 0) return [];
+        const taken = new Set(C.planDay(state.plan, this.planDayKey).map((i) => i.task_id));
+        return taskChoices(null).filter((c) => !taken.has(c.id));
+      },
+      get hasPlannable() {
+        return this.plannable.length > 0;
+      },
+      get carryItems() {
+        if (this.tick < 0) return [];
+        const day = this.planDayKey;
+        const s = state.meta.settings || {};
+        if (s.carry_dismissed_day === day || state.meta.carry_hidden_day === day) return [];
+        return C.carryCandidates(state.plan, state.tasks, C.prevDay(day), day);
+      },
+      get hasCarry() {
+        return this.carryItems.length > 0;
+      },
+      get carryLabel() {
+        const n = this.carryItems.length;
+        return `${n} task${n === 1 ? "" : "s"} left from yesterday.`;
+      },
+      async addToPlan() {
+        const task = this.planTask;
+        if (!this.plannable.some((c) => c.id === task)) return;
+        this.planTask = "";
+        await queue([{ kind: "plan_add", item_id: C.newId(), day: this.planDayKey, task_id: task }]);
+      },
+      async checkItem(ev) {
+        const it = state.plan.find((i) => i.id === ev.currentTarget.dataset.id);
+        if (!it) return;
+        await queue([{ kind: "plan_check", item_id: it.id, done: it.done_at == null }]);
+      },
+      async moveItem(ev) {
+        const id = ev.currentTarget.dataset.id;
+        const ids = C.planDay(state.plan, this.planDayKey).map((i) => i.id);
+        const k = ids.indexOf(id);
+        const up = ev.currentTarget.dataset.dir === "up";
+        if (k < 0 || (up && k === 0) || (!up && k === ids.length - 1)) return;
+        const after = up ? (k >= 2 ? ids[k - 2] : null) : ids[k + 1];
+        await queue([{ kind: "plan_move", item_id: id, after_id: after }]);
+      },
+      async estimateItem(ev) {
+        const min = Number(ev.currentTarget.dataset.min);
+        if (!(min > 0)) return;
+        await queue([{ kind: "plan_estimate", item_id: ev.currentTarget.dataset.id, estimate_min: min }]);
+      },
+      async removeItem(ev) {
+        await queue([{ kind: "plan_remove", item_id: ev.currentTarget.dataset.id }]);
+      },
+      async startItem(ev) {
+        const task = ev.currentTarget.dataset.task;
+        if (!state.tasks.some((x) => x.id === task && x.startable)) return;
+        await queue([{ kind: "start", entry_id: C.newId(), task_id: task, started_at: now(), source: "timer" }], { local_session: null, session: null });
+      },
+      async carry() {
+        const c = this.carryItems;
+        if (!c.length) return;
+        await queue([{ kind: "plan_carry", day: this.planDayKey, item_ids: c.map(() => C.newId()), task_ids: c.map((i) => i.task_id) }]);
+      },
+      async dismissCarry() {
+        // Only on this device: there is no sync op for the dismissal (online it's a plain form).
+        const day = this.planDayKey;
+        await tx(["meta"], "readwrite", (s) => putMeta(s.meta, "carry_hidden_day", day));
+        await reload();
       },
       // Today
       get today() {

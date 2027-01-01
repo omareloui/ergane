@@ -21,6 +21,8 @@ pub struct OpResult {
     /// `applied`, `duplicate`, `ignored` (a newer write won), `rejected`
     pub status: str
     @std.Json(omit_empty) pub reason: str = ""
+    /// `plan_add` of a task already planned that day: the item it moved instead.
+    @std.Json(omit_empty) pub merged_into: str = ""
 }
 
 priv fn result(op_id: str, status: str, reason: str) -> OpResult {
@@ -152,6 +154,7 @@ priv fn apply_one(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64, cap: i64) -> O
         .CreateEntry => apply_create(tx, op, now)?
         .UpdateEntry => apply_update(tx, op, now)?
         .DeleteEntry => apply_delete(tx, op, now)?
+        _ => apply_plan_op(tx, op, now)?
     }
 }
 
@@ -315,6 +318,9 @@ pub struct OfflineTask {
     pub title: str
     pub project_id: str
     pub startable: i64
+    /// `open`, `done` or `archived` (a plan check moves open ↔ done).
+    pub status: str = "open"
+    pub estimate_min: Option<i64> = .None
 }
 
 /// An entry as the offline page needs it.
@@ -363,7 +369,8 @@ pub fn offline_projects() -> Vec<OfflineProject> needs { sql.Db } fails { sql.Er
 pub fn offline_tasks() -> Vec<OfflineTask> needs { sql.Db } fails { sql.Error } {
     sql"""
         SELECT t.id AS id, t.title AS title, t.project_id AS project_id,
-          CASE WHEN t.status = 'open' THEN 1 ELSE 0 END AS startable
+          CASE WHEN t.status = 'open' THEN 1 ELSE 0 END AS startable, t.status AS status,
+          t.estimate_min AS estimate_min
         FROM tasks t JOIN projects p ON p.id = t.project_id
         WHERE p.archived_at IS NULL
         ORDER BY t.created_at, t.rowid

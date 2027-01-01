@@ -45,6 +45,11 @@ pub struct OfflineSettings {
     pub max_timer_min: i64
     /// `system`, `dark` or `light`: `/offline` applies it (static/offline.js).
     pub theme: str
+    /// The working day, local minutes after midnight (the offline timeline).
+    pub day_start_min: i64 = 480
+    pub day_end_min: i64 = 1320
+    /// The day the carry-over prompt was dismissed for (`YYYY-MM-DD`), if any.
+    pub carry_dismissed_day: Option<str> = .None
 }
 
 /// What a device keeps offline. `account` tells a device whose data it holds (a short hash of
@@ -59,6 +64,8 @@ pub struct OfflineData {
     pub tasks: Vec<ergane.store.tenant.OfflineTask>
     pub entries: Vec<ergane.store.tenant.OfflineEntry>
     pub session: Option<ergane.store.tenant.OfflineSession>
+    /// Live plan items for yesterday, today and tomorrow in the user's zone.
+    pub plan: Vec<ergane.store.tenant.OfflinePlanItem> = []
 }
 
 @derive(std.Json, Eq, Show)
@@ -80,7 +87,7 @@ priv fn json_error(status: u16, error: str) -> http.Response {
 }
 
 /// Answers an offline API route inside the tenant scope.
-pub fn offline_api(req: http.Request, user: UserCtx, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+pub fn offline_api(req: http.Request, user: UserCtx, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     match req.route_id {
         ROUTE_OFFLINE_DATA => {
             let data = offline_data(user, now)?
@@ -91,7 +98,8 @@ pub fn offline_api(req: http.Request, user: UserCtx, now: i64) -> http.Response 
     }
 }
 
-priv fn offline_data(user: UserCtx, now: i64) -> OfflineData needs { sql.Db } fails { sql.Error } {
+priv fn offline_data(user: UserCtx, now: i64) -> OfflineData needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let dismissed = ergane.store.tenant.carry_dismissed_day()?
     let settings = match ergane.store.tenant.get_settings()? {
         .Some(s) => OfflineSettings {
             tz: s.tz.clone(),
@@ -102,13 +110,19 @@ priv fn offline_data(user: UserCtx, now: i64) -> OfflineData needs { sql.Db } fa
             pomo_cycles_before_long: s.pomo_cycles_before_long,
             max_timer_min: s.max_timer_min,
             theme: s.theme.clone(),
+            day_start_min: s.day_start_min,
+            day_end_min: s.day_end_min,
+            carry_dismissed_day: dismissed,
         }
         .None => OfflineSettings {
             tz: "UTC", week_start: 1, pomo_work_min: 25, pomo_short_break_min: 5,
             pomo_long_break_min: 15, pomo_cycles_before_long: 4, max_timer_min: 600,
-            theme: "system",
+            theme: "system", day_start_min: 480, day_end_min: 1320, carry_dismissed_day: .None,
         }
     }
+    let today = ergane.domain.local_date(user_time()?.tz, now)
+    let from = ergane.domain.format_date(ergane.domain.add_days(today, -1))
+    let to = ergane.domain.format_date(ergane.domain.add_days(today, 1))
     OfflineData {
         now,
         account: account_tag(user.user_id),
@@ -118,13 +132,14 @@ priv fn offline_data(user: UserCtx, now: i64) -> OfflineData needs { sql.Db } fa
         tasks: ergane.store.tenant.offline_tasks()?,
         entries: ergane.store.tenant.offline_entries(now - OFFLINE_DAYS * ergane.domain.MS_PER_DAY)?,
         session: ergane.store.tenant.offline_session()?,
+        plan: ergane.store.tenant.offline_plan(from, to)?,
     }
 }
 
 /// `POST /api/sync`: `{"account": "…", "ops": [...]}` → per-op results and a fresh snapshot.
 /// The whole batch is refused (400) when it isn't a well-formed batch, and 409 when it was
 /// queued under another account on this browser.
-priv fn sync(req: http.Request, user: UserCtx, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+priv fn sync(req: http.Request, user: UserCtx, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let batch = match ergane.domain.read_sync_batch(req.body_bytes()) {
         .Ok(b) => b
         .Err(_) => return json_error(400, "bad_batch")
