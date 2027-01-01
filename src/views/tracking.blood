@@ -52,7 +52,7 @@ priv fn timer_clock(t: TimerBarView, class: str) -> html.Html {
 priv fn stop_form(csrf: str, class: str) -> html.Html {
     html"""
         <form method="post" action="/timer/stop" hx-post="/timer/stop" hx-swap="none" class="inline">
-        ${csrf_input(csrf)}<button type="submit" class="$class">Stop</button>
+        ${csrf_input(csrf)}<button type="submit" class="$class">${icon("stop")}Stop</button>
         </form>
         """
 }
@@ -63,17 +63,17 @@ pub fn timer_bar(t: Option<TimerBarView>, csrf: str) -> html.Html {
     let inner = match t {
         .Some(r) => match r.session {
             .Some(s) => html"""
-                <div class="timer-bar session">
-                <a class="grow" href="/projects/${r.project_id}"><strong>${r.task_title}</strong> <small class="muted">${session_caption(s)}</small></a>
-                ${session_clock(s, r.task_title, r.now, "elapsed")}
-                ${session_actions(s, csrf, "primary")}
+                <div class="timer-bar">
+                <a class="grow min-0 trunc" href="/projects/${r.project_id}"><strong>${r.task_title}</strong> <small class="fg-2">${session_caption(s)}</small></a>
+                ${session_clock(s, r.task_title, r.now, "tnum fw-6")}
+                ${session_actions(s, csrf, "btn primary sm")}
                 </div>
                 """
             .None => html"""
                 <div class="timer-bar">
-                <a class="grow" href="/projects/${r.project_id}"><strong>${r.task_title}</strong> <small class="muted">${r.project_name}</small></a>
-                ${timer_clock(r, "elapsed")}
-                ${stop_form(csrf, "primary")}
+                <a class="grow min-0 trunc" href="/projects/${r.project_id}"><strong>${r.task_title}</strong> <small class="fg-2">${r.project_name}</small></a>
+                ${timer_clock(r, "tnum fw-6")}
+                ${stop_form(csrf, "btn primary sm")}
                 </div>
                 """
         }
@@ -103,14 +103,14 @@ priv fn session_actions(s: SessionBar, csrf: str, class: str) -> html.Html {
     let skip = if s.on_break {
         html"""
             <form method="post" action="/sessions/skip" hx-post="/sessions/skip" hx-swap="none" class="inline">
-            ${csrf_input(csrf)}<button type="submit">Skip break</button>
+            ${csrf_input(csrf)}<button type="submit" class="btn sm">Skip break</button>
             </form>
             """
     } else { html.Html.empty() }
     html"""
         $skip
         <form method="post" action="/sessions/stop" hx-post="/sessions/stop" hx-swap="none" class="inline">
-        ${csrf_input(csrf)}<button type="submit" class="$class">Stop</button>
+        ${csrf_input(csrf)}<button type="submit" class="$class">${icon("stop")}Stop</button>
         </form>
         """
 }
@@ -120,17 +120,17 @@ pub fn pomodoro_button(task_id: str, csrf: str, back: str) -> html.Html {
     html"""
         <form method="post" action="/tasks/$task_id/pomodoro" hx-post="/tasks/$task_id/pomodoro" hx-swap="none" class="inline">
         ${csrf_input(csrf)}<input type="hidden" name="back" value="$back">
-        <button type="submit" class="icon" title="Start a pomodoro" aria-label="Start a pomodoro">🍅</button>
+        <button type="submit" class="btn ghost icon" title="Start a pomodoro" aria-label="Start a pomodoro">${icon("tomato")}</button>
         </form>
         """
 }
 
 /// A start button for a task. `back` is where plain (no-JS) forms return to.
-pub fn start_button(task_id: str, csrf: str, back: str, label: str) -> html.Html {
+pub fn start_button(task_id: str, csrf: str, back: str) -> html.Html {
     html"""
         <form method="post" action="/tasks/$task_id/start" hx-post="/tasks/$task_id/start" hx-swap="none" class="inline">
         ${csrf_input(csrf)}<input type="hidden" name="back" value="$back">
-        <button type="submit" class="icon start" title="Start timer" aria-label="Start timer">$label</button>
+        <button type="submit" class="btn icon round accent" title="Start timer" aria-label="Start timer">${icon("play")}</button>
         </form>
         """
 }
@@ -161,37 +161,43 @@ priv fn entry_meta(e: EntryItem) -> html.Html {
         .None => "now"
     }
     let note = match e.note {
-        .Some(n) => html"<span class=\"note\">$n</span>"
+        .Some(n) => html"<span class=\"fg min-0\">$n</span>"
         .None => html.Html.empty()
     }
     let money = match e.earnings {
         .Some(m) => html"<span>$m</span>"
         .None => html.Html.empty()
     }
-    let overlap = if e.overlaps { html"<span class=\"badge\" title=\"This entry overlaps another one\">overlaps</span>" } else { html.Html.empty() }
-    let flag = if e.flagged { html"<span class=\"badge\">needs review</span>" } else { html.Html.empty() }
-    let running = if e.end.is_none() { html"<span class=\"badge live\">running</span>" } else { html.Html.empty() }
-    html"<span class=\"meta\"><span>${e.start}–$end</span>$money$running$overlap$flag$note</span>"
+    let overlap = if e.overlaps { html"<span class=\"chip warn\" title=\"This entry overlaps another one\">overlaps</span>" } else { html.Html.empty() }
+    let flag = if e.flagged { html"<span class=\"chip warn\">needs review</span>" } else { html.Html.empty() }
+    let running = if e.end.is_none() { html"<span class=\"chip on\">running</span>" } else { html.Html.empty() }
+    html"<span class=\"row wrap gap-2 t-sm fg-2\"><span class=\"tnum\">${e.start}–$end</span>$money$running$overlap$flag$note</span>"
 }
 
-/// One entry row with edit and delete (delete answers with the undo toast).
+/// One entry row with edit and delete (delete answers with the undo toast). Put rows in
+/// `entry_list`: it carries the delete's htmx target and swap for every row.
 pub fn entry_row(e: EntryItem, csrf: str, show_project: bool) -> html.Html {
     let project = if show_project {
-        html" <a class=\"muted\" href=\"/projects/${e.project_id}\">${e.project_name}</a>"
+        html" <a class=\"fg-2 t-sm\" href=\"/projects/${e.project_id}\">${e.project_name}</a>"
     } else {
         html.Html.empty()
     }
     html"""
-        <li class="row entry" id="entry-${e.id}">
-        <div class="grow"><strong>${e.task_title}</strong>$project
+        <li class="row gap-2 py-2" id="entry-${e.id}">
+        <div class="grow min-0"><strong>${e.task_title}</strong>$project
         ${entry_meta(e)}</div>
-        <span class="dur">${e.duration}</span>
-        <a href="/entries/${e.id}/edit" class="button quiet">Edit</a>
-        <form method="post" action="/entries/${e.id}/delete" hx-delete="/entries/${e.id}" hx-target="#toast" hx-swap="innerHTML" class="inline">
-        ${csrf_input(csrf)}<button type="submit" class="quiet">Delete</button>
+        <span class="tnum fw-6 nowrap">${e.duration}</span>
+        <a href="/entries/${e.id}/edit" class="btn ghost icon sm" aria-label="Edit">${icon("edit")}</a>
+        <form method="post" action="/entries/${e.id}/delete" hx-delete="/entries/${e.id}" class="inline">
+        ${csrf_input(csrf)}<button type="submit" class="btn ghost icon sm" aria-label="Delete">${icon("trash")}</button>
         </form>
         </li>
         """
+}
+
+/// Entry rows in a card; deletes answer into `#toast`.
+pub fn entry_list(rows: Vec<html.Html>) -> html.Html {
+    html"<ul class=\"card py-1 divide\" hx-target=\"#toast\" hx-swap=\"innerHTML\">$rows</ul>"
 }
 
 /// The toast after a delete, with undo.
@@ -200,7 +206,7 @@ pub fn deleted_toast(id: str, csrf: str) -> html.Html {
         <div class="toast" role="status" x-data="toast">
         <span>Entry deleted.</span>
         <form method="post" action="/entries/$id/restore" hx-post="/entries/$id/restore" hx-target="#toast" hx-swap="innerHTML" class="inline">
-        ${csrf_input(csrf)}<button type="submit">Undo</button>
+        ${csrf_input(csrf)}<button type="submit" class="btn sm">${icon("undo")}Undo</button>
         </form>
         </div>
         """
@@ -213,22 +219,22 @@ priv fn flagged_section(items: Vec<EntryItem>, cap_label: str, csrf: str) -> htm
     for e in items {
         let end = e.end.clone() ?? ""
         rows.push(html"""
-            <li class="row">
-            <div class="grow"><strong>${e.task_title}</strong> <small class="muted">${e.project_name}</small>
-            <span class="meta"><span>${e.day}</span><span>${e.start}–$end</span><span>${e.duration}</span></span></div>
-            <div class="actions">
+            <li class="col gap-2 py-3">
+            <div><strong>${e.task_title}</strong> <small class="fg-2">${e.project_name}</small>
+            <span class="row wrap gap-2 t-sm fg-2 tnum"><span>${e.day}</span><span>${e.start}–$end</span><span>${e.duration}</span></span></div>
+            <div class="row wrap gap-2">
             ${review_button(e.id, "keep", "Keep", csrf)}
             ${review_button(e.id, "trim", "Trim to $cap_label", csrf)}
-            <a class="button" href="/entries/${e.id}/edit">Set end</a>
+            <a class="btn sm" href="/entries/${e.id}/edit">Set end</a>
             </div>
             </li>
             """)
     }
     html"""
-        <section class="card flagged" id="review">
+        <section class="card alert danger mb-4" id="review">
         <h2>Forgot to stop?</h2>
-        <p class="muted">These timers ran longer than $cap_label. Keep the time, trim it, or set the real end.</p>
-        <ul class="list">$rows</ul>
+        <p class="fg-2 t-sm">These timers ran longer than $cap_label. Keep the time, trim it, or set the real end.</p>
+        <ul class="divide">$rows</ul>
         </section>
         """
 }
@@ -237,7 +243,7 @@ priv fn review_button(id: str, action: str, label: str, csrf: str) -> html.Html 
     html"""
         <form method="post" action="/entries/$id/review" class="inline">
         ${csrf_input(csrf)}<input type="hidden" name="action" value="$action">
-        <button type="submit">$label</button>
+        <button type="submit" class="btn sm">$label</button>
         </form>
         """
 }
@@ -273,19 +279,19 @@ pub fn track_page(v: TrackView, nav: NavUser) -> html.Html {
     let running = match v.running {
         .Some(r) => match r.session {
             .Some(s) => html"""
-                <section class="card running session">
-                <p class="muted">${session_caption(s)}</p>
-                <p class="task"><strong>${r.task_title}</strong> <a class="muted" href="/projects/${r.project_id}">${r.project_name}</a></p>
-                ${session_clock(s, r.task_title, r.now, "big-clock")}
-                <div class="actions">${session_actions(s, csrf, "primary wide")}</div>
+                <section class="card glow hero col ai-c gap-2 tc mb-4">
+                <p class="chip">${icon("tomato")}${session_caption(s)}</p>
+                <p><strong>${r.task_title}</strong> <a class="fg-2" href="/projects/${r.project_id}">${r.project_name}</a></p>
+                ${session_clock(s, r.task_title, r.now, "led t-3xl")}
+                <div class="row wrap jc-c gap-2 w-full">${session_actions(s, csrf, "btn primary grow")}</div>
                 </section>
                 """
             .None => html"""
-                <section class="card running">
-                <p class="muted">Running</p>
-                <p class="task"><strong>${r.task_title}</strong> <a class="muted" href="/projects/${r.project_id}">${r.project_name}</a></p>
-                ${timer_clock(r, "big-clock")}
-                ${stop_form(csrf, "primary wide")}
+                <section class="card glow hero col ai-c gap-2 tc mb-4">
+                <p class="chip on">Running</p>
+                <p><strong>${r.task_title}</strong> <a class="fg-2" href="/projects/${r.project_id}">${r.project_name}</a></p>
+                ${timer_clock(r, "led t-3xl")}
+                ${stop_form(csrf, "btn primary w-full")}
                 </section>
                 """
         }
@@ -295,16 +301,16 @@ pub fn track_page(v: TrackView, nav: NavUser) -> html.Html {
     for t in v.recent {
         if v.running_task_id == .Some(t.id.clone()) { continue }
         recent.push(html"""
-            <li class="row">${start_button(t.id, csrf, "/track", "▶")}${pomodoro_button(t.id, csrf, "/track")}<span class="grow">${t.title} <small class="muted">${t.project_name}</small></span></li>
+            <li class="row gap-2 py-2">${start_button(t.id, csrf, "/track")}${pomodoro_button(t.id, csrf, "/track")}<span class="grow min-0">${t.title} <small class="fg-2">${t.project_name}</small></span></li>
             """)
     }
     let recent_block = if recent.is_empty() {
         html.Html.empty()
     } else {
-        html"<h2>Recent</h2><ul class=\"list\">$recent</ul>"
+        html"<section class=\"mb-4\"><h2 class=\"t-xs fw-6 upper fg-2 mb-2\">Recent</h2><ul class=\"card py-1 divide\">$recent</ul></section>"
     }
     let start_any = if v.tasks.is_empty() {
-        html"<p class=\"empty\">No open tasks yet. Add tasks to a <a href=\"/projects\">project</a> to track time on them.</p>"
+        html"<p class=\"card fg-2 mb-4\">No open tasks yet. Add tasks to a <a href=\"/projects\">project</a> to track time on them.</p>"
     } else {
         let opts: Vec<(str, str, bool)> = []
         for t in v.tasks {
@@ -315,19 +321,19 @@ pub fn track_page(v: TrackView, nav: NavUser) -> html.Html {
             minutes.push(("$m", "$m min", m == 30))
         }
         html"""
-            <form method="post" action="/timer/start" hx-post="/timer/start" hx-swap="none" class="start-any stack" x-data="startMode">
+            <form method="post" action="/timer/start" hx-post="/timer/start" hx-swap="none" class="card col gap-3 mb-4" x-data="startMode">
             ${csrf_input(csrf)}
             <select name="task_id" aria-label="Task">${Options { items: opts }}</select>
-            <div class="segmented" role="radiogroup" aria-label="Mode">
-            <label><input type="radio" name="mode" value="timer" checked x-on:change="pick"> Timer</label>
-            <label><input type="radio" name="mode" value="pomodoro" x-on:change="pick"> Pomodoro</label>
-            <label><input type="radio" name="mode" value="countdown" x-on:change="pick"> Countdown</label>
+            <div class="seg" role="radiogroup" aria-label="Mode">
+            <label><input type="radio" name="mode" value="timer" checked x-on:change="pick"><span>Timer</span></label>
+            <label><input type="radio" name="mode" value="pomodoro" x-on:change="pick"><span>Pomodoro</span></label>
+            <label><input type="radio" name="mode" value="countdown" x-on:change="pick"><span>Countdown</span></label>
             </div>
-            <div class="inline-field" x-show="countdown" x-cloak>
+            <div class="g-2 gap-2" x-show="countdown" x-cloak>
             <select name="minutes" aria-label="Countdown length">${Options { items: minutes }}</select>
-            <input type="number" name="custom_minutes" min="1" max="${ergane.domain.MAX_COUNTDOWN_MIN}" inputmode="numeric" placeholder="or minutes" aria-label="Custom minutes" class="narrow">
+            <input type="number" name="custom_minutes" min="1" max="${ergane.domain.MAX_COUNTDOWN_MIN}" inputmode="numeric" placeholder="or minutes" aria-label="Custom minutes">
             </div>
-            <button type="submit" class="primary">Start</button>
+            <button type="submit" class="btn primary">${icon("play")}Start</button>
             </form>
             """
     }
@@ -336,19 +342,19 @@ pub fn track_page(v: TrackView, nav: NavUser) -> html.Html {
         rows.push(entry_row(e, csrf, true))
     }
     let today = if rows.is_empty() {
-        html"<p class=\"empty\">Nothing tracked today.</p>"
+        html"<p class=\"fg-2 py-3\">Nothing tracked today.</p>"
     } else {
-        html"<ul class=\"list\">$rows</ul>"
+        entry_list(rows)
     }
     let body = html"""
         <main>
+        ${topbar("Today", html"<a class=\"btn\" href=\"/entries/new?date=${v.today_date}\">${icon("plus")}Entry</a>")}
         <div id="track" hx-get="/track" hx-select="#track" hx-target="this" hx-swap="outerHTML" hx-trigger="timer-changed from:body">
         ${flagged_section(v.flagged, v.cap_label, csrf)}
         $running
         $start_any
         $recent_block
-        <div class="head"><h2>Today</h2><a class="button" href="/entries/new?date=${v.today_date}">Add entry</a></div>
-        <p class="totals"><span>Today <strong>${v.today_total}</strong></span><span>This week <strong>${v.week_total}</strong></span></p>
+        <div class="row wrap gap-2 mb-2"><span class="chip">Today <strong>${v.today_total}</strong></span><span class="chip">This week <strong>${v.week_total}</strong></span></div>
         $today
         </div>
         </main>
@@ -383,7 +389,7 @@ pub fn entry_form_page(f: EntryFormView, nav: NavUser) -> html.Html {
     }
     let rate = match f.rate {
         .Some(r) => html"""
-            <label>Rate (${f.currency}/h, blank = the task's current rate)
+            <label class="field"><span>Rate (${f.currency}/h, blank = the task's current rate)</span>
             <input name="rate" value="$r" inputmode="decimal" autocomplete="off"></label>
             """
         .None => html.Html.empty()
@@ -391,23 +397,23 @@ pub fn entry_form_page(f: EntryFormView, nav: NavUser) -> html.Html {
     let end_hint = if f.running { "End (blank keeps it running)" } else { "End" }
     let body = html"""
         <main>
-        <p><a href="/track">← Track</a></p>
-        <h1>$title</h1>
-        <form method="post" action="$action" class="card stack">
+        ${back_link("/track", "Today")}
+        ${topbar(title, html.Html.empty())}
+        <form method="post" action="$action" class="card col gap-4">
         ${csrf_input(nav.csrf)}
         ${error_box(f.error)}
-        <label>Task <select name="task_id" required>${Options { items: f.tasks.clone() }}</select></label>
-        <label>Date <input type="date" name="date" value="${f.date}" required></label>
-        <div class="pair">
-        <label>Start <input type="time" name="start" value="${f.start}"></label>
-        <label>$end_hint <input type="time" name="end" value="${f.end}"></label>
+        <label class="field"><span>Task</span><select name="task_id" required>${Options { items: f.tasks.clone() }}</select></label>
+        <label class="field"><span>Date</span><input type="date" name="date" value="${f.date}" required></label>
+        <div class="g-2 gap-3">
+        <label class="field"><span>Start</span><input type="time" name="start" value="${f.start}"></label>
+        <label class="field"><span>$end_hint</span><input type="time" name="end" value="${f.end}"></label>
         </div>
-        <label>Or duration <input name="duration" value="${f.duration}" placeholder="1:30, 90m or 1.5h" autocomplete="off"></label>
-        <p class="muted small">An end before the start is the next day. A duration alone ends now
-        (today) or starts at 09:00 (other days). Overlapping entries are allowed.</p>
+        <label class="field"><span>Or duration</span><input name="duration" value="${f.duration}" placeholder="1:30, 90m or 1.5h" autocomplete="off">
+        <span class="hint">An end before the start is the next day. A duration alone ends now
+        (today) or starts at 09:00 (other days). Overlapping entries are allowed.</span></label>
         $rate
-        <label>Note <textarea name="note" rows="2" maxlength="4000">${f.note}</textarea></label>
-        <button type="submit" class="primary">$button</button>
+        <label class="field"><span>Note</span><textarea name="note" rows="2" maxlength="4000">${f.note}</textarea></label>
+        <button type="submit" class="btn primary">$button</button>
         </form>
         </main>
         """
@@ -444,34 +450,34 @@ pub fn project_entries_page(v: ProjectEntriesView, nav: NavUser) -> html.Html {
     for e in v.items {
         if e.day != day {
             day = e.day.clone()
-            rows.push(html"<li class=\"day\">$day</li>")
+            rows.push(html"<li class=\"t-xs fw-6 upper fg-2 pt-4 pb-1\">$day</li>")
         }
         rows.push(entry_row(e, csrf, false))
     }
     let list = if rows.is_empty() {
-        html"<p class=\"empty\">No entries in this range.</p>"
+        html"<p class=\"fg-2 py-3\">No entries in this range.</p>"
     } else {
-        html"<ul class=\"list\">$rows</ul>"
+        entry_list(rows)
     }
     let earnings = match v.earnings {
-        .Some(m) => html"<span>Earned <strong>$m</strong></span>"
+        .Some(m) => html"<span class=\"chip\">Earned <strong>$m</strong></span>"
         .None => html.Html.empty()
     }
-    let prev = if v.page > 1 { html"<a class=\"button\" href=\"${page_link(v, v.page - 1)}\">← Newer</a>" } else { html.Html.empty() }
-    let next = if v.has_next { html"<a class=\"button\" href=\"${page_link(v, v.page + 1)}\">Older →</a>" } else { html.Html.empty() }
+    let prev = if v.page > 1 { html"<a class=\"btn\" href=\"${page_link(v, v.page - 1)}\">← Newer</a>" } else { html.Html.empty() }
+    let next = if v.has_next { html"<a class=\"btn\" href=\"${page_link(v, v.page + 1)}\">Older →</a>" } else { html.Html.empty() }
     let body = html"""
         <main>
-        <p><a href="/projects/${v.project_id}">← ${v.project_name}</a></p>
-        <div class="head"><h1>Entries</h1><a class="button" href="/entries/new">Add entry</a></div>
-        <form method="get" action="/projects/${v.project_id}/entries" class="filters">
-        <label>From <input type="date" name="from" value="${v.from}"></label>
-        <label>To <input type="date" name="to" value="${v.to}"></label>
-        <button type="submit">Show</button>
+        ${back_link("/projects/${v.project_id}", v.project_name)}
+        ${topbar("Entries", html"<a class=\"btn\" href=\"/entries/new\">${icon("plus")}Entry</a>")}
+        <form method="get" action="/projects/${v.project_id}/entries" class="g-2 md:g-3 gap-2 ai-e mb-4">
+        <label class="field"><span>From</span><input type="date" name="from" value="${v.from}"></label>
+        <label class="field"><span>To</span><input type="date" name="to" value="${v.to}"></label>
+        <button type="submit" class="btn span-all">Show</button>
         </form>
         <div id="entries" hx-get="${v.self_url}" hx-select="#entries" hx-target="this" hx-swap="outerHTML" hx-trigger="timer-changed from:body">
-        <p class="totals"><span>Tracked <strong>${v.total}</strong></span><span>Billable <strong>${v.billable}</strong></span>$earnings</p>
+        <p class="row wrap gap-2 mb-2"><span class="chip">Tracked <strong>${v.total}</strong></span><span class="chip">Billable <strong>${v.billable}</strong></span>$earnings</p>
         $list
-        <div class="actions">$prev$next</div>
+        <div class="row gap-2 jc-sb mt-4">$prev$next</div>
         </div>
         </main>
         """
@@ -484,12 +490,12 @@ pub fn project_entries_page(v: ProjectEntriesView, nav: NavUser) -> html.Html {
 /// get the new rate. Hidden without JS, where "future only" applies.
 pub fn retro_fieldset() -> html.Html {
     html"""
-        <fieldset class="stack retro" x-show="rateChanged" x-cloak>
+        <fieldset class="col gap-2 card bg-2" x-show="rateChanged" x-cloak>
         <legend>Apply the new rate to</legend>
-        <label class="check"><input type="radio" name="apply" value="future" checked> New entries only</label>
-        <label class="check"><input type="radio" name="apply" value="all"> All entries, past ones too</label>
-        <label class="check"><input type="radio" name="apply" value="since"> Entries since
-        <input type="date" name="since_date" class="narrow" aria-label="Since date"></label>
+        <label class="row gap-2"><input type="radio" name="apply" value="future" checked> New entries only</label>
+        <label class="row gap-2"><input type="radio" name="apply" value="all"> All entries, past ones too</label>
+        <label class="row wrap gap-2"><input type="radio" name="apply" value="since"> Entries since
+        <input type="date" name="since_date" class="grow min-0" aria-label="Since date"></label>
         </fieldset>
         """
 }

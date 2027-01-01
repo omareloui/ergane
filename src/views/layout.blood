@@ -12,6 +12,11 @@ pub struct NavUser {
     pub bar: bool
     /// The server can send push notifications (VAPID keys configured).
     pub push: bool = false
+    /// `system`, `dark` or `light` (the profile setting, already validated).
+    pub theme: str = "system"
+    /// Which shell item is current: `today`, `dashboard`, `projects`, `clients`, `categories`,
+    /// `settings`, or empty. The tab bar shows the last three as More.
+    pub section: str = ""
 }
 
 @derive(std.Json)
@@ -19,23 +24,47 @@ priv struct CsrfHeaders {
     @std.Json(rename: "X-CSRF-Token") token: str
 }
 
-/// Wraps `body` in the HTML shell: meta, stylesheet, vendored htmx + Alpine (CSP build), and the
-/// nav when someone is signed in.
+/// `dark`/`light` force a theme; anything else follows the device.
+priv fn theme_attr(theme: str) -> str {
+    if theme == "dark" || theme == "light" { theme.clone() } else { "system" }
+}
+
+/// Browser chrome color: one for a forced theme, one per scheme for `system`.
+priv fn theme_color(theme: str) -> html.Html {
+    if theme == "dark" {
+        html"<meta name=\"theme-color\" content=\"#0b0b0f\">"
+    } else if theme == "light" {
+        html"<meta name=\"theme-color\" content=\"#f6f6f8\">"
+    } else {
+        html"""
+            <meta name="theme-color" content="#f6f6f8" media="(prefers-color-scheme: light)">
+            <meta name="theme-color" content="#0b0b0f" media="(prefers-color-scheme: dark)">
+            """
+    }
+}
+
+/// Wraps `body` in the HTML shell: meta, stylesheet, vendored htmx + Alpine (CSP build), and,
+/// when someone is signed in, the app shell (icon rail on md+, bottom tab bar on phones).
 pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
+    let theme = match user {
+        .Some(u) => theme_attr(u.theme)
+        .None => "system"
+    }
     let head = html"""
         <!DOCTYPE html>
-        <html lang="en">
+        <html lang="en" data-theme="$theme">
         <head>
         <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
         <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false}'>
         <title>$title · Ergane</title>
         <link rel="stylesheet" href="/static/app.css">
         <link rel="manifest" href="/manifest.webmanifest">
         <link rel="icon" href="/static/icons/icon.svg" type="image/svg+xml">
         <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
-        <meta name="theme-color" content="#0f766e">
+        ${theme_color(theme)}
         <meta name="apple-mobile-web-app-capable" content="yes">
+        <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
         <script src="/static/vendor/htmx-2.0.11.min.js" defer></script>
         <script src="/static/app.js" defer></script>
         <script src="/static/offline-core.js" defer></script>
@@ -46,19 +75,27 @@ pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
     let rest = match user {
         .Some(u) => html"""
             <body hx-headers="${html.json(CsrfHeaders { token: u.csrf.clone() })}">
-            ${nav(u)}
-            ${sync_status()}
+            <div class="app">
+            ${rail(u)}
+            <div class="${page_class(u.section)}">
             ${if u.bar { timer_bar(u.timer, u.csrf) } else { html.Html.empty() }}
             $body
-            <div id="toast" aria-live="polite"></div>
             ${footer()}
+            </div>
+            </div>
+            ${tabbar(u.section)}
+            <div id="toast" aria-live="polite"></div>
             </body>
             </html>
             """
         .None => html"""
             <body>
+            <div class="app public">
+            <div class="page">
             $body
             ${footer()}
+            </div>
+            </div>
             </body>
             </html>
             """
@@ -66,44 +103,115 @@ pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
     html"$head$rest"
 }
 
-priv fn nav(u: NavUser) -> html.Html {
-    let avatar = match u.avatar_url {
+/// The content column: wide on md+ for the dashboard and projects (grids of cards).
+priv fn page_class(section: str) -> str {
+    if section == "dashboard" || section == "projects" { "page wide min-0" } else { "page min-0" }
+}
+
+/// `aria-current="page"` when `section` is `item`.
+priv fn current(section: str, item: str) -> Option<html.Attr> {
+    html.attr_if("aria-current", "page", section == item)
+}
+
+/// One rail link: icon only, named by `title` and `aria-label`.
+priv fn rail_link(href: str, label: str, name: str, section: str, item: str) -> html.Html {
+    html"<a href=\"$href\" title=\"$label\" aria-label=\"$label\" ${current(section, item)}>${icon(name)}</a>"
+}
+
+/// md+: the icon rail (Today, Dashboard, Projects, Clients, Categories; Settings and the
+/// account at the bottom).
+priv fn rail(u: NavUser) -> html.Html {
+    let s = u.section.clone()
+    let who = match u.avatar_url {
         .Some(src) => html"<img class=\"avatar\" src=\"$src\" alt=\"\" width=\"32\" height=\"32\">"
-        .None => html.Html.empty()
+        .None => icon("users")
     }
     html"""
-        <nav class="top">
-        <a href="/track" class="brand">Ergane</a>
-        <a href="/track">Track</a>
-        <a href="/dashboard">Dashboard</a>
-        <a href="/projects">Projects</a>
-        <a href="/clients">Clients</a>
-        <a href="/categories">Categories</a>
-        <span class="spacer"></span>
-        <a href="/settings">Settings</a>
-        <a href="/settings/account" class="who">$avatar<span>${u.name}</span></a>
-        <form method="post" action="/auth/logout" class="inline">
-        <input type="hidden" name="_csrf" value="${u.csrf}">
-        <button type="submit">Sign out</button>
-        </form>
+        <nav class="rail" aria-label="Main">
+        <a href="/track" class="brand mb-3" title="Ergane" aria-label="Ergane, today">E</a>
+        ${rail_link("/track", "Today", "today", s, "today")}
+        ${rail_link("/dashboard", "Dashboard", "chart", s, "dashboard")}
+        ${rail_link("/projects", "Projects", "folder", s, "projects")}
+        ${rail_link("/clients", "Clients", "users", s, "clients")}
+        ${rail_link("/categories", "Categories", "tag", s, "categories")}
+        <span class="grow"></span>
+        ${rail_link("/settings", "Settings", "settings", s, "settings")}
+        <a href="/settings/account" title="${u.name}" aria-label="Account: ${u.name}">$who</a>
         </nav>
         """
 }
 
+/// Phones: the bottom tab bar. More (`/settings`) also covers clients and categories.
+priv fn tabbar(section: str) -> html.Html {
+    let more = if section == "settings" || section == "clients" || section == "categories" { "more" } else { section.clone() }
+    html"""
+        <nav class="tabbar" aria-label="Main">
+        <a href="/track" ${current(more, "today")}>${icon("today")}Today</a>
+        <a href="/dashboard" ${current(more, "dashboard")}>${icon("chart")}Dashboard</a>
+        <a href="/projects" ${current(more, "projects")}>${icon("folder")}Projects</a>
+        <a href="/settings" ${current(more, "more")}>${icon("more")}More</a>
+        </nav>
+        """
+}
+
+/// A page header: the title, the sync chip, then `actions` (links/buttons) at the right.
+/// Sticky with a blurred backdrop on phones.
+pub fn topbar(title: str, actions: html.Html) -> html.Html {
+    html"""
+        <header class="topbar">
+        <h1>$title</h1>
+        ${sync_chip()}
+        $actions
+        </header>
+        """
+}
+
+/// A back link above a page header.
+pub fn back_link(href: str, label: str) -> html.Html {
+    html"<p class=\"pt-4 t-sm\"><a href=\"$href\">← $label</a></p>"
+}
+
 /// Offline badge, changes waiting to sync, refused changes (Alpine `syncStatus`, filled from
 /// IndexedDB by static/offline.js). Empty and hidden while everything is synced.
-priv fn sync_status() -> html.Html {
+priv fn sync_chip() -> html.Html {
     html"""
-        <div class="sync-status" x-data="syncStatus" x-show="visible" x-cloak role="status">
-        <span class="badge" x-show="offline">Offline</span>
+        <span class="chip sync-status" x-data="syncStatus" x-show="visible" x-cloak role="status">
+        <span x-show="offline">Offline ·</span>
         <span x-text="label"></span>
         <a href="/offline" x-show="hasErrors">Review</a>
-        </div>
+        </span>
         """
 }
 
 priv fn footer() -> html.Html {
     html"""
-        <footer><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></footer>
+        <footer class="mt-6 py-4 b-t t-sm fg-2"><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></footer>
         """
+}
+
+// --- Icons ------------------------------------------------------------------------------------
+
+/// Names in `static/icons/sprite.svg` (the set in .plans/10-design-system.md).
+pub fn icon_names() -> Vec<str> {
+    [
+        "play", "pause", "stop", "check", "plus", "minus", "clock", "today", "chart", "folder", "users",
+        "tag", "settings", "more", "chevron-down", "chevron-up", "chevron-right", "close", "sun", "moon",
+        "sunrise", "sunset", "tomato", "hourglass", "grip", "edit", "trash", "undo", "sync", "offline",
+        "bell", "arrow-up", "arrow-down", "search",
+    ]
+}
+
+/// A sprite icon (decorative: the control around it carries the label). Unknown names render
+/// nothing, so no caller text ever reaches the `href`. The html package refuses holes inside
+/// `<svg>`, so it is written with its `Buffer`.
+pub fn icon(name: str) -> html.Html {
+    if !icon_names().contains(name) { return html.Html.empty() }
+    let buf = html.Buffer.new()
+    buf.element_with("svg", { t =>
+        t.attr("class", "ic")
+        t.attr("aria-hidden", "true")
+    }) { s =>
+        s.element("use", [("href", "/static/icons/sprite.svg#i-$name")], "")
+    }
+    buf.finish()
 }

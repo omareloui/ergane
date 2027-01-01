@@ -375,6 +375,21 @@
     return h > 0 ? `${h}h ${pad(mins % 60)}m` : `${mins}m`;
   }
 
+  // --- Theme ------------------------------------------------------------------------------------
+
+  /** The saved theme (`settings.theme` from the snapshot): `dark`, `light`, else `system`. */
+  function themeOf(settings) {
+    const t = settings && settings.theme;
+    return t === "dark" || t === "light" ? t : "system";
+  }
+
+  /** Sets `<html data-theme>` from the saved settings (what the server does on its own pages). */
+  function applyTheme(doc, settings) {
+    const theme = themeOf(settings);
+    if (doc && doc.documentElement) doc.documentElement.dataset.theme = theme;
+    return theme;
+  }
+
   return {
     MS_PER_MIN, MS_PER_HOUR, MS_PER_DAY,
     clamped, phaseMs, pomodoroStart, countdownStart, nextPhase, advancePomodoro, advanceCountdown,
@@ -383,5 +398,6 @@
     startSession, stepSession, skipBreak,
     offsetAt, localDate, localClock, wallToUtc, addDay, formTimes,
     formatElapsed, formatLeft, formatDuration,
+    themeOf, applyTheme,
   };
 });

@@ -136,18 +136,18 @@ pub fn hours_chart(c: ergane.domain.Chart) -> html.Html {
     let summary = "Hours per ${unit_word(c.unit)}, ${ergane.domain.format_duration(total)} in all"
     let legend: Vec<html.Html> = []
     for s in c.series {
-        legend.push(html"<span class=\"tag\">${color_swatch(s.color)}${s.name} <span class=\"muted\">${ergane.domain.format_duration(s.raw_ms)}</span></span>")
+        legend.push(html"<span class=\"row gap-1\">${color_swatch(s.color)}${s.name} <span class=\"fg-2 tnum\">${ergane.domain.format_duration(s.raw_ms)}</span></span>")
     }
     let rows: Vec<html.Html> = []
     for b in c.bars {
-        if b.total > 0 { rows.push(html"<tr><td>${b.title}</td><td class=\"num\">${ergane.domain.format_duration(b.total)}</td></tr>") }
+        if b.total > 0 { rows.push(html"<tr><td>${b.title}</td><td class=\"tr\">${ergane.domain.format_duration(b.total)}</td></tr>") }
     }
     let table = if rows.is_empty() {
         html.Html.empty()
     } else {
         html"""
             <details><summary>As a table</summary>
-            <table class="report"><thead><tr><th>${unit_word(c.unit)}</th><th class="num">Time</th></tr></thead>
+            <table><thead><tr><th>${unit_word(c.unit)}</th><th class="tr">Time</th></tr></thead>
             <tbody>$rows</tbody></table>
             </details>
             """
@@ -155,7 +155,7 @@ pub fn hours_chart(c: ergane.domain.Chart) -> html.Html {
     html"""
         <figure class="chart">
         ${chart_svg(c, summary)}
-        <figcaption class="legend">$legend</figcaption>
+        <figcaption class="row wrap gap-2 t-sm mt-2">$legend</figcaption>
         $table
         </figure>
         """

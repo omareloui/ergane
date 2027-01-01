@@ -73,3 +73,15 @@ test "timer settings are clamped to sane ranges" {
     }
     assert clamp_timer_settings(ok) == ok
 }
+
+test "clean_theme keeps the three themes and maps anything else to system" {
+    assert clean_theme("dark") == "dark"
+    assert clean_theme(" light ") == "light"
+    assert clean_theme("system") == "system"
+    assert clean_theme("") == "system"
+    assert clean_theme("Dark") == "system"
+    assert clean_theme("dark\" onload=\"x") == "system"
+    verify.property(seed: 9, trials: 300) { mut t =>
+        themes().contains(clean_theme(t.utf8(40)))
+    }
+}

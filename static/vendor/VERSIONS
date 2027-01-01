@@ -9,3 +9,12 @@ htmx.org  2.0.11  dist/htmx.min.js -> htmx-2.0.11.min.js
           are registered with Alpine.data in static/app.js; inline expressions are limited.)
           sha512-QK16UCE0RKyjeq2adGJkXsnDJ86hMensjw93+BybnEgcUz4dMy+e0lhucWjCZpNoKqfiyUBqYHckwVMOCanNuQ==
           file sha256 4f1fac7f289fcd8ef4d00f8d0d99a002afe0bcc98c8807bc585b0992bf7fc892
+Doto  1.000 (google/fonts ofl/doto @ 638909beadb2b3ed442b5c248750684d1ef91263, OFL-1.1)
+          -> doto-1.000-subset.woff2 (LED digits, `.led` in app.css)
+          source https://raw.githubusercontent.com/google/fonts/638909beadb2b3ed442b5c248750684d1ef91263/ofl/doto/Doto%5BROND%2Cwght%5D.ttf
+          source sha256 6f4fe7d37853b91df3698daa84cde2dbe1c9695d88c986e6510134910337d426
+          subset (fonttools 4.63.0 + brotli):
+            fonttools varLib.instancer 'Doto[ROND,wght].ttf' wght=700 ROND=0 -o Doto-700.ttf
+            pyftsubset Doto-700.ttf --text="0123456789:.,%hms+−— " --flavor=woff2 \
+              --layout-features=tnum --no-hinting --desubroutinize --output-file=doto-1.000-subset.woff2
+          file sha256 12ddfef56697bed0a536b93bc019f51669fbd821043460e6c3f5e9d61d9113b4

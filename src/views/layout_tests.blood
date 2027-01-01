@@ -12,9 +12,76 @@ test "signed-in pages carry the CSRF token for htmx and forms" {
     let u = NavUser { name: "Ada <L>", avatar_url: .Some("/avatar"), csrf: "tok\"en", timer: .None, bar: false }
     let out = page("T", html.Html.empty(), .Some(u)).into_str()
     assert out.contains("hx-headers=\"{&quot;X-CSRF-Token&quot;:&quot;tok\\&quot;en&quot;}\"")
-    assert out.contains("name=\"_csrf\" value=\"tok&quot;en\"")
+    assert csrf_input("tok\"en").into_str().contains("name=\"_csrf\" value=\"tok&quot;en\"")
     assert out.contains("Ada &lt;L&gt;")
-    assert out.contains("action=\"/auth/logout\"")
+}
+
+priv fn nav_user(theme: str, section: str) -> NavUser {
+    NavUser { name: "Ada", avatar_url: .None, csrf: "tok", timer: .None, bar: false, theme: theme.clone(), section: section.clone() }
+}
+
+test "data-theme comes from the profile; public pages follow the device" {
+    assert page("T", html.Html.empty(), .Some(nav_user("dark", ""))).into_str().contains("<html lang=\"en\" data-theme=\"dark\">")
+    assert page("T", html.Html.empty(), .Some(nav_user("light", ""))).into_str().contains("<html lang=\"en\" data-theme=\"light\">")
+    assert page("T", html.Html.empty(), .Some(nav_user("system", ""))).into_str().contains("data-theme=\"system\"")
+    // Anything else (never stored, but the view doesn't trust it) follows the device.
+    let odd = page("T", html.Html.empty(), .Some(nav_user("\"><script>", ""))).into_str()
+    assert odd.contains("data-theme=\"system\"") && !odd.contains("<script>")
+    let public = page("T", html.Html.empty(), .None).into_str()
+    assert public.contains("data-theme=\"system\"")
+    // Two theme colors for system, one for a forced theme.
+    assert public.split("name=\"theme-color\"").len() == 3
+    assert public.contains("media=\"(prefers-color-scheme: light)\"") && public.contains("media=\"(prefers-color-scheme: dark)\"")
+    let dark = page("T", html.Html.empty(), .Some(nav_user("dark", ""))).into_str()
+    assert dark.split("name=\"theme-color\"").len() == 2
+}
+
+test "signed-in pages get the tab bar and rail; public pages don't" {
+    let out = page("T", topbar("T", html.Html.empty()), .Some(nav_user("system", "projects"))).into_str()
+    assert out.contains("<nav class=\"tabbar\"") && out.contains("<nav class=\"rail\"")
+    assert out.contains("id=\"toast\"") && out.contains("aria-live=\"polite\"")
+    assert out.contains("x-data=\"syncStatus\"") && out.contains("class=\"chip sync-status\"")
+    let public = page("T", html.Html.empty(), .None).into_str()
+    assert !public.contains("tabbar") && !public.contains("class=\"rail\"") && !public.contains("id=\"toast\"")
+}
+
+test "aria-current marks the page's section in the tab bar and rail" {
+    let p = page("T", html.Html.empty(), .Some(nav_user("system", "projects"))).into_str()
+    assert p.split("aria-current=\"page\"").len() == 3
+    assert p.contains("<a href=\"/projects\" aria-current=\"page\">")
+    assert p.contains("title=\"Projects\" aria-label=\"Projects\" aria-current=\"page\"")
+    // Clients: its own rail item; More in the tab bar.
+    let c = page("T", html.Html.empty(), .Some(nav_user("system", "clients"))).into_str()
+    assert c.contains("<a href=\"/settings\" aria-current=\"page\">")
+    assert c.contains("title=\"Clients\" aria-label=\"Clients\" aria-current=\"page\"")
+    assert c.split("aria-current=\"page\"").len() == 3
+    let t = page("T", html.Html.empty(), .Some(nav_user("system", "today"))).into_str()
+    assert t.contains("<a href=\"/track\" aria-current=\"page\">")
+    let none = page("T", html.Html.empty(), .Some(nav_user("system", ""))).into_str()
+    assert !none.contains("aria-current")
+}
+
+test "icon renders a sprite reference for known names and nothing otherwise" {
+    let play = icon("play").into_str()
+    assert play == "<svg class=\"ic\" aria-hidden=\"true\"><use href=\"/static/icons/sprite.svg#i-play\"></use></svg>"
+    assert icon("nope").into_str() == ""
+    assert icon("play\"><script>").into_str() == ""
+    assert icon("").into_str() == ""
+    assert icon("../play").into_str() == ""
+    verify.property(seed: 11, trials: 300) { mut t =>
+        let name = t.utf8(24)
+        let out = icon(name).into_str()
+        out.is_empty() || icon_names().contains(name)
+    }
+}
+
+test "every icon name has a symbol in the sprite" {
+    provide { std.sys.Host } {
+        let sprite = std.sys.Fs.read_text("static/icons/sprite.svg")?
+        for n in icon_names() {
+            assert sprite.contains("<symbol id=\"i-$n\"")
+        }
+    }
 }
 
 test "page escapes the title" {

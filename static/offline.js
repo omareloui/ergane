@@ -118,6 +118,7 @@
     try {
       state = await snapshot();
     } catch (_) {}
+    if (isOfflinePage()) C.applyTheme(document, state.meta.settings);
     net.loaded = true;
     for (const fn of listeners) {
       try {
@@ -357,6 +358,14 @@
 
   const signedIn = () => document.body && document.body.hasAttribute("hx-headers");
   const isOfflinePage = () => !!document.querySelector("main.offline");
+
+  // /offline is cached and data-free, so the server renders it with the device theme: apply the
+  // saved one now, before Alpine starts (this script runs first), and again after each refresh.
+  function applySavedTheme() {
+    if (!isOfflinePage()) return Promise.resolve();
+    return meta("settings").then((s) => C.applyTheme(document, s)).catch(() => {});
+  }
+  applySavedTheme();
 
   window.addEventListener("online", () => {
     net.online = true;
@@ -606,7 +615,7 @@
         return this.online ? "Online" : "Offline";
       },
       get netClass() {
-        return { live: this.online };
+        return { on: this.online };
       },
       get signedOut() {
         return this.tick >= 0 && net.signedOut;
@@ -751,6 +760,9 @@
       },
       get noToday() {
         return this.today.length === 0;
+      },
+      get hasToday() {
+        return this.today.length > 0;
       },
       get todayTotal() {
         const zone = tz();

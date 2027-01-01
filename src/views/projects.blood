@@ -36,20 +36,20 @@ pub fn projects_page(
     for p in list {
         if first || p.client_id != current_group {
             let heading = p.client_name.clone() ?? "No client"
-            cards.push(html"<h2 class=\"group\">$heading</h2>")
+            cards.push(html"<h2 class=\"t-xs fw-6 upper fg-2 mt-5 mb-2 span-all\">$heading</h2>")
             current_group = p.client_id.clone()
             first = false
         }
         let cat = match (p.category_name.clone(), p.category_color.clone()) {
-            (.Some(n), .Some(c)) => html"<span class=\"tag\">${swatch(c)}$n</span>"
+            (.Some(n), .Some(c)) => html"<span class=\"row gap-1\">${swatch(c)}$n</span>"
             _ => html.Html.empty()
         }
         let money = billing_summary(p.billing, p.currency, p.hourly_rate, p.fixed_price)
         let tasks = if p.open_tasks == 1 { "1 open task" } else { "${p.open_tasks} open tasks" }
         cards.push(html"""
-            <a class="card project" href="/projects/${p.id}">
-            <strong>${p.name}</strong>
-            <span class="meta">$cat<span>$money</span><span>$tasks</span></span>
+            <a class="card col gap-1" href="/projects/${p.id}">
+            <strong class="t-lg fw-6">${p.name}</strong>
+            <span class="row wrap gap-3 t-sm fg-2">$cat<span class="tnum">$money</span><span>$tasks</span></span>
             </a>
             """)
     }
@@ -57,19 +57,19 @@ pub fn projects_page(
     let empty = if !cards.is_empty() {
         html.Html.empty()
     } else if filter.archived {
-        html"<p class=\"empty\">No archived projects.</p>"
+        html"<p class=\"fg-2 py-4\">No archived projects.</p>"
     } else if filtered {
-        html"<p class=\"empty\">No projects match these filters.</p>"
+        html"<p class=\"fg-2 py-4\">No projects match these filters.</p>"
     } else if categories.is_empty() {
         html"""
-            <div class="empty">
+            <div class="card col gap-3 ai-s fg-2">
             <p>No projects yet. Start by creating a <a href="/categories">category</a> like
             <em>Software</em> or <em>Leather</em>, and maybe a <a href="/clients">client</a>.</p>
-            <p><a class="button primary" href="/projects/new">New project</a></p>
+            <a class="btn primary" href="/projects/new">${icon("plus")}New project</a>
             </div>
             """
     } else {
-        html"<div class=\"empty\"><p>No projects yet.</p><p><a class=\"button primary\" href=\"/projects/new\">New project</a></p></div>"
+        html"<div class=\"card col gap-3 ai-s fg-2\"><p>No projects yet.</p><a class=\"btn primary\" href=\"/projects/new\">${icon("plus")}New project</a></div>"
     }
     let cat_opts: Vec<(str, str, bool)> = [("", "All categories", filter.category_id.is_none())]
     for c in categories {
@@ -82,15 +82,15 @@ pub fn projects_page(
     let title = if filter.archived { "Archived projects" } else { "Projects" }
     let body = html"""
         <main>
-        <div class="head"><h1>$title</h1><a class="button primary" href="/projects/new">New</a></div>
-        <form method="get" action="/projects" class="filters">
+        ${topbar(title, html"<a class=\"btn primary\" href=\"/projects/new\">${icon("plus")}New</a>")}
+        <form method="get" action="/projects" class="g-2 md:g-3 gap-2 ai-c mb-4">
         <select name="category" aria-label="Category">${Options { items: cat_opts }}</select>
         <select name="client" aria-label="Client">${Options { items: client_opts }}</select>
-        <label class="check"><input type="checkbox" name="archived" value="1" ${html.flag("checked", filter.archived)}> Archived</label>
-        <button type="submit">Filter</button>
+        <label class="row gap-2"><input type="checkbox" name="archived" value="1" ${html.flag("checked", filter.archived)}> Archived</label>
+        <button type="submit" class="btn">Filter</button>
         </form>
         $empty
-        $cards
+        <div class="grid md:g-2 gap-3">$cards</div>
         </main>
         """
     page(title, body, .Some(nav.clone()))
@@ -158,35 +158,39 @@ priv fn project_form(f: ProjectFormView, choices: ProjectFormChoices, csrf: str)
         let n = f.overrides_to_clear
         let what = if n == 1 { "1 task has its own rate" } else { "$n tasks have their own rate" }
         html"""
-            <p class="warn" role="alert">$what. A fixed-price project can't keep task rates, so they will
+            <p class="alert" role="alert">$what. A fixed-price project can't keep task rates, so they will
             be cleared. Existing time entries keep their rate but fixed earnings ignore it.</p>
-            <label class="check"><input type="checkbox" name="clear_overrides" value="1" required> Clear the task rates</label>
+            <label class="row gap-2"><input type="checkbox" name="clear_overrides" value="1" required> Clear the task rates</label>
             """
     } else {
         html.Html.empty()
     }
     html"""
-        <form method="post" action="$action" class="card stack">
+        <form method="post" action="$action" class="card col gap-4 max-w">
         ${csrf_input(csrf)}
         ${error_box(f.error)}
-        <label>Name <input name="name" value="${f.name}" maxlength="120" required autocomplete="off"></label>
-        <label>Client <select name="client_id">${Options { items: client_opts }}</select></label>
-        <label>Category <select name="category_id">${Options { items: cat_opts }}</select></label>
-        <fieldset x-data="projectForm" data-billing="${f.billing}" data-rate="${f.rate_before}" class="stack">
-        <legend>Billing</legend>
-        <div class="segmented">
-        <label><input type="radio" name="billing" value="hourly" x-on:change="pick" ${html.flag("checked", hourly)}> Hourly</label>
-        <label><input type="radio" name="billing" value="fixed" x-on:change="pick" ${html.flag("checked", !hourly)}> Fixed price</label>
+        <label class="field"><span>Name</span><input name="name" value="${f.name}" maxlength="120" required autocomplete="off"></label>
+        <div class="g-2 gap-3">
+        <label class="field"><span>Client</span><select name="client_id">${Options { items: client_opts }}</select></label>
+        <label class="field"><span>Category</span><select name="category_id">${Options { items: cat_opts }}</select></label>
         </div>
-        <label>Currency <select name="currency">${Options { items: cur_opts }}</select></label>
-        <label x-show="hourly">Hourly rate <input name="hourly_rate" value="${f.hourly_rate}" inputmode="decimal" autocomplete="off" placeholder="25.00" x-on:input="rateInput"></label>
+        <fieldset x-data="projectForm" data-billing="${f.billing}" data-rate="${f.rate_before}" class="col gap-3">
+        <legend>Billing</legend>
+        <div class="seg" role="radiogroup" aria-label="Billing">
+        <label><input type="radio" name="billing" value="hourly" x-on:change="pick" ${html.flag("checked", hourly)}><span>Hourly</span></label>
+        <label><input type="radio" name="billing" value="fixed" x-on:change="pick" ${html.flag("checked", !hourly)}><span>Fixed price</span></label>
+        </div>
+        <div class="g-2 gap-3">
+        <label class="field"><span>Currency</span><select name="currency">${Options { items: cur_opts }}</select></label>
+        <label class="field" x-show="hourly"><span>Hourly rate</span><input name="hourly_rate" value="${f.hourly_rate}" inputmode="decimal" autocomplete="off" placeholder="25.00" x-on:input="rateInput"></label>
+        <label class="field" x-show="fixed"><span>Fixed price</span><input name="fixed_price" value="${f.fixed_price}" inputmode="decimal" autocomplete="off" placeholder="1500.00"></label>
+        </div>
         $retro
-        <label x-show="fixed">Fixed price <input name="fixed_price" value="${f.fixed_price}" inputmode="decimal" autocomplete="off" placeholder="1500.00"></label>
         $confirm
         </fieldset>
-        <label>Rounding (per entry, for billing) <select name="rounding_min">${Options { items: round_opts }}</select></label>
-        <label>Notes <textarea name="notes" rows="3" maxlength="4000">${f.notes}</textarea></label>
-        <button type="submit" class="primary">$button</button>
+        <label class="field"><span>Rounding (per entry, for billing)</span><select name="rounding_min">${Options { items: round_opts }}</select></label>
+        <label class="field"><span>Notes</span><textarea name="notes" rows="3" maxlength="4000">${f.notes}</textarea></label>
+        <button type="submit" class="btn primary">$button</button>
         </form>
         """
 }
@@ -199,8 +203,8 @@ pub fn project_form_page(f: ProjectFormView, choices: ProjectFormChoices, nav: N
     }
     let body = html"""
         <main>
-        <p><a href="$back">← Back</a></p>
-        <h1>$title</h1>
+        ${back_link(back, "Back")}
+        ${topbar(title, html.Html.empty())}
         ${project_form(f, choices, nav.csrf)}
         </main>
         """
@@ -225,71 +229,72 @@ pub fn tasks_section(p: ergane.store.tenant.Project, tasks: Vec<ergane.store.ten
     let archived: Vec<html.Html> = []
     for t in tasks {
         let rate = match t.rate_override {
-            .Some(r) => html"<small class=\"muted\">${ergane.domain.format_money(r, p.currency)}/h</small>"
+            .Some(r) => html" <small class=\"fg-2 tnum\">${ergane.domain.format_money(r, p.currency)}/h</small>"
             .None => html.Html.empty()
         }
-        let edit = html"<a href=\"/tasks/${t.id}/edit\">Edit</a>"
+        let edit = html"<a class=\"btn ghost icon sm\" href=\"/tasks/${t.id}/edit\" title=\"Edit\" aria-label=\"Edit ${t.title}\">${icon("edit")}</a>"
         if t.status == "open" {
-            let start = if p.archived_at.is_none() { start_button(t.id, csrf, "/projects/${p.id}", "▶") } else { html.Html.empty() }
+            let start = if p.archived_at.is_none() { start_button(t.id, csrf, "/projects/${p.id}") } else { html.Html.empty() }
             open.push(html"""
-                <li class="row task">${status_button(t.id, "done", "✓", "Mark done", csrf)}<span class="grow">${t.title} $rate</span>$start$edit</li>
+                <li class="row gap-2 py-2">${status_button(t.id, "done", "check", "Mark done", csrf)}<span class="grow min-0">${t.title}$rate</span>$start$edit</li>
                 """)
         } else if t.status == "done" {
             done.push(html"""
-                <li class="row task done">${status_button(t.id, "open", "↺", "Reopen", csrf)}<span class="grow">${t.title} $rate</span>${status_button(t.id, "archived", "Archive", "Archive", csrf)}</li>
+                <li class="row gap-2 py-2">${status_button(t.id, "open", "undo", "Reopen", csrf)}<span class="grow min-0 strike fg-2">${t.title}$rate</span>${status_button(t.id, "archived", "folder", "Archive", csrf)}</li>
                 """)
         } else {
             archived.push(html"""
-                <li class="row task">${status_button(t.id, "open", "↺", "Restore", csrf)}<span class="grow">${t.title}</span>${delete_button(t.id, csrf)}</li>
+                <li class="row gap-2 py-2">${status_button(t.id, "open", "undo", "Restore", csrf)}<span class="grow min-0">${t.title}</span>${delete_button(t.id, csrf)}</li>
                 """)
         }
     }
     let rate_field = if hourly {
-        html"<input name=\"rate_override\" inputmode=\"decimal\" autocomplete=\"off\" placeholder=\"Own rate (optional)\" aria-label=\"Own hourly rate\" class=\"narrow\">"
+        html"<input name=\"rate_override\" inputmode=\"decimal\" autocomplete=\"off\" placeholder=\"Own rate (optional)\" aria-label=\"Own hourly rate\">"
     } else {
         html.Html.empty()
     }
     let add = if p.archived_at.is_some() {
-        html"<p class=\"muted\">This project is archived; restore it to add tasks.</p>"
+        html"<p class=\"fg-2\">This project is archived; restore it to add tasks.</p>"
     } else {
         html"""
-            <form method="post" action="/projects/${p.id}/tasks" hx-post="/projects/${p.id}/tasks" hx-target="#tasks" hx-swap="outerHTML" class="add-task">
+            <form method="post" action="/projects/${p.id}/tasks" hx-post="/projects/${p.id}/tasks" hx-target="#tasks" hx-swap="outerHTML" class="g-2 gap-2 mb-2">
             ${csrf_input(csrf)}
-            <input name="title" maxlength="120" required autocomplete="off" placeholder="New task" aria-label="New task">
+            <input name="title" maxlength="120" required autocomplete="off" placeholder="New task" aria-label="New task" class="span-all">
             $rate_field
-            <button type="submit" class="primary">Add</button>
+            <button type="submit" class="btn primary">${icon("plus")}Add</button>
             </form>
             """
     }
-    let empty = if open.is_empty() { html"<p class=\"empty\">No open tasks. Add one above.</p>" } else { html.Html.empty() }
+    let empty = if open.is_empty() { html"<p class=\"fg-2 py-3\">No open tasks. Add one above.</p>" } else { html.Html.empty() }
     let done_block = if done.is_empty() {
         html.Html.empty()
     } else {
-        html"<details><summary>Done (${done.len()})</summary><ul class=\"list\">$done</ul></details>"
+        html"<details><summary>Done (${done.len()})</summary><ul class=\"divide\">$done</ul></details>"
     }
     let archived_block = if archived.is_empty() {
         html.Html.empty()
     } else {
-        html"<details><summary>Archived (${archived.len()})</summary><ul class=\"list\">$archived</ul></details>"
+        html"<details><summary>Archived (${archived.len()})</summary><ul class=\"divide\">$archived</ul></details>"
     }
     html"""
-        <section id="tasks">
+        <section id="tasks" class="card col gap-2">
         <h2>Tasks</h2>
         ${error_box(error)}
         $add
         $empty
-        <ul class="list">$open</ul>
+        <ul class="divide">$open</ul>
         $done_block
         $archived_block
         </section>
         """
 }
 
-priv fn status_button(task_id: str, status: str, label: str, title: str, csrf: str) -> html.Html {
+/// `name` is the icon; `title` labels the button.
+priv fn status_button(task_id: str, status: str, name: str, title: str, csrf: str) -> html.Html {
     html"""
         <form method="post" action="/tasks/$task_id/status" hx-post="/tasks/$task_id/status" hx-target="#tasks" hx-swap="outerHTML" class="inline">
         ${csrf_input(csrf)}<input type="hidden" name="status" value="$status">
-        <button type="submit" class="icon" title="$title" aria-label="$title">$label</button>
+        <button type="submit" class="btn ghost icon sm" title="$title" aria-label="$title">${icon(name)}</button>
         </form>
         """
 }
@@ -297,7 +302,7 @@ priv fn status_button(task_id: str, status: str, label: str, title: str, csrf: s
 priv fn delete_button(task_id: str, csrf: str) -> html.Html {
     html"""
         <form method="post" action="/tasks/$task_id/delete" hx-delete="/tasks/$task_id" hx-target="#tasks" hx-swap="outerHTML" hx-confirm="Delete this task? Tasks with time entries are kept archived instead." class="inline">
-        ${csrf_input(csrf)}<button type="submit" class="quiet">Delete</button>
+        ${csrf_input(csrf)}<button type="submit" class="btn ghost icon sm" title="Delete" aria-label="Delete">${icon("trash")}</button>
         </form>
         """
 }
@@ -311,31 +316,33 @@ pub fn project_page(v: ProjectView, summary: html.Html, tasks: html.Html, nav: N
         .None => html.Html.empty()
     }
     let cat = match v.category {
-        .Some(c) => html"<span class=\"tag\">${swatch(c.color)}${c.name}</span>"
+        .Some(c) => html"<span class=\"row gap-1\">${swatch(c.color)}${c.name}</span>"
         .None => html.Html.empty()
     }
     let money = billing_summary(p.billing, p.currency, p.hourly_rate, p.fixed_price)
     let rounding = if p.rounding_min > 0 { "rounded up to ${p.rounding_min} min" } else { "no rounding" }
     let archive = if p.archived_at.is_some() {
-        post_button("/projects/${p.id}/unarchive", "Restore project", csrf, "")
+        post_button("/projects/${p.id}/unarchive", "Restore project", csrf, "btn")
     } else {
-        post_button("/projects/${p.id}/archive", "Archive project", csrf, "quiet")
+        post_button("/projects/${p.id}/archive", "Archive project", csrf, "btn ghost")
     }
-    let archived_note = if p.archived_at.is_some() { html"<p class=\"warn\">Archived.</p>" } else { html.Html.empty() }
+    let archived_note = if p.archived_at.is_some() { html"<p class=\"chip warn mb-3\">Archived</p>" } else { html.Html.empty() }
     let notes = match p.notes {
-        .Some(n) => html"<p class=\"notes\">$n</p>"
+        .Some(n) => html"<p class=\"pre fg-2 mb-4\">$n</p>"
         .None => html.Html.empty()
     }
     let body = html"""
         <main>
-        <p><a href="/projects">← Projects</a></p>
-        <div class="head"><h1>${p.name}</h1><a class="button" href="/projects/${p.id}/edit">Edit</a></div>
+        ${back_link("/projects", "Projects")}
+        ${topbar(p.name, html"<a class=\"btn\" href=\"/projects/${p.id}/edit\">${icon("edit")}Edit</a>")}
         $archived_note
-        <p class="meta">$client $cat<span>$money</span><span>$rounding</span></p>
+        <p class="row wrap gap-3 t-sm fg-2 mb-4">$client $cat<span class="tnum">$money</span><span>$rounding</span></p>
         $notes
+        <div class="grid md:g-2 gap-4 ai-s">
         $summary
         $tasks
-        <div class="actions">$archive</div>
+        </div>
+        <div class="row wrap gap-2 mt-4">$archive</div>
         </main>
         """
     page(p.name, body, .Some(nav.clone()))
@@ -361,8 +368,8 @@ pub struct TaskFormView {
 pub fn task_edit_page(f: TaskFormView, nav: NavUser) -> html.Html {
     let rate = if f.allow_rate {
         html"""
-            <div x-data="rateChange" data-rate="${f.rate_before}" class="stack">
-            <label>Own hourly rate (${f.currency}, blank = project rate)
+            <div x-data="rateChange" data-rate="${f.rate_before}" class="col gap-3">
+            <label class="field"><span>Own hourly rate (${f.currency}, blank = project rate)</span>
             <input name="rate_override" value="${f.rate_override}" inputmode="decimal" autocomplete="off" x-on:input="rateInput"></label>
             ${retro_fieldset()}
             </div>
@@ -372,15 +379,15 @@ pub fn task_edit_page(f: TaskFormView, nav: NavUser) -> html.Html {
     }
     let body = html"""
         <main>
-        <p><a href="/projects/${f.project_id}">← ${f.project_name}</a></p>
-        <h1>Edit task</h1>
-        <form method="post" action="/tasks/${f.id}/edit" class="card stack">
+        ${back_link("/projects/${f.project_id}", f.project_name)}
+        ${topbar("Edit task", html.Html.empty())}
+        <form method="post" action="/tasks/${f.id}/edit" class="card col gap-4 max-w">
         ${csrf_input(nav.csrf)}
         ${error_box(f.error)}
-        <label>Title <input name="title" value="${f.title}" maxlength="120" required autocomplete="off"></label>
+        <label class="field"><span>Title</span><input name="title" value="${f.title}" maxlength="120" required autocomplete="off"></label>
         $rate
-        <label>Notes <textarea name="notes" rows="3" maxlength="4000">${f.notes}</textarea></label>
-        <button type="submit" class="primary">Save</button>
+        <label class="field"><span>Notes</span><textarea name="notes" rows="3" maxlength="4000">${f.notes}</textarea></label>
+        <button type="submit" class="btn primary">Save</button>
         </form>
         </main>
         """

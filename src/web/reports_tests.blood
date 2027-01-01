@@ -49,7 +49,7 @@ test "dashboard: last month matches a manual sum, money per currency" {
         assert d.contains("1 Feb 2026 – 28 Feb 2026")
         // 1h + 50m + 2h30m + 2h = 6h 20m; the deleted 3h are not there.
         assert d.contains("Tracked <strong>6h 20m</strong>")
-        assert d.contains("<span>4 entries</span>")
+        assert d.contains(">4 entries</span>")
         // USD: Website 1h + 50m (billable 2h) at 25 = 50.00. EUR: Shop 2h30m at 40 = 100.00; the
         // Wallet price isn't counted (its March entry is outside February).
         assert d.contains("<strong>50.00 USD</strong>")
@@ -113,7 +113,7 @@ test "project report: range, per-task table, fixed price in and out of range" {
         assert w.contains("Effective rate <strong>100.00 EUR/h</strong>")
         let wf = body_text(get_as("/projects/$wallet?range=last_month", s))
         assert wf.contains("Tracked <strong>2h 00m</strong>")
-        assert wf.contains("Price <strong>300.00 EUR</strong> <span class=\"muted\">not in range</span>")
+        assert wf.contains("Price <strong>300.00 EUR</strong> <span class=\"fg-2\">not in range</span>")
         assert wf.contains("Effective rate <strong>100.00 EUR/h</strong>")
     }
 }

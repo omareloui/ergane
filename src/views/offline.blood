@@ -8,97 +8,97 @@ namespace ergane.views
 pub fn offline_page() -> html.Html {
     let body = html"""
         <main class="offline" x-data="offline" x-cloak>
-        <nav class="top">
-        <a href="/track" class="brand">Ergane</a>
-        <span class="spacer"></span>
-        <span class="badge" x-bind:class="netClass" x-text="netLabel">Offline</span>
-        </nav>
+        <header class="topbar">
+        <span class="brand">E</span>
+        <h1>Ergane</h1>
+        <span class="chip" x-bind:class="netClass" x-text="netLabel">Offline</span>
+        </header>
 
-        <section class="card" x-show="signedOut">
+        <section class="card mb-4" x-show="signedOut">
         <p>You're signed out. <a href="/">Sign in</a> again; changes waiting on this device sync after that.</p>
         </section>
-        <section class="card" x-show="noData">
+        <section class="card mb-4" x-show="noData">
         <p>Ergane hasn't been opened on this device while online yet, so there's nothing to work with offline.
         Connect once, open Ergane, and it will work offline from then on.</p>
         </section>
 
-        <div x-show="ready">
-        <p class="sync-line" x-show="hasPending">
+        <div class="col gap-4" x-show="ready">
+        <p class="row wrap gap-2 fg-2" x-show="hasPending">
         <span x-text="pendingLabel"></span>
-        <button type="button" class="quiet" x-show="online" x-on:click="syncNow">Sync now</button>
+        <button type="button" class="btn ghost sm" x-show="online" x-on:click="syncNow">Sync now</button>
         </p>
-        <p class="sync-line" x-show="backOnline"><a class="button primary" href="/track">Back online — open Ergane</a></p>
+        <p x-show="backOnline"><a class="btn primary" href="/track">Back online — open Ergane</a></p>
 
-        <section class="card sync-errors" x-show="hasErrors">
+        <section class="card alert danger" x-show="hasErrors">
         <h2>Changes the server refused</h2>
-        <ul class="list">
+        <ul class="divide">
         <template x-for="e in errors" x-bind:key="e.op_id">
-        <li class="row"><span class="grow"><span x-text="e.label"></span> <small class="muted" x-text="e.reason"></small></span>
-        <button type="button" class="quiet" x-bind:data-op="e.op_id" x-on:click="discard">Discard</button></li>
+        <li class="row gap-2 py-2"><span class="grow min-0"><span x-text="e.label"></span> <small class="fg-2" x-text="e.reason"></small></span>
+        <button type="button" class="btn ghost sm" x-bind:data-op="e.op_id" x-on:click="discard">Discard</button></li>
         </template>
         </ul>
         </section>
 
-        <section class="card running" x-show="hasRunning">
-        <p class="muted" x-text="runningCaption"></p>
-        <p class="task"><strong x-text="runningTitle"></strong> <span class="muted" x-text="runningProject"></span></p>
-        <span class="big-clock" role="timer" x-text="clock" x-bind:class="clockClass"></span>
-        <div class="actions">
-        <button type="button" x-show="canSkip" x-on:click="skipBreak">Skip break</button>
-        <button type="button" class="primary wide" x-on:click="stop">Stop</button>
+        <section class="card glow hero col ai-c gap-2 tc" x-show="hasRunning">
+        <p class="chip on" x-text="runningCaption"></p>
+        <p><strong x-text="runningTitle"></strong> <span class="fg-2" x-text="runningProject"></span></p>
+        <span class="led t-3xl" role="timer" x-text="clock" x-bind:class="clockClass"></span>
+        <div class="row wrap jc-c gap-2 w-full">
+        <button type="button" class="btn" x-show="canSkip" x-on:click="skipBreak">Skip break</button>
+        <button type="button" class="btn primary grow" x-on:click="stop">Stop</button>
         </div>
         </section>
 
-        <div class="start-any stack" x-show="hasTasks">
+        <div class="card col gap-3" x-show="hasTasks">
         <select aria-label="Task" x-model="startTask">
         <template x-for="t in startable" x-bind:key="t.id"><option x-bind:value="t.id" x-text="t.label"></option></template>
         </select>
-        <div class="segmented" role="radiogroup" aria-label="Mode">
-        <label><input type="radio" name="mode" value="timer" x-model="mode"> Timer</label>
-        <label><input type="radio" name="mode" value="pomodoro" x-model="mode"> Pomodoro</label>
-        <label><input type="radio" name="mode" value="countdown" x-model="mode"> Countdown</label>
+        <div class="seg" role="radiogroup" aria-label="Mode">
+        <label><input type="radio" name="mode" value="timer" x-model="mode"><span>Timer</span></label>
+        <label><input type="radio" name="mode" value="pomodoro" x-model="mode"><span>Pomodoro</span></label>
+        <label><input type="radio" name="mode" value="countdown" x-model="mode"><span>Countdown</span></label>
         </div>
-        <div class="inline-field" x-show="isCountdown">
-        <input type="number" min="1" max="600" inputmode="numeric" aria-label="Countdown minutes" x-model="minutes" class="narrow"> <span class="muted">minutes</span>
+        <label class="row gap-2" x-show="isCountdown">
+        <input type="number" min="1" max="600" inputmode="numeric" aria-label="Countdown minutes" x-model="minutes" class="grow min-0"> <span class="fg-2">minutes</span>
+        </label>
+        <button type="button" class="btn primary" x-on:click="start">Start</button>
         </div>
-        <button type="button" class="primary" x-on:click="start">Start</button>
-        </div>
-        <p class="empty" x-show="noTasks">No open tasks saved on this device. Add tasks while online.</p>
+        <p class="fg-2" x-show="noTasks">No open tasks saved on this device. Add tasks while online.</p>
 
-        <div class="head"><h2>Today</h2><button type="button" x-on:click="openAdd">Add entry</button></div>
-        <p class="totals"><span>Today <strong x-text="todayTotal"></strong></span></p>
+        <div class="row gap-2"><h2 class="grow">Today</h2><button type="button" class="btn" x-on:click="openAdd">Add entry</button></div>
+        <p class="row"><span class="chip">Today <strong x-text="todayTotal"></strong></span></p>
 
-        <form class="card stack" x-show="formOpen" x-on:submit.prevent="save">
+        <form class="card col gap-4" x-show="formOpen" x-on:submit.prevent="save">
         <h2 x-text="formTitle"></h2>
-        <p class="error" x-show="fError" x-text="fError"></p>
-        <label>Task <select x-model="fTask">
+        <p class="alert danger" x-show="fError" x-text="fError"></p>
+        <label class="field"><span>Task</span><select x-model="fTask">
         <template x-for="t in formTasks" x-bind:key="t.id"><option x-bind:value="t.id" x-text="t.label"></option></template>
         </select></label>
-        <label>Date <input type="date" x-model="fDate" required></label>
-        <div class="pair">
-        <label>Start <input type="time" x-model="fStart" required></label>
-        <label><span x-text="endLabel">End</span> <input type="time" x-model="fEnd"></label>
+        <label class="field"><span>Date</span><input type="date" x-model="fDate" required></label>
+        <div class="g-2 gap-3">
+        <label class="field"><span>Start</span><input type="time" x-model="fStart" required></label>
+        <label class="field"><span x-text="endLabel">End</span><input type="time" x-model="fEnd"></label>
         </div>
-        <p class="muted small">An end before the start is the next day.</p>
-        <label>Note <textarea rows="2" maxlength="4000" x-model="fNote"></textarea></label>
-        <div class="actions">
-        <button type="submit" class="primary">Save</button>
-        <button type="button" x-on:click="closeForm">Cancel</button>
+        <p class="fg-2 t-sm">An end before the start is the next day.</p>
+        <label class="field"><span>Note</span><textarea rows="2" maxlength="4000" x-model="fNote"></textarea></label>
+        <div class="row gap-2">
+        <button type="submit" class="btn primary">Save</button>
+        <button type="button" class="btn ghost" x-on:click="closeForm">Cancel</button>
         </div>
         </form>
 
-        <p class="empty" x-show="noToday">Nothing tracked today.</p>
-        <ul class="list">
+        <p class="fg-2" x-show="noToday">Nothing tracked today.</p>
+        <ul class="card py-1 divide" x-show="hasToday">
         <template x-for="e in today" x-bind:key="e.id">
-        <li class="row entry">
-        <div class="grow"><strong x-text="e.title"></strong> <span class="muted" x-text="e.project"></span>
-        <span class="meta"><span x-text="e.span"></span>
-        <span class="badge live" x-show="e.running">running</span>
-        <span class="badge" x-show="e.pending">not synced</span>
-        <span class="note" x-text="e.note"></span></span></div>
-        <span class="dur" x-text="e.duration"></span>
-        <button type="button" class="quiet" x-bind:data-id="e.id" x-on:click="openEdit">Edit</button>
-        <button type="button" class="quiet" x-bind:data-id="e.id" x-on:click="remove">Delete</button>
+        <li class="row gap-2 py-2">
+        <div class="grow min-0"><strong x-text="e.title"></strong> <span class="fg-2 t-sm" x-text="e.project"></span>
+        <span class="row wrap gap-2 t-sm fg-2"><span class="tnum" x-text="e.span"></span>
+        <span class="chip on" x-show="e.running">running</span>
+        <span class="chip warn" x-show="e.pending">not synced</span>
+        <span class="fg" x-text="e.note"></span></span></div>
+        <span class="tnum fw-6 nowrap" x-text="e.duration"></span>
+        <button type="button" class="btn ghost sm" x-bind:data-id="e.id" x-on:click="openEdit">Edit</button>
+        <button type="button" class="btn ghost sm" x-bind:data-id="e.id" x-on:click="remove">Delete</button>
         </li>
         </template>
         </ul>

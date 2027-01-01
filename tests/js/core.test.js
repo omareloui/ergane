@@ -146,3 +146,25 @@ test("formats", () => {
   assert.equal(C.formatDuration(125 * M), "2h 05m");
   assert.equal(C.formatDuration(45 * M), "45m");
 });
+
+test("the offline page applies the saved theme; anything unknown follows the device", () => {
+  const doc = { documentElement: { dataset: { theme: "system" } } };
+  assert.equal(C.applyTheme(doc, { tz: "UTC", theme: "light" }), "light");
+  assert.equal(doc.documentElement.dataset.theme, "light");
+  C.applyTheme(doc, { theme: "dark" });
+  assert.equal(doc.documentElement.dataset.theme, "dark");
+  for (const s of [undefined, null, {}, { theme: "neon" }, { theme: "Dark" }, { theme: 1 }]) {
+    C.applyTheme(doc, s);
+    assert.equal(doc.documentElement.dataset.theme, "system");
+  }
+});
+
+test("offline.js applies the saved theme before Alpine starts", () => {
+  // Script order in src/views/layout.blood: offline-core, offline, then Alpine. offline.js reads
+  // the settings and calls applyTheme at load time and after every reload of the snapshot.
+  const src = fs.readFileSync(path.join(__dirname, "../../static/offline.js"), "utf8");
+  assert.match(src, /\n  applySavedTheme\(\);\n/);
+  assert.match(src, /if \(isOfflinePage\(\)\) C\.applyTheme\(document, state\.meta\.settings\);/);
+  const layout = fs.readFileSync(path.join(__dirname, "../../src/views/layout.blood"), "utf8");
+  assert.ok(layout.indexOf("/static/offline.js") < layout.indexOf("/static/vendor/alpine-csp"));
+});

@@ -1,0 +1,119 @@
+namespace ergane.web
+
+// Phase 9: the theme setting, the app shell on real pages, and the CSP rule that no page carries
+// inline styles. Helpers live in `app_tests.blood`, `domain_tests.blood`, `tracking_tests.blood`
+// and `reports_tests.blood`.
+
+test "settings: the theme is saved, unknown values store system" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let nums = "tz=UTC&week_start=1&pomo_work_min=25&pomo_short_break_min=5&pomo_long_break_min=15&pomo_cycles_before_long=4&max_timer_min=600"
+        let first = body_text(get_as("/settings", s))
+        assert first.contains("<html lang=\"en\" data-theme=\"system\">")
+        assert first.contains("name=\"theme\" value=\"system\" checked")
+
+        assert post_as("/settings", s, csrf, "$nums&theme=light").status == 303
+        let light = body_text(get_as("/settings", s))
+        assert light.contains("data-theme=\"light\"") && light.contains("name=\"theme\" value=\"light\" checked")
+        // Every signed-in page carries it, and so does the offline snapshot.
+        assert body_text(get_as("/projects", s)).contains("data-theme=\"light\"")
+        assert body_text(get_as("/api/offline-data", s)).contains("\"theme\":\"light\"")
+
+        assert post_as("/settings", s, csrf, "$nums&theme=dark").status == 303
+        assert body_text(get_as("/track", s)).contains("data-theme=\"dark\"")
+        // Unknown or missing values are stored as system.
+        assert post_as("/settings", s, csrf, "$nums&theme=%22%3E%3Cscript%3E").status == 303
+        let odd = body_text(get_as("/settings", s))
+        assert odd.contains("data-theme=\"system\"") && !odd.contains("\"><script>")
+        assert post_as("/settings", s, csrf, "$nums&theme=dark").status == 303
+        assert post_as("/settings", s, csrf, nums).status == 303
+        assert body_text(get_as("/settings", s)).contains("data-theme=\"system\"")
+        // A refused save re-shows the chosen theme.
+        let bad = post_as("/settings", s, csrf, "tz=Nowhere%2FLand&week_start=1&pomo_work_min=25&pomo_short_break_min=5&pomo_long_break_min=15&pomo_cycles_before_long=4&max_timer_min=600&theme=light")
+        assert bad.status == 400 && body_text(bad).contains("name=\"theme\" value=\"light\" checked")
+    }
+}
+
+test "cross-tenant: user B's theme save doesn't touch user A" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let a = sign_in("sub-a", "a@x.com")?
+        let a_csrf = csrf_of(a)?
+        let b = sign_in("sub-b", "b@x.com")?
+        let b_csrf = csrf_of(b)?
+        let nums = "tz=UTC&week_start=1&pomo_work_min=25&pomo_short_break_min=5&pomo_long_break_min=15&pomo_cycles_before_long=4&max_timer_min=600"
+        assert post_as("/settings", a, a_csrf, "$nums&theme=dark").status == 303
+        assert post_as("/settings", b, b_csrf, "$nums&theme=light").status == 303
+        assert body_text(get_as("/settings", a)).contains("data-theme=\"dark\"")
+        assert body_text(get_as("/settings", b)).contains("data-theme=\"light\"")
+        // B can't save with A's token either.
+        assert post_as("/settings", b, a_csrf, "$nums&theme=system").status == 403
+        assert body_text(get_as("/settings", a)).contains("data-theme=\"dark\"")
+    }
+}
+
+test "the shell marks the current section and keeps the sync chip and toast" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s = sign_in("sub-a", "a@x.com")?
+        let sections: Vec<(str, str)> = [
+            ("/track", "/track"), ("/dashboard", "/dashboard"), ("/projects", "/projects"),
+            ("/projects/new", "/projects"), ("/clients", "/settings"), ("/categories", "/settings"),
+            ("/settings", "/settings"), ("/settings/account", "/settings"), ("/entries/new", "/track"),
+        ]
+        for (path, tab) in sections {
+            let page = body_text(get_as(path, s))
+            assert page.contains("<a href=\"$tab\" aria-current=\"page\">")
+            assert page.contains("<nav class=\"rail\"") && page.contains("<nav class=\"tabbar\"")
+            assert page.contains("x-data=\"syncStatus\"") && page.contains("<div id=\"toast\" aria-live=\"polite\">")
+        }
+        let settings = body_text(get_as("/settings", s))
+        // More: clients, categories, account and sign out at the top of /settings.
+        assert settings.contains("href=\"/clients\"") && settings.contains("href=\"/categories\"")
+        assert settings.contains("action=\"/auth/logout\"")
+    }
+}
+
+/// `style=` anywhere in a page (attribute or inline `<style>`): the CSP would block it.
+priv fn has_inline_style(page: str) -> bool {
+    page.contains("style=") || page.contains("<style")
+}
+
+test "no rendered page carries inline styles" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        for path in ["/", "/privacy", "/terms", "/offline"] {
+            let r = http.call(.Get, path)
+            assert r.status == 200
+            assert !has_inline_style(body_text(r))
+        }
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (website, wallet) = seed_reports(s, csrf)?
+        let cat = new_category(s, csrf, "Software", "blue")?
+        let client = new_client(s, csrf, "Acme")?
+        let task = first_task_id(s, website)?
+        assert htmx_post("/tasks/$task/start", s, csrf, "").status == 200
+        advance_min(10)
+        let entries = body_text(get_as("/projects/$website/entries", s))
+        let entry = id_after(entries, "id=\"entry-")?
+        let paths: Vec<str> = [
+            "/track", "/timer/bar", "/dashboard", "/dashboard?range=last_month", "/projects", "/projects?archived=1",
+            "/projects/new", "/projects/$website", "/projects/$wallet?range=last_month", "/projects/$website/edit",
+            "/projects/$website/entries", "/tasks/$task/edit", "/entries/new", "/entries/$entry/edit",
+            "/clients", "/clients/$client/edit", "/categories", "/categories/$cat/edit", "/settings",
+            "/settings/account", "/push/devices",
+        ]
+        for path in paths {
+            let r = get_as(path, s)
+            assert r.status == 200
+            assert !has_inline_style(body_text(r))
+        }
+        // htmx fragments: the tasks section and the delete toast.
+        assert !has_inline_style(body_text(htmx_post("/projects/$website/tasks", s, csrf, "title=More&rate_override=")))
+        assert !has_inline_style(body_text(delete_as("/entries/$entry", s, csrf)))
+    }
+}

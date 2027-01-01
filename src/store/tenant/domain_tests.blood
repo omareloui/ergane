@@ -126,8 +126,11 @@ test "settings read and write the profile row" {
         upsert_profile(GoogleProfile { email: "a@x.com", name: "A", avatar_url: .None }, "UTC", 1)?
         let s = get_settings()? ?? fail std.NotFound {}
         assert s.tz == "UTC" && s.week_start == 1 && s.pomo_work_min == 25 && s.max_timer_min == 600
-        assert update_settings(Settings { tz: "Africa/Cairo", week_start: 6, max_timer_min: 120, ..s }, 2)?
+        assert s.theme == "system"
+        assert update_settings(Settings { tz: "Africa/Cairo", week_start: 6, max_timer_min: 120, theme: "light", ..s }, 2)?
         let t = get_settings()? ?? fail std.NotFound {}
         assert t.tz == "Africa/Cairo" && t.week_start == 6 && t.max_timer_min == 120 && t.pomo_work_min == 25
+        assert t.theme == "light"
+        assert (get_profile()? ?? fail std.NotFound {}).theme == "light"
     }
 }

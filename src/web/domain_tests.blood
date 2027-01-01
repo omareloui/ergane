@@ -183,7 +183,7 @@ test "task states, edit, and delete via htmx" {
         let add = htmx_post("/projects/$p/tasks", s, csrf, "title=Design&rate_override=")
         assert add.status == 200
         let section = body_text(add)
-        assert section.starts_with("<section id=\"tasks\">") || section.contains("<section id=\"tasks\">")
+        assert section.starts_with("<section id=\"tasks\"") || section.contains("<section id=\"tasks\"")
         assert !section.contains("<html")
         assert section.contains("Design")
         // htmx problems come back inline with 200 so they get swapped in.

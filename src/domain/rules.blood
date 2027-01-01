@@ -123,3 +123,16 @@ pub fn clamp_timer_settings(s: TimerSettings) -> TimerSettings {
         max_timer_min: std.num.clamp(s.max_timer_min, 30, 1440),
     }
 }
+
+// --- Theme ------------------------------------------------------------------------------------
+
+/// Themes a profile can hold: follow the device, or force one.
+pub fn themes() -> Vec<str> {
+    ["system", "dark", "light"]
+}
+
+/// `raw` when it is a known theme, else `system`.
+pub fn clean_theme(raw: str) -> str {
+    let t = raw.trim()
+    if themes().contains(t) { t.clone() } else { "system" }
+}

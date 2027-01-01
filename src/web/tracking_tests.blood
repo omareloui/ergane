@@ -83,7 +83,7 @@ test "track a day: start, switch, stop, manual entry, totals" {
         let r2 = post_as("/tasks/$build/start", s, csrf, "back=/projects/$p")
         assert r2.status == 303 && location(r2) == "/projects/$p"
         let track = body_text(get_as("/track", s))
-        assert track.contains("big-clock")
+        assert track.contains("class=\"led t-3xl\"")
         assert entry_ids(track).len() == 2
 
         // Stop after 30 min; stopping again is a no-op.
@@ -130,7 +130,7 @@ test "starting a task while another runs leaves exactly one running" {
         }
         let track = body_text(get_as("/track", s))
         assert entry_ids(track).len() == 4
-        assert track.split("badge live").len() == 2
+        assert track.split("chip on\">running").len() == 2
         // Unknown and malformed task ids.
         assert htmx_post("/timer/start", s, csrf, "task_id=0123456789abcdef0123456789abcdef").status == 404
         assert htmx_post("/timer/start", s, csrf, "task_id=../x").status == 404

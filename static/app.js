@@ -50,13 +50,13 @@ function offerUpdate(worker) {
   if (document.getElementById("update-banner")) return;
   const bar = document.createElement("div");
   bar.id = "update-banner";
-  bar.className = "update-banner";
+  bar.className = "banner";
   bar.setAttribute("role", "status");
   const text = document.createElement("span");
   text.textContent = "Update available";
   const btn = document.createElement("button");
   btn.type = "button";
-  btn.className = "primary";
+  btn.className = "btn primary sm";
   btn.textContent = "Reload";
   btn.addEventListener("click", () => {
     btn.disabled = true;
@@ -73,11 +73,12 @@ function showNotice(message) {
   if (!bar) {
     bar = document.createElement("div");
     bar.id = "notice-banner";
-    bar.className = "update-banner";
+    bar.className = "banner";
     bar.setAttribute("role", "alert");
     const text = document.createElement("span");
     const btn = document.createElement("button");
     btn.type = "button";
+    btn.className = "btn sm";
     btn.textContent = "OK";
     btn.addEventListener("click", () => bar.remove());
     bar.append(text, btn);

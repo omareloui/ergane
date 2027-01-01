@@ -12,5 +12,6 @@ test "profile is created with tz once and refreshed on later logins" {
         assert p.avatar_url == .Some("https://img")
         assert p.tz == "Africa/Cairo"
         assert p.created_at == 10
+        assert p.theme == "system"
     }
 }

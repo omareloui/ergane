@@ -20,6 +20,7 @@ pub fn tenant_migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 3, name: "tenant_entries_ended", up: TENANT_0003_ENTRIES_ENDED },
         sql.Migration { version: 4, name: "tenant_push_sent", up: TENANT_0004_PUSH_SENT },
         sql.Migration { version: 5, name: "tenant_entries_created", up: TENANT_0005_ENTRIES_CREATED },
+        sql.Migration { version: 6, name: "tenant_profile_theme", up: TENANT_0006_PROFILE_THEME },
     ]
 }
 
@@ -190,4 +191,10 @@ const TENANT_0004_PUSH_SENT: str = """
 /// entry (`ergane.store.tenant.entries_created_since`).
 const TENANT_0005_ENTRIES_CREATED: str = """
     CREATE INDEX time_entries_created ON time_entries(created_at);
+    """
+
+/// The color theme (Phase 9): `system` follows the device, `dark`/`light` force one. Validated on
+/// save (`ergane.domain.clean_theme`).
+const TENANT_0006_PROFILE_THEME: str = """
+    ALTER TABLE profile ADD COLUMN theme TEXT NOT NULL DEFAULT 'system';
     """

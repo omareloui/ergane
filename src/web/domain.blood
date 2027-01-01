@@ -706,6 +706,7 @@ priv fn settings_show(req: http.Request, nav: ergane.views.NavUser) -> http.Resp
         error: .None,
         saved: query_flag(req, "saved"),
         push: nav.push,
+        theme: s.theme.clone(),
     }
     page_response(200, ergane.views.settings_page(view, nav))
 }
@@ -754,6 +755,7 @@ priv fn settings_save(req: http.Request, nav: ergane.views.NavUser, now: i64) ->
             error,
             saved: false,
             push: nav.push,
+            theme: ergane.domain.clean_theme(field(f, "theme")),
         }
         return page_response(400, ergane.views.settings_page(view, nav))
     }
@@ -769,6 +771,7 @@ priv fn settings_save(req: http.Request, nav: ergane.views.NavUser, now: i64) ->
         pomo_long_break_min: t.pomo_long_break_min,
         pomo_cycles_before_long: t.pomo_cycles_before_long,
         max_timer_min: t.max_timer_min,
+        theme: ergane.domain.clean_theme(field(f, "theme")),
     }
     if !ergane.store.tenant.update_settings(s, now)? { return not_found() }
     see_other("/settings?saved=1")

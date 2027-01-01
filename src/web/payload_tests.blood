@@ -1,0 +1,87 @@
+namespace ergane.web
+
+// Phase 9 payload check: bytes of the htmx fragments that are fetched often (the timer bar, the
+// `#track` section, one entry row, the dashboard `#report`). Prints them; numbers go to
+// .plans/notes/phase-9-foundations.md. Tagged `spike`:
+// `scripts/blood test --tag spike --show-output src/web/payload_tests.blood`.
+
+/// `page[from marker .. to end marker)` length, 0 when a marker is missing.
+priv fn span_len(page: str, start: str, end: str) -> u64 {
+    let .Some(a) = (try page.find(start)).ok() else { return 0 }
+    let .Some(b) = (try page.find_from(end, a)).ok() else { return 0 }
+    b - a
+}
+
+@tag("spike")
+test "payload: timer bar, #track, entry row, dashboard #report" {
+    let out = provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, _) = seed_reports(s, csrf)?
+        let design = id_after(body_text(get_as("/track", s)), "/tasks/")?
+        assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
+        advance_min(20)
+        let bar = body_text(get_as("/timer/bar", s))
+        let track = body_text(get_as("/track", s))
+        let dash = body_text(get_as("/dashboard?range=last_month", s))
+        let row = ergane.views.entry_row(ergane.views.EntryItem {
+            id: "0123456789abcdef0123456789abcdef", task_title: "Design", project_id: "fedcba9876543210fedcba9876543210",
+            project_name: "Website", day: "Mon 30 Mar 2026", start: "09:30", end: .Some("09:45"), duration: "15m",
+            earnings: .Some("6.25 USD"), note: .Some("call"), overlaps: false, flagged: false,
+        }, csrf, true).into_str()
+        let lines: Vec<str> = [
+            "payload /timer/bar (running): ${bar.len()} B",
+            "payload /track #track: ${span_len(track, "<div id=\"track\"", "</main>")} B (page ${track.len()} B)",
+            "payload entry row: ${row.len()} B",
+            "payload /dashboard #report: ${span_len(dash, "<div id=\"report\"", "</main>")} B (page ${dash.len()} B)",
+        ]
+        std.text.join(lines, "\n")
+    }
+    provide { std.sys.Host } { std.sys.Stdio.eprintln(out) }
+}
+
+/// `/projects/x/entries?y` -> `p_projects_x_entries_y.html`.
+priv fn preview_name(path: str) -> str {
+    let n = path.replace("/", "_").replace("?", "_").replace("=", "_").replace("&", "_")
+    if n == "_" { "index.html" } else { "p$n.html" }
+}
+
+// Writes signed-in pages (seeded data, a running timer) to target/preview/ for a look in a
+// browser with any static server whose root maps /static/ to static/ and the page names to
+// target/preview/ (see .plans/notes/phase-9-foundations.md). Tagged `spike`:
+// `scripts/blood test --tag spike src/web/payload_tests.blood`.
+@tag("spike")
+test "preview: write every page to target/preview" {
+    let pages = provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let out: Vec<(str, str)> = []
+        for path in ["/", "/privacy", "/offline"] {
+            out.push((preview_name(path), body_text(http.call(.Get, path))))
+        }
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (website, wallet) = seed_reports(s, csrf)?
+        let _ = new_client(s, csrf, "Acme")?
+        let task = first_task_id(s, website)?
+        assert htmx_post("/tasks/$task/start", s, csrf, "").status == 200
+        advance_min(25)
+        let paths: Vec<str> = [
+            "/track", "/dashboard?range=last_month", "/projects", "/projects/new", "/projects/$website",
+            "/projects/$wallet?range=last_month", "/projects/$website/entries", "/entries/new", "/clients",
+            "/categories", "/settings", "/settings/account",
+        ]
+        for path in paths {
+            out.push((preview_name(path), body_text(get_as(path, s))))
+        }
+        out
+    }
+    provide { std.sys.Host } {
+        std.sys.Fs.make_dir_all("target/preview")?
+        for (name, body) in pages {
+            std.sys.write_text("target/preview/$name", body)?
+        }
+    }
+}

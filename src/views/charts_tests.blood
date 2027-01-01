@@ -29,7 +29,7 @@ test "hours chart: SVG with titles, values, labels, legend and a table" {
     assert out.contains(">1.5h</text>") && out.contains(">L6</text>")
     // Names are escaped, in the legend and nowhere raw.
     assert out.contains("&lt;b&gt;Soft &amp; ware&lt;/b&gt;") && !out.contains("<b>Soft")
-    assert out.contains("<table class=\"report\">")
+    assert out.contains("<table><thead>")
     // Many bars: values dropped, every n-th label kept.
     let wide = hours_chart(chart_of(60, ["A", "B"])).as_str()
     assert !wide.contains("class=\"val\"")

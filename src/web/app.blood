@@ -460,15 +460,18 @@ priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>, push: 
     if req.route_id == ROUTE_AVATAR { return avatar_response()? }
     if is_offline_api(req.route_id) { return offline_api(req, user, now)? }
     let p = ergane.store.tenant.get_profile()?
-    let (name, email, tz): (str, str, str) = match p {
-        .Some(p) => (p.name.clone(), p.email.clone(), p.tz.clone())
-        .None => ("", "", "UTC")
+    let (name, email, tz, theme): (str, str, str, str) = match p {
+        .Some(p) => (p.name.clone(), p.email.clone(), p.tz.clone(), ergane.domain.clean_theme(p.theme))
+        .None => ("", "", "UTC", "system")
     }
     let avatar: Option<str> = if ergane.store.tenant.has_avatar()? { .Some(AVATAR_PATH) } else { .None }
     // `/track` shows the running timer itself; `/timer/bar` is the bar alone.
     let bar = req.route_id != ROUTE_TRACK
     let timer: Option<ergane.views.TimerBarView> = if bar || req.route_id == ROUTE_SESSION_CURRENT { running_bar(now)? } else { .None }
-    let nav = ergane.views.NavUser { name: name.clone(), avatar_url: avatar, csrf: user.csrf.clone(), timer, bar, push }
+    let nav = ergane.views.NavUser {
+        name: name.clone(), avatar_url: avatar, csrf: user.csrf.clone(), timer, bar, push, theme,
+        section: nav_section(req.route_id),
+    }
     if is_domain_route(req.route_id) { return domain_page(req, nav, now)? }
     if is_tracking_route(req.route_id) { return tracking_page(req, nav, now)? }
     if is_session_route(req.route_id) { return session_page(req, nav, now)? }
@@ -481,6 +484,17 @@ priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>, push: 
         }
         _ => http.Response.status(404)
     }
+}
+
+/// Which shell item a page belongs to (`aria-current` in the tab bar and rail).
+priv fn nav_section(id: u32) -> str {
+    if id == ROUTE_TRACK || (id >= ROUTE_ENTRY_NEW && id <= ROUTE_ENTRY_UPDATE) { return "today" }
+    if is_report_route(id) { return "dashboard" }
+    if id >= ROUTE_CLIENTS && id <= ROUTE_CLIENT_UNARCHIVE { return "clients" }
+    if id >= ROUTE_CATEGORIES && id <= ROUTE_CATEGORY_UNARCHIVE { return "categories" }
+    if id == ROUTE_SETTINGS || id == ROUTE_SETTINGS_SAVE || id == ROUTE_ACCOUNT || id == ROUTE_ACCOUNT_DELETE { return "settings" }
+    if is_domain_route(id) || id == ROUTE_PROJECT_ENTRIES { return "projects" }
+    ""
 }
 
 const AVATAR_PATH: str = "/avatar"

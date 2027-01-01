@@ -10,7 +10,7 @@ pub fn csrf_input(csrf: str) -> html.Html {
 /// A form-level problem, if any.
 pub fn error_box(e: Option<str>) -> html.Html {
     match e {
-        .Some(text) => html"<p class=\"error\" role=\"alert\">$text</p>"
+        .Some(text) => html"<p class=\"alert danger\" role=\"alert\">$text</p>"
         .None => html.Html.empty()
     }
 }
@@ -36,10 +36,10 @@ impl html.Render for Options {
 
 /// A colored dot for a palette key (`ergane.domain.category_colors`).
 pub fn swatch(color: str) -> html.Html {
-    html"<span class=\"swatch c-$color\" aria-hidden=\"true\"></span>"
+    html"<span class=\"size-3 pill shrink-0 c-$color\" aria-hidden=\"true\"></span>"
 }
 
-/// A POST button form (archive, restore, …).
+/// A POST button form (archive, restore, …); `class` is the button's (`btn ghost sm`).
 pub fn post_button(action: str, label: str, csrf: str, class: str) -> html.Html {
     html"""
         <form method="post" action="$action" class="inline">
@@ -48,12 +48,18 @@ pub fn post_button(action: str, label: str, csrf: str, class: str) -> html.Html 
         """
 }
 
+/// Rows in a card with hairlines between them; nothing when empty.
+pub fn row_list(rows: Vec<html.Html>) -> html.Html {
+    if rows.is_empty() { return html.Html.empty() }
+    html"<ul class=\"card py-1 divide\">$rows</ul>"
+}
+
 /// Link to the other half of an archived/active list.
 priv fn archived_toggle(base: str, archived: bool) -> html.Html {
     if archived {
-        html"<p><a href=\"$base\">Back to active</a></p>"
+        html"<p class=\"mt-4 t-sm\"><a href=\"$base\">Back to active</a></p>"
     } else {
-        html"<p><a href=\"$base?archived=1\">Show archived</a></p>"
+        html"<p class=\"mt-4 t-sm\"><a href=\"$base?archived=1\">Show archived</a></p>"
     }
 }
 
@@ -72,10 +78,10 @@ priv fn color_picker(selected: str) -> html.Html {
     let items: Vec<html.Html> = []
     for c in ergane.domain.category_colors() {
         items.push(html"""
-            <label class="swatch-pick"><input type="radio" name="color" value="$c" ${html.flag("checked", c == selected)}><span class="swatch c-$c"></span><span class="sr">$c</span></label>
+            <label class="pick"><input type="radio" name="color" value="$c" ${html.flag("checked", c == selected)}><span class="c-$c"></span><span class="sr">$c</span></label>
             """)
     }
-    html"<fieldset class=\"colors\"><legend>Color</legend>$items</fieldset>"
+    html"<fieldset><legend>Color</legend><div class=\"row wrap gap-3\">$items</div></fieldset>"
 }
 
 priv fn category_form(f: CategoryFormView, csrf: str) -> html.Html {
@@ -84,12 +90,12 @@ priv fn category_form(f: CategoryFormView, csrf: str) -> html.Html {
         .None => ("/categories", "Add category")
     }
     html"""
-        <form method="post" action="$action" class="card stack">
+        <form method="post" action="$action" class="card col gap-4 mb-4">
         ${csrf_input(csrf)}
         ${error_box(f.error)}
-        <label>Name <input name="name" value="${f.name}" maxlength="120" required autocomplete="off"></label>
+        <label class="field"><span>Name</span><input name="name" value="${f.name}" maxlength="120" required autocomplete="off"></label>
         ${color_picker(f.color)}
-        <button type="submit" class="primary">$button</button>
+        <button type="submit" class="btn primary">$button</button>
         </form>
         """
 }
@@ -100,16 +106,16 @@ pub fn categories_page(list: Vec<ergane.store.tenant.Category>, archived: bool, 
     let rows: Vec<html.Html> = []
     for c in list {
         let actions = if archived {
-            post_button("/categories/${c.id}/unarchive", "Restore", csrf, "")
+            post_button("/categories/${c.id}/unarchive", "Restore", csrf, "btn sm")
         } else {
-            html"<a href=\"/categories/${c.id}/edit\">Edit</a> ${post_button("/categories/${c.id}/archive", "Archive", csrf, "quiet")}"
+            html"<a class=\"btn ghost sm\" href=\"/categories/${c.id}/edit\">Edit</a>${post_button("/categories/${c.id}/archive", "Archive", csrf, "btn ghost sm")}"
         }
-        rows.push(html"<li class=\"row\">${swatch(c.color)}<span class=\"grow\">${c.name}</span>$actions</li>")
+        rows.push(html"<li class=\"row gap-2 py-2\">${swatch(c.color)}<span class=\"grow min-0\">${c.name}</span>$actions</li>")
     }
     let empty = if rows.is_empty() && !archived {
-        html"<p class=\"empty\">No categories yet. Create one like <em>Software</em> or <em>Leather</em> to group your projects.</p>"
+        html"<p class=\"fg-2 py-4\">No categories yet. Create one like <em>Software</em> or <em>Leather</em> to group your projects.</p>"
     } else if rows.is_empty() {
-        html"<p class=\"empty\">No archived categories.</p>"
+        html"<p class=\"fg-2 py-4\">No archived categories.</p>"
     } else {
         html.Html.empty()
     }
@@ -117,10 +123,10 @@ pub fn categories_page(list: Vec<ergane.store.tenant.Category>, archived: bool, 
     let title = if archived { "Archived categories" } else { "Categories" }
     let body = html"""
         <main>
-        <h1>$title</h1>
+        ${topbar(title, html.Html.empty())}
         $add
         $empty
-        <ul class="list">$rows</ul>
+        ${row_list(rows)}
         ${archived_toggle("/categories", archived)}
         </main>
         """
@@ -131,8 +137,8 @@ pub fn categories_page(list: Vec<ergane.store.tenant.Category>, archived: bool, 
 pub fn category_edit_page(form: CategoryFormView, nav: NavUser) -> html.Html {
     let body = html"""
         <main>
-        <p><a href="/categories">← Categories</a></p>
-        <h1>Edit category</h1>
+        ${back_link("/categories", "Categories")}
+        ${topbar("Edit category", html.Html.empty())}
         ${category_form(form, nav.csrf)}
         </main>
         """
@@ -155,12 +161,12 @@ priv fn client_form(f: ClientFormView, csrf: str) -> html.Html {
         .None => ("/clients", "Add client")
     }
     html"""
-        <form method="post" action="$action" class="card stack">
+        <form method="post" action="$action" class="card col gap-4 mb-4">
         ${csrf_input(csrf)}
         ${error_box(f.error)}
-        <label>Name <input name="name" value="${f.name}" maxlength="120" required autocomplete="off"></label>
-        <label>Notes <textarea name="notes" rows="2" maxlength="4000">${f.notes}</textarea></label>
-        <button type="submit" class="primary">$button</button>
+        <label class="field"><span>Name</span><input name="name" value="${f.name}" maxlength="120" required autocomplete="off"></label>
+        <label class="field"><span>Notes</span><textarea name="notes" rows="2" maxlength="4000">${f.notes}</textarea></label>
+        <button type="submit" class="btn primary">$button</button>
         </form>
         """
 }
@@ -171,20 +177,20 @@ pub fn clients_page(list: Vec<ergane.store.tenant.Client>, archived: bool, form:
     let rows: Vec<html.Html> = []
     for c in list {
         let actions = if archived {
-            post_button("/clients/${c.id}/unarchive", "Restore", csrf, "")
+            post_button("/clients/${c.id}/unarchive", "Restore", csrf, "btn sm")
         } else {
-            html"<a href=\"/clients/${c.id}/edit\">Edit</a> ${post_button("/clients/${c.id}/archive", "Archive", csrf, "quiet")}"
+            html"<a class=\"btn ghost sm\" href=\"/clients/${c.id}/edit\">Edit</a>${post_button("/clients/${c.id}/archive", "Archive", csrf, "btn ghost sm")}"
         }
         let notes = match c.notes {
-            .Some(n) => html"<small class=\"muted\">$n</small>"
+            .Some(n) => html"<br><small class=\"fg-2 clamp-2\">$n</small>"
             .None => html.Html.empty()
         }
-        rows.push(html"<li class=\"row\"><span class=\"grow\">${c.name} $notes</span>$actions</li>")
+        rows.push(html"<li class=\"row gap-2 py-2\"><span class=\"grow min-0\">${c.name}$notes</span>$actions</li>")
     }
     let empty = if rows.is_empty() && !archived {
-        html"<p class=\"empty\">No clients yet. Add the people or companies you work for; projects can then belong to them.</p>"
+        html"<p class=\"fg-2 py-4\">No clients yet. Add the people or companies you work for; projects can then belong to them.</p>"
     } else if rows.is_empty() {
-        html"<p class=\"empty\">No archived clients.</p>"
+        html"<p class=\"fg-2 py-4\">No archived clients.</p>"
     } else {
         html.Html.empty()
     }
@@ -192,10 +198,10 @@ pub fn clients_page(list: Vec<ergane.store.tenant.Client>, archived: bool, form:
     let title = if archived { "Archived clients" } else { "Clients" }
     let body = html"""
         <main>
-        <h1>$title</h1>
+        ${topbar(title, html.Html.empty())}
         $add
         $empty
-        <ul class="list">$rows</ul>
+        ${row_list(rows)}
         ${archived_toggle("/clients", archived)}
         </main>
         """
@@ -206,8 +212,8 @@ pub fn clients_page(list: Vec<ergane.store.tenant.Client>, archived: bool, form:
 pub fn client_edit_page(form: ClientFormView, nav: NavUser) -> html.Html {
     let body = html"""
         <main>
-        <p><a href="/clients">← Clients</a></p>
-        <h1>Edit client</h1>
+        ${back_link("/clients", "Clients")}
+        ${topbar("Edit client", html.Html.empty())}
         ${client_form(form, nav.csrf)}
         </main>
         """

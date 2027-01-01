@@ -43,6 +43,8 @@ pub struct OfflineSettings {
     pub pomo_long_break_min: i64
     pub pomo_cycles_before_long: i64
     pub max_timer_min: i64
+    /// `system`, `dark` or `light`: `/offline` applies it (static/offline.js).
+    pub theme: str
 }
 
 /// What a device keeps offline. `account` tells a device whose data it holds (a short hash of
@@ -99,10 +101,12 @@ priv fn offline_data(user: UserCtx, now: i64) -> OfflineData needs { sql.Db } fa
             pomo_long_break_min: s.pomo_long_break_min,
             pomo_cycles_before_long: s.pomo_cycles_before_long,
             max_timer_min: s.max_timer_min,
+            theme: s.theme.clone(),
         }
         .None => OfflineSettings {
             tz: "UTC", week_start: 1, pomo_work_min: 25, pomo_short_break_min: 5,
             pomo_long_break_min: 15, pomo_cycles_before_long: 4, max_timer_min: 600,
+            theme: "system",
         }
     }
     OfflineData {

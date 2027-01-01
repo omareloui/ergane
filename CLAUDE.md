@@ -43,7 +43,8 @@ src/store/tenant/     tenant-DB tables (profile, …): no user_id, run inside th
 src/domain/           pure logic (money, rounding, rates, …) — most tests live here
 src/push/             VAPID/ES256, sender, scheduler (runs on the server's 5 s tick, see below)
 src/spike/            spike tests (`net`- and `spike`-tagged, not run in CI)
-static/               app.css, app.js, sw.js, offline.js, offline-core.js, icons/, vendor/ (versioned)
+static/               app.css, app.js, sw.js, offline.js, offline-core.js, icons/ (sprite.svg),
+                      vendor/ (versioned, incl. the Doto LED font subset)
 tests/                js/ (node tests for offline-core.js), fixtures/ (shared with Blood tests)
 scripts/              blood (Docker wrapper), vapid-keygen, loadtest.mjs (many-tenant load test)
 aws/                  README.md (runbooks), infra/ (up.sh, task definition), check-db.sh (integrity)
@@ -163,6 +164,26 @@ Tests are `*_tests.blood` beside the code.
 - Logs carry user ids only: no emails, tokens, codes, endpoints or Google replies.
 - Measured locally (release, 50 tenants, 50 concurrent): RSS 10.5 → 12 MB, fds 16 → 71 → 16
   when idle; `/track` ≈ 6.5 ms serial (tenant open + render), so ~150 req/s on the one reactor.
+
+## Design system (Phase 9)
+
+- Reference: `.plans/10-design-system.md`. `static/app.css` = `@layer reset, tokens, base,
+  components, utilities, motion` (utilities win). Closed utility vocabulary: compose utilities, no
+  per-page CSS; add a class to the design doc's table before using it. Budget 24 KB raw.
+- Theme: tenant `profile.theme` (`system|dark|light`, `ergane.domain.clean_theme` on save) →
+  `NavUser.theme` → `<html data-theme>`. Tokens switch on `[data-theme=light]` and, for `system`,
+  `prefers-color-scheme`. `/offline` gets it from IndexedDB (`ErganeCore.applyTheme`).
+- Shell (`src/views/layout.blood`): `.app` = `.rail` (md+) + `.page` + `.tabbar` (phones).
+  `NavUser.section` (set by `nav_section` in `src/web/app.blood` from the route id) drives
+  `aria-current`; clients/categories/settings show as More (`/settings` lists them on phones).
+  Dashboard and projects pages get the wide column on md+.
+- Page headers: `topbar(title, actions)` (it also holds the sync chip); `back_link` above it.
+- Icons: `icon(name)` → `<svg class="ic"><use href="/static/icons/sprite.svg#i-NAME">` built with
+  `html.Buffer`; names from `icon_names()`, unknown → empty. Icon-only buttons need `aria-label`.
+- Numbers: `.tnum`; LED digits `.led` (Doto subset: digits and `: . , % h m s + − —` only).
+- Entry rows go in `entry_list` (carries `hx-target="#toast"` for every row's delete).
+- Previews: `scripts/blood test --tag spike src/web/payload_tests.blood` writes seeded pages to
+  `target/preview/` and prints fragment sizes (see `.plans/notes/phase-9-foundations.md`).
 
 ## Upgrading Blood
 

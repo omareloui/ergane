@@ -16,14 +16,17 @@ pub fn landing(sign_in_enabled: bool) -> html.Html {
             </a>
             """
     } else {
-        html"<p class=\"note\">Sign-in isn't configured on this server.</p>"
+        html"<p class=\"fg-2\">Sign-in isn't configured on this server.</p>"
     }
     let body = html"""
-        <main class="landing">
-        <h1>Ergane</h1>
-        <p>Time tracking for freelance work: projects, tasks and time entries, with hourly or
-        fixed-price earnings.</p>
+        <main class="col ai-c tc gap-5 pt-6">
+        <div class="card glow hero col ai-c gap-4 w-full mt-6">
+        <span class="brand size-12 t-xl">E</span>
+        <h1 class="t-2xl fw-7">Ergane</h1>
+        <p class="fg-2">Time tracking for freelance work: projects, tasks and time entries, with
+        hourly or fixed-price earnings.</p>
         $button
+        </div>
         </main>
         """
     page("Welcome", body, .None)
@@ -32,7 +35,7 @@ pub fn landing(sign_in_enabled: bool) -> html.Html {
 /// A plain message page for failures the user should understand (cancelled sign-in, …).
 pub fn message(title: str, text: str, user: Option<NavUser>) -> html.Html {
     let body = html"""
-        <main>
+        <main class="pt-6 col gap-4">
         <h1>$title</h1>
         <p>$text</p>
         <p><a href="/">Back to Ergane</a></p>
@@ -54,27 +57,32 @@ pub struct AccountView {
 pub fn account(a: AccountView, move user: NavUser) -> html.Html {
     let csrf = user.csrf.clone()
     let error = match a.error {
-        .Some(e) => html"<p class=\"error\" role=\"alert\">$e</p>"
+        .Some(e) => html"<p class=\"alert danger\" role=\"alert\">$e</p>"
         .None => html.Html.empty()
     }
     let body = html"""
         <main>
-        <h1>Account</h1>
-        <dl>
+        ${back_link("/settings", "Settings")}
+        ${topbar("Account", html.Html.empty())}
+        <dl class="card mb-4">
         <dt>Name</dt><dd>${a.name}</dd>
         <dt>Email</dt><dd>${a.email}</dd>
         <dt>Time zone</dt><dd>${a.tz}</dd>
         </dl>
-        <section class="danger">
-        <h2>Delete account</h2>
-        <p>This deletes your account and its database file with every project, task and time entry.
+        <form method="post" action="/auth/logout" class="mb-4">
+        <input type="hidden" name="_csrf" value="$csrf">
+        <button type="submit" class="btn w-full">Sign out</button>
+        </form>
+        <section class="card col gap-3 border">
+        <h2 class="danger">Delete account</h2>
+        <p class="fg-2">This deletes your account and its database file with every project, task and time entry.
         It can't be undone.</p>
         $error
-        <form method="post" action="/settings/account/delete">
+        <form method="post" action="/settings/account/delete" class="col gap-3">
         <input type="hidden" name="_csrf" value="$csrf">
-        <label>Type <strong>delete</strong> to confirm
+        <label class="field"><span>Type <strong>delete</strong> to confirm</span>
         <input name="confirm" autocomplete="off" required></label>
-        <button type="submit" class="danger">Delete my account</button>
+        <button type="submit" class="btn danger">Delete my account</button>
         </form>
         </section>
         </main>
@@ -94,7 +102,8 @@ priv fn contact(email: Option<str>) -> html.Html {
 pub fn privacy(contact_email: Option<str>) -> html.Html {
     let who = contact(contact_email)
     let body = html"""
-        <main class="legal">
+        <main class="prose py-6">
+        <p class="t-sm"><a href="/">← Ergane</a></p>
         <h1>Privacy</h1>
         <p>Ergane is a small time-tracking app run by one person. This page says what it keeps about
         you and why.</p>
@@ -133,7 +142,8 @@ pub fn privacy(contact_email: Option<str>) -> html.Html {
 pub fn terms(contact_email: Option<str>) -> html.Html {
     let who = contact(contact_email)
     let body = html"""
-        <main class="legal">
+        <main class="prose py-6">
+        <p class="t-sm"><a href="/">← Ergane</a></p>
         <h1>Terms</h1>
         <p>Ergane is provided as is, free of charge, without warranty of any kind. It may change,
         lose data or stop at any time; keep your own records for anything that matters, such as
