@@ -200,11 +200,19 @@ priv fn day_timeline(c: DayCtx, entries: Vec<ergane.store.tenant.EntryRow>, has_
 }
 
 priv fn today_show(c: DayCtx, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    page_response(200, ergane.views.today_page(today_view(c, now, now)?, nav))
+}
+
+/// What `/today` shows for `c`, the timeline laid out at `tl_now` (a write diffs the page's
+/// layout time against now: blocks packed from now move as time passes).
+priv fn today_view(c: DayCtx, tl_now: i64, now: i64) -> ergane.views.TodayView needs { sql.Db } fails { sql.Error } {
     let tz = c.ut.tz
     let is_today = c.date == c.today
     let entries = ergane.store.tenant.entries_between(c.bounds.day_from, c.bounds.day_to)?
     let startable = ergane.store.tenant.startable_tasks()?
-    let (tl, unplanned, (done, total)) = day_timeline(c, entries, !startable.is_empty(), now)?
+    let (tl_live, unplanned, (done, total)) = day_timeline(c, entries, !startable.is_empty(), now)?
+    // The side and hero are at `now` (only a running clock there moves, and it counts on the page).
+    let tl = if tl_now == now { tl_live } else { day_timeline(c, entries, !startable.is_empty(), tl_now)?.0 }
     let tracked_ms = ergane.domain.raw_total(spans_of(entries), now)
     // The hero: a running session, else the running timer, else today's total (today only).
     let session: Option<ergane.views.TimerBarView> = if !is_today { .None } else {
@@ -251,7 +259,7 @@ priv fn today_show(c: DayCtx, nav: ergane.views.NavUser, now: i64) -> http.Respo
         entries_total: ergane.domain.format_duration(tracked_ms),
         tasks: if is_today { picks(startable) } else { [] },
     }
-    page_response(200, ergane.views.today_page(view, nav))
+    view
 }
 
 /// `GET /today/pick?day=`: open tasks not planned that day, recent ones first. htmx gets the

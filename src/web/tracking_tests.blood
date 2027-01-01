@@ -105,14 +105,14 @@ test "track a day: start, switch, stop, manual entry, totals" {
         assert m2.status == 303 && location(m2) == "/today"
 
         let today = body_text(get_as("/today", s))
-        assert today.contains("entries · <span class=\"tnum\">1h 45m</span>")
+        assert today.contains("entries · <span class=\"tnum\" data-roll=\"today-total\" id=\"today-total\">1h 45m</span>")
         assert today.contains("overlaps")
         // Project totals: 60 + 30 + 90 + 15 raw = 3h 15m; billable rounds each entry up to 15 min.
         let pp = body_text(get_as("/projects/$p", s))
         assert pp.contains("Tracked <strong>3h 15m</strong>")
         assert pp.contains("81.25 USD")
         let entries = body_text(get_as("/projects/$p/entries", s))
-        assert entries.contains("Tracked <strong>3h 15m</strong>")
+        assert entries.contains("Tracked <strong data-roll=\"pe-tracked\" id=\"pe-tracked\">3h 15m</strong>")
         assert entry_ids(entries).len() == 4
         let day = body_text(get_as("/projects/$p/entries?from=2026-03-29&to=2026-03-29", s))
         assert entry_ids(day).len() == 1 && day.contains("call")

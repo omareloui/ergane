@@ -229,6 +229,16 @@ pub fn dock(v: DockView, csrf: str) -> html.Html {
         """
 }
 
+/// What the dock shows, minus the render clock: equal keys render the same dock (a write
+/// compares them before sending the dock out of band).
+pub fn dock_key(v: DockView, csrf: str) -> str {
+    let timer: Option<TimerBarView> = match v.timer {
+        .Some(t) => .Some(TimerBarView { now: 0, ..t.clone() })
+        .None => .None
+    }
+    dock_inner(DockView { timer, ..v.clone() }, csrf).into_str()
+}
+
 /// `#dock`'s content as an out-of-band swap (the `#dock` wrapper itself never changes).
 pub fn dock_oob(v: DockView, csrf: str) -> html.Html {
     html"<div hx-swap-oob=\"innerHTML:#dock\">${dock_inner(v, csrf)}</div>"
@@ -304,9 +314,10 @@ pub struct HeroView {
     pub chip: str
 }
 
-/// The LED hero card: big rolling elapsed (or today's total when idle), caption and chip.
+/// The LED hero card: big rolling elapsed (or today's total when idle, `#hero-total`, rolling
+/// when a write resends it), caption and chip (`#hero-chip`).
 pub fn led_hero(v: HeroView) -> html.Html {
-    let chip = if v.chip.is_empty() { html.Html.empty() } else { html"<p class=\"chip\">${v.chip}</p>" }
+    let chip = if v.chip.is_empty() { html.Html.empty() } else { hero_chip(v.chip, false) }
     match v.timer {
         .Some(t) => {
             // Paused: the glow calms down (no `live`).
@@ -321,12 +332,22 @@ pub fn led_hero(v: HeroView) -> html.Html {
         }
         .None => html"""
             <section class="card glow hero vt-hero col ai-c gap-2 tc">
-            <span class="flow led t-3xl">${ergane.domain.format_duration(v.total_ms)}</span>
+            ${hero_total(v.total_ms, false)}
             <p class="fw-6">${v.caption}</p>
             $chip
             </section>
             """
     }
+}
+
+/// The idle hero's total (`#hero-total`), as an out-of-band swap when `oob`.
+pub fn hero_total(total_ms: i64, oob: bool) -> html.Html {
+    html"<span class=\"flow led t-3xl\" data-roll=\"hero\" ${id_attrs("hero-total", oob)}>${ergane.domain.format_duration(total_ms)}</span>"
+}
+
+/// The hero's chip (`#hero-chip`), as an out-of-band swap when `oob`.
+pub fn hero_chip(chip: str, oob: bool) -> html.Html {
+    html"<p ${id_attrs("hero-chip", oob)} class=\"chip\">$chip</p>"
 }
 
 /// `Focus · cycle 2`, `Short break`, `Countdown`.
@@ -499,6 +520,28 @@ priv fn day_total(g: DayGroup, oob: bool) -> html.Html {
 // A write from `/entries` answers with just what changed (htmx `hx-swap-oob`), so the list never
 // re-renders (and never jumps). `at` is an htmx OOB swap spec, e.g. `beforebegin:#entry-ID`.
 
+/// One element of a list a write diffs (`id` without `#`, `key` equal = renders the same).
+pub struct Keyed {
+    pub id: str
+    pub key: str
+    pub html: html.Html
+}
+
+/// `inner` put at `at` (an htmx OOB spec such as `afterend:#plan-ID`).
+pub fn oob_at(at: str, inner: html.Html) -> html.Html {
+    html"<div hx-swap-oob=\"$at\">$inner</div>"
+}
+
+/// Entry rows keyed by their markup (a project's entries, `/today`'s side list).
+pub fn entries_keyed(items: Vec<EntryItem>, csrf: str, show_project: bool) -> Vec<Keyed> {
+    let out: Vec<Keyed> = []
+    for e in items {
+        let h = entry_row(e, csrf, show_project)
+        out.push(Keyed { id: "entry-${e.id}", key: h.as_str().to_owned(), html: h })
+    }
+    out
+}
+
 /// Removes the element `selector` names (nothing when it isn't on the page). `data-delete` tells
 /// app.js it's a delete: a `[data-leave]` target collapses before it goes.
 pub fn oob_delete(selector: str) -> html.Html {
@@ -512,7 +555,12 @@ pub fn oob_row(e: EntryItem, csrf: str, at: str) -> html.Html {
 
 /// A whole day card (as `/entries` shows it) put at `at`.
 pub fn oob_day(g: DayGroup, csrf: str, at: str) -> html.Html {
-    html"<div hx-swap-oob=\"$at\">${day_card(g, csrf, true)}</div>"
+    oob_day_of(g, csrf, at, true)
+}
+
+/// A whole day card put at `at`; `show_project` as the page lists rows.
+pub fn oob_day_of(g: DayGroup, csrf: str, at: str, show_project: bool) -> html.Html {
+    html"<div hx-swap-oob=\"$at\">${day_card(g, csrf, show_project)}</div>"
 }
 
 /// A day's total, replacing the one on the page.
@@ -523,6 +571,11 @@ pub fn oob_day_total(g: DayGroup) -> html.Html {
 /// "No entries in this range." appended to `#days`.
 pub fn oob_days_empty() -> html.Html {
     html"<div hx-swap-oob=\"beforeend:#days\">${days_empty()}</div>"
+}
+
+/// "No entries in this range." put at `at`.
+pub fn oob_days_empty_at(at: str) -> html.Html {
+    html"<div hx-swap-oob=\"$at\">${days_empty()}</div>"
 }
 
 priv fn days_empty() -> html.Html {
@@ -772,27 +825,48 @@ pub struct ProjectEntriesView {
     pub earnings: Option<str>
     pub page: i64
     pub has_next: bool
-    /// The page's own URL (re-fetched on `timer-changed`).
+    /// The page's own URL (re-fetched on `timer-changed` from outside a write: the scheduler,
+    /// an offline sync).
     pub self_url: str
+}
+
+/// The project page's chip values (`#pe-tracked`, `#pe-billable`, `#pe-earned`).
+priv fn pe_chip(label: str, id: str, value: str) -> html.Html {
+    html"<span class=\"chip\">$label ${pe_value(id, value, false)}</span>"
+}
+
+priv fn pe_value(id: str, value: str, oob: bool) -> html.Html {
+    html"<strong data-roll=\"$id\" ${id_attrs(id, oob)}>$value</strong>"
+}
+
+/// A project page chip's value, replacing the one on the page (it rolls).
+pub fn oob_pe_value(id: str, value: str) -> html.Html {
+    pe_value(id, value, true)
+}
+
+/// Newer / Older (`#pe-pages`), as an out-of-band swap when `oob`.
+pub fn pe_pages(v: ProjectEntriesView, oob: bool) -> html.Html {
+    let prev = if v.page > 1 { html"<a class=\"btn\" href=\"${page_link(v, v.page - 1)}\">← Newer</a>" } else { html.Html.empty() }
+    let next = if v.has_next { html"<a class=\"btn\" href=\"${page_link(v, v.page + 1)}\">Older →</a>" } else { html.Html.empty() }
+    html"<div class=\"row gap-2 jc-sb mt-4\" ${id_attrs("pe-pages", oob)}>$prev$next</div>"
 }
 
 priv fn page_link(v: ProjectEntriesView, page: i64) -> str {
     "/projects/${v.project_id}/entries?from=${v.from}&to=${v.to}&page=$page"
 }
 
-/// A project's entries in a date range, grouped by day, with totals and paging.
+/// A project's entries in a date range, grouped by day, with totals and paging. Writes sent from
+/// it answer out of band (rows, day cards and totals in `#days`, the chips, `#pe-pages`).
 pub fn project_entries_page(v: ProjectEntriesView, nav: NavUser) -> html.Html {
     let list = if v.groups.is_empty() {
-        html"<p class=\"fg-2 py-3\">No entries in this range.</p>"
+        days_empty()
     } else {
         entry_days(v.groups, .None, nav.csrf, false)
     }
     let earnings = match v.earnings {
-        .Some(m) => html"<span class=\"chip\">Earned <strong>$m</strong></span>"
+        .Some(m) => pe_chip("Earned", "pe-earned", m)
         .None => html.Html.empty()
     }
-    let prev = if v.page > 1 { html"<a class=\"btn\" href=\"${page_link(v, v.page - 1)}\">← Newer</a>" } else { html.Html.empty() }
-    let next = if v.has_next { html"<a class=\"btn\" href=\"${page_link(v, v.page + 1)}\">Older →</a>" } else { html.Html.empty() }
     let body = html"""
         <main>
         ${back_link("/projects/${v.project_id}", v.project_name)}
@@ -803,9 +877,9 @@ pub fn project_entries_page(v: ProjectEntriesView, nav: NavUser) -> html.Html {
         <button type="submit" class="btn span-all">Show</button>
         </form>
         <div id="entries" hx-get="${v.self_url}" hx-select="#entries" hx-target="this" hx-swap="outerHTML transition:true" hx-trigger="timer-changed from:body" hx-disinherit="*">
-        <p class="row wrap gap-2 mb-2"><span class="chip">Tracked <strong>${v.total}</strong></span><span class="chip">Billable <strong>${v.billable}</strong></span>$earnings</p>
-        <div class="col gap-3">$list</div>
-        <div class="row gap-2 jc-sb mt-4">$prev$next</div>
+        <p class="row wrap gap-2 mb-2">${pe_chip("Tracked", "pe-tracked", v.total)}${pe_chip("Billable", "pe-billable", v.billable)}$earnings</p>
+        <div id="days" class="col gap-3">$list</div>
+        ${pe_pages(v, false)}
         </div>
         </main>
         """

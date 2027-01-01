@@ -480,6 +480,8 @@ priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>, push: 
         section: nav_section(req.route_id), wide: is_today_route(req.route_id),
     }
     if is_domain_route(req.route_id) { return domain_page(req, nav, now)? }
+    // Writes from /today and a project's entries page answer out of band (live_pages.blood).
+    if page_live(req, nav, now)? is .Some(r) { return r }
     if is_tracking_route(req.route_id) || is_session_route(req.route_id) { return timer_routes(req, nav, now)? }
     if is_report_route(req.route_id) { return report_page(req, nav, now)? }
     if is_plan_route(req.route_id) { return plan_page(req, nav, now)? }

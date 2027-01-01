@@ -1,0 +1,274 @@
+namespace ergane.web
+
+// Writes sent from `/today` and a project's entries page answer with out-of-band fragments of
+// only what changed (live_pages.blood), never a region (`#timeline`, `#hero`, `#side`,
+// `#entries`) or the page. Helpers: live_tests (`post_from`, `delete_from`), app_tests,
+// domain_tests, tracking_tests (`to_day0`, `website`, `entry_ids`, `advance_min`), plan_tests
+// (`plan_ids`, `PLAN_DAY0`), reports_tests (`manual`).
+
+const TODAY_URL: str = "http://127.0.0.1:3300/today"
+
+/// An htmx POST from `/today` whose timeline was laid out at `at`.
+priv fn post_at(path: str, s: str, csrf: str, body: str, at: i64) -> http.Response needs { http.App } {
+    http.call(.Post, path, "Cookie: $SESSION_COOKIE=$s\r\nOrigin: $ORIGIN\r\nHX-Request: true\r\nHX-Current-URL: $TODAY_URL\r\nX-Ergane-Plan-At: $at\r\nContent-Type: application/x-www-form-urlencoded", "_csrf=$csrf&$body")
+}
+
+/// No region of /today and no page in an answer.
+priv fn no_today_region(b: str) -> bool {
+    !b.contains("id=\"timeline\"") && !b.contains("id=\"side\"") && !b.contains("id=\"hero\"") && !b.contains("<main")
+        && !b.contains("id=\"entries\"") && !b.contains("id=\"tl-at\" hidden") && !b.contains("hx-get=\"/today")
+}
+
+/// The `data-at` of `#tl-at` on a page.
+priv fn tl_at_of(page: str) -> i64 {
+    let marker = "<i data-at=\""
+    let .Some(at) = (try page.find(marker)).ok() else { return 0 }
+    let rest = page[at + marker.len()..].clone()
+    let end = rest.find("\"") ?? 0
+    std.num.parse_i64(rest[..end].clone()) ?? 0
+}
+
+test "project_entries_path: only /projects/{id}/entries" {
+    let id = "0123456789abcdef0123456789abcdef"
+    assert project_entries_path("/projects/$id/entries") == .Some(id.clone())
+    assert project_entries_path("/projects/$id").is_none()
+    assert project_entries_path("/projects//entries").is_none()
+    assert project_entries_path("/projects/nope/entries").is_none()
+    assert project_entries_path("/projects/$id/entries/x").is_none()
+    verify.property(seed: 7, trials: 300) { mut t =>
+        let s = t.utf8(80)
+        let a = project_entries_path("/projects/$s/entries")
+        a.is_none() || a.is_some()
+    }
+}
+
+test "today: timer writes answer only the hero, the dock, the blocks and rows they change" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, build) = website(s, csrf)?
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$design&estimate_min=60").status == 200
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$build&estimate_min=30").status == 200
+        let page = body_text(get_as("/today", s))
+        let ids = plan_ids(page)
+        let d_item = ids.get_cloned(0) ?? fail std.NotFound {}
+        let b_item = ids.get_cloned(1) ?? fail std.NotFound {}
+        assert page.contains("id=\"tl-at\"") && page.contains("id=\"tl-start\"") && page.contains("id=\"today-empty\"")
+
+        // Start Build: the hero card, the dock, Build's block (and Design's, which it now
+        // follows), the first entry row instead of the empty note. No region, no page.
+        let st = post_from("/tasks/$build/start", s, csrf, "", TODAY_URL)
+        let sb = body_text(st)
+        assert st.status == 200 && st.header("HX-Trigger") == .Some("timer-saved")
+        assert sb.contains("id=\"hero-card\" hx-swap-oob=\"true\"") && sb.contains("hero live vt-hero")
+        assert sb.contains("hx-swap-oob=\"innerHTML:#dock\"")
+        assert sb.contains("id=\"plan-$b_item\"") && sb.contains("class=\"block active t-none\"")
+        assert sb.contains("hx-swap-oob=\"delete:#today-empty\" data-delete") && sb.contains("hx-swap-oob=\"beforeend:#entries\"")
+        assert sb.contains("id=\"tl-at\" hx-swap-oob=\"true\"") && no_today_region(sb)
+        let entry = entry_ids(sb).get_cloned(0) ?? fail std.NotFound {}
+
+        // Pause: the card (its glow calms), the dock, Build's block (its sliver freezes). Nothing
+        // else: Design doesn't move, the list and the totals stay.
+        advance_min(10)
+        let pa = post_from("/timer/pause", s, csrf, "", TODAY_URL)
+        let pb = body_text(pa)
+        assert pa.status == 200 && pa.header("HX-Trigger") == .Some("timer-saved")
+        assert pb.contains("id=\"hero-card\" hx-swap-oob=\"true\"") && !pb.contains("hero live")
+        assert pb.contains("action=\"/timer/resume\"") && pb.contains("id=\"plan-$b_item\"") && pb.contains("data-run=\"0\"")
+        assert !pb.contains("id=\"plan-$d_item\"") && !pb.contains("entry-") && !pb.contains("today-total") && !pb.contains("unpl")
+        assert no_today_region(pb)
+        // Pausing again changes nothing: only the layout time comes back.
+        let again = body_text(post_from("/timer/pause", s, csrf, "", TODAY_URL))
+        assert again.contains("id=\"tl-at\" hx-swap-oob=\"true\"") && again.split("hx-swap-oob").len() == 2
+        let rs = body_text(post_from("/timer/resume", s, csrf, "", TODAY_URL))
+        assert rs.contains("hero live vt-hero") && rs.contains("data-run=\"1\"") && !rs.contains("id=\"plan-$d_item\"") && no_today_region(rs)
+
+        // Stop: the idle hero, the entry row (finished now) in place, the dock's Resume row.
+        // Today's total already counted the running time, so it isn't resent. Plain forms still
+        // redirect.
+        advance_min(5)
+        let sp = body_text(post_from("/timer/stop", s, csrf, "", TODAY_URL))
+        assert sp.contains("id=\"hero-card\" hx-swap-oob=\"true\"") && sp.contains("id=\"hero-total\"")
+        assert sp.contains("hx-swap-oob=\"afterbegin:#today-list\"") && sp.contains("id=\"entry-$entry\"")
+        assert !sp.contains("today-total") && sp.contains("aria-label=\"Resume Build\"")
+        assert no_today_region(sp)
+        assert post_as("/timer/resume", s, csrf, "").status == 303
+        // Nothing runs: a 204 passes through untouched.
+        advance_min(1)
+        let none = post_from("/timer/pause", s, csrf, "", TODAY_URL)
+        assert none.status == 204 && !body_text(none).contains("hx-swap-oob")
+
+        // A pomodoro from a block, then Stop from the session hero: the card each time.
+        let po = body_text(post_from("/tasks/$design/pomodoro", s, csrf, "", TODAY_URL))
+        assert po.contains("id=\"hero-card\" hx-swap-oob=\"true\"") && po.contains("x-data=\"countdown\"") && no_today_region(po)
+        let ss = body_text(post_from("/sessions/stop", s, csrf, "", TODAY_URL))
+        assert ss.contains("id=\"hero-card\" hx-swap-oob=\"true\"") && !ss.contains("x-data=\"countdown\"") && no_today_region(ss)
+
+        // Delete the first entry from the side list: the undo toast, the row collapses out, the
+        // total; undo puts it back.
+        let d = delete_from("/entries/$entry", s, csrf, TODAY_URL)
+        let db = body_text(d)
+        assert d.status == 200 && d.header("HX-Trigger") == .Some("timer-saved")
+        assert db.contains("/entries/$entry/restore") && db.contains("hx-swap-oob=\"delete:#entry-$entry\" data-delete")
+        assert db.contains("id=\"today-total\" hx-swap-oob=\"true\"") && no_today_region(db)
+        let un = body_text(post_from("/entries/$entry/restore", s, csrf, "", TODAY_URL))
+        assert un.contains("id=\"entry-$entry\" data-enter data-leave") && no_today_region(un)
+    }
+}
+
+test "today: plan writes swap only the blocks and rows they change" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, build) = website(s, csrf)?
+
+        // The first block: the empty state goes, the list comes, the sums and the hero chip.
+        let a = post_from("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$design&estimate_min=60", TODAY_URL)
+        let ab = body_text(a)
+        assert a.status == 200 && a.header("HX-Trigger") == .Some("timer-saved")
+        assert ab.contains("hx-swap-oob=\"delete:#tl-empty\" data-delete") && ab.contains("hx-swap-oob=\"afterbegin:#timeline\"")
+        assert ab.contains("id=\"tl-list\"") && ab.contains("id=\"tl-planned\" hx-swap-oob=\"true\">1h 00m</strong>")
+        // The hero chip appears (the card, since the chip wasn't there).
+        assert ab.contains("id=\"hero-card\" hx-swap-oob=\"true\"") && ab.contains("0 of 1 planned done")
+        assert !ab.contains("id=\"timeline\"") && !ab.contains("id=\"side\"") && !ab.contains("<main")
+        // The second: a block after the first (resent too: it gained a Move down), the chip alone.
+        let d_item = plan_ids(body_text(get_as("/today", s))).get_cloned(0) ?? fail std.NotFound {}
+        let b2 = body_text(post_from("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$build&estimate_min=30", TODAY_URL))
+        assert b2.contains("hx-swap-oob=\"afterend:#plan-$d_item\"") && b2.split("id=\"plan-").len() == 3
+        assert b2.contains("id=\"hero-chip\" hx-swap-oob=\"true\" class=\"chip\">0 of 2 planned done") && !b2.contains("hero-card")
+        assert no_today_region(b2)
+        let b_item = plan_ids(body_text(get_as("/today", s))).get_cloned(1) ?? fail std.NotFound {}
+
+        // Check Design: its block, Build's (it moves up to now), the chip. No list, no region.
+        let ck = body_text(post_from("/plan/items/$d_item/check", s, csrf, "done=1", TODAY_URL))
+        assert ck.contains("id=\"plan-$d_item\"") && ck.contains("class=\"strike\"") && ck.contains("id=\"plan-$b_item\"")
+        assert ck.contains("1 of 2 planned done") && !ck.contains("hero-card") && no_today_region(ck)
+        // A day's estimate on Build (the last block): Build alone (and the sums).
+        let es = body_text(post_from("/plan/items/$b_item/estimate", s, csrf, "estimate_min=45", TODAY_URL))
+        assert es.contains("id=\"plan-$b_item\"") && !es.contains("id=\"plan-$d_item\"") && es.contains("id=\"tl-planned\" hx-swap-oob=\"true\"")
+        assert no_today_region(es)
+        // Move Build to the top: re-placed first, Design resent after it (its arrows changed).
+        let mv = body_text(post_from("/plan/items/$b_item/move", s, csrf, "to=top", TODAY_URL))
+        assert mv.contains("hx-swap-oob=\"afterend:#tl-start\"><li class=\"block upcoming t-none\" id=\"plan-$b_item\"")
+        assert mv.contains("hx-swap-oob=\"afterend:#plan-$b_item\"") && no_today_region(mv)
+
+        // Remove: the toast, the block collapses out. Undo: back in its slot.
+        let rm = body_text(delete_from("/plan/items/$b_item", s, csrf, TODAY_URL))
+        assert rm.contains("/plan/items/$b_item/restore") && rm.contains("hx-swap-oob=\"delete:#plan-$b_item\" data-delete")
+        assert no_today_region(rm)
+        let rs = body_text(post_from("/plan/items/$b_item/restore", s, csrf, "", TODAY_URL))
+        assert rs.contains("id=\"plan-$b_item\"") && no_today_region(rs)
+        // Plain forms still redirect, htmx from elsewhere keeps plan-changed.
+        assert post_as("/plan/items/$b_item/check", s, csrf, "done=1").status == 303
+        assert htmx_post("/plan/items/$b_item/check", s, csrf, "done=0").header("HX-Trigger") == .Some("plan-changed")
+    }
+}
+
+test "today: blocks packed from now are resent when the page's layout is older" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, build) = website(s, csrf)?
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$design&estimate_min=60").status == 200
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$build&estimate_min=30").status == 200
+        let page = body_text(get_as("/today", s))
+        let laid = tl_at_of(page)
+        let ids = plan_ids(page)
+        let d_item = ids.get_cloned(0) ?? fail std.NotFound {}
+        let b_item = ids.get_cloned(1) ?? fail std.NotFound {}
+        assert laid > 0 && page.contains("09:00–10:00 (1h 00m)")
+        // 20 min later the page still shows 09:00–10:00; Design now packs from 09:20.
+        advance_min(20)
+        let old = body_text(post_at("/plan/items/$b_item/estimate", s, csrf, "estimate_min=45", laid))
+        assert old.contains("id=\"plan-$d_item\"") && old.contains("09:20–10:20 (1h 00m)") && old.contains("10:20–11:05")
+        // A page laid out now: only Build changes.
+        let fresh = body_text(post_at("/plan/items/$b_item/estimate", s, csrf, "estimate_min=15", laid + 20 * 60_000))
+        assert !fresh.contains("id=\"plan-$d_item\"") && fresh.contains("10:20–10:35")
+        // A layout time from the future or garbage is now.
+        let bad = body_text(post_at("/plan/items/$b_item/estimate", s, csrf, "estimate_min=20", laid + 99 * 60_000))
+        assert !bad.contains("id=\"plan-$d_item\"") && bad.contains("10:20–10:40")
+    }
+}
+
+test "today: carry and dismiss take the banner out, carried blocks come in" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, build) = website(s, csrf)?
+        assert htmx_post("/plan/2026-03-29/items", s, csrf, "task_id=$design").status == 200
+        assert htmx_post("/plan/2026-03-29/items", s, csrf, "task_id=$build").status == 200
+        let page = body_text(get_as("/today", s))
+        assert page.contains("id=\"carry-slot\"") && page.contains("2 tasks left from yesterday")
+        assert page.contains("hx-post=\"/plan/$PLAN_DAY0/carry\"")
+        // Planning one of them today: the banner's count alone.
+        let one = body_text(post_from("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$design", TODAY_URL))
+        assert one.contains("id=\"carry\" hx-swap-oob=\"true\"") && one.contains("1 task left from yesterday")
+        let c = body_text(post_from("/plan/$PLAN_DAY0/carry", s, csrf, "", TODAY_URL))
+        assert c.contains("hx-swap-oob=\"delete:#carry\" data-delete") && c.split("id=\"plan-").len() == 3
+        assert no_today_region(c)
+        // Removing the carried one brings the banner back, after its slot.
+        let b_item = plan_ids(body_text(get_as("/today", s))).get_cloned(1) ?? fail std.NotFound {}
+        let back = body_text(delete_from("/plan/items/$b_item", s, csrf, TODAY_URL))
+        assert back.contains("hx-swap-oob=\"afterend:#carry-slot\"") && back.contains("1 task left from yesterday")
+        let dm = body_text(post_from("/plan/$PLAN_DAY0/carry/dismiss", s, csrf, "", TODAY_URL))
+        assert dm.contains("hx-swap-oob=\"delete:#carry\" data-delete") && !dm.contains("plan-") && no_today_region(dm)
+    }
+}
+
+test "project entries: rows, day cards and totals move out of band" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (p, design, build) = website(s, csrf)?
+        manual(s, csrf, design, "2026-03-30", "07:00", "08:00")
+        manual(s, csrf, design, "2026-03-27", "07:00", "08:00")
+        let url = "http://127.0.0.1:3300/projects/$p/entries"
+        let page = body_text(get_as("/projects/$p/entries", s))
+        assert page.contains("id=\"days\"") && page.contains("id=\"pe-tracked\"") && page.contains("id=\"pe-pages\"")
+        let ids = entry_ids(page)
+        let first = ids.get_cloned(0) ?? fail std.NotFound {}
+        let friday = ids.get_cloned(1) ?? fail std.NotFound {}
+
+        // Start: it isn't listed while it runs; only the dock.
+        let st = body_text(post_from("/tasks/$build/start", s, csrf, "", url))
+        assert st.contains("hx-swap-oob=\"innerHTML:#dock\"") && !st.contains("entry-") && !st.contains("day-")
+        assert !st.contains("id=\"entries\"") && !st.contains("<main")
+        // Stop: the row joins its day on top, the day's total and the chips roll.
+        advance_min(30)
+        let sp = post_from("/timer/stop", s, csrf, "", url)
+        let spb = body_text(sp)
+        assert sp.status == 200 && sp.header("HX-Trigger") == .Some("timer-saved")
+        assert spb.contains("hx-swap-oob=\"afterbegin:#day-2026-03-30 ul\"") && spb.contains("<strong>Build</strong>")
+        assert spb.contains("id=\"day-total-2026-03-30\" hx-swap-oob=\"true\">1h 30m</span>")
+        assert spb.contains("id=\"pe-tracked\" hx-swap-oob=\"true\">2h 30m</strong>") && spb.contains("id=\"pe-earned\" hx-swap-oob=\"true\"")
+        assert !spb.contains("id=\"entries\"") && !spb.contains("<main") && !spb.contains("entry-$first\" data-enter")
+        // Delete a day's only row: its card collapses out; undo brings it back after the newer day.
+        let d = body_text(delete_from("/entries/$friday", s, csrf, url))
+        assert d.contains("/entries/$friday/restore") && d.contains("hx-swap-oob=\"delete:#day-2026-03-27\" data-delete")
+        assert !d.contains("<main")
+        let r = body_text(post_from("/entries/$friday/restore", s, csrf, "", url))
+        assert r.contains("hx-swap-oob=\"afterend:#day-2026-03-30\"") && r.contains("id=\"day-2026-03-27\"")
+        // A range without entries: the empty note comes in with the last row gone.
+        let one = "$url?from=2026-03-27&to=2026-03-27"
+        let last = body_text(delete_from("/entries/$friday", s, csrf, one))
+        assert last.contains("delete:#day-2026-03-27") && last.contains("hx-swap-oob=\"beforeend:#days\"") && last.contains("id=\"days-empty\"")
+        let again = body_text(post_from("/entries/$friday/restore", s, csrf, "", one))
+        assert again.contains("delete:#days-empty") && again.contains("id=\"day-2026-03-27\"")
+        // Another project's page: its totals don't change, nothing of it is sent.
+        let other = new_project(s, csrf, "name=Other&client_id=&category_id=&billing=hourly&currency=USD&hourly_rate=10&fixed_price=&rounding_min=0&notes=")?
+        assert post_from("/tasks/$build/start", s, csrf, "", "http://127.0.0.1:3300/projects/$other/entries").status == 200
+        advance_min(1)
+        let o = body_text(post_from("/timer/stop", s, csrf, "", "http://127.0.0.1:3300/projects/$other/entries"))
+        assert !o.contains("entry-") && !o.contains("pe-") && o.contains("innerHTML:#dock")
+    }
+}

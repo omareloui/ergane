@@ -255,13 +255,18 @@ Tests are `*_tests.blood` beside the code.
   must carry `data-delete` (`oob_delete` does): htmx hides the swap style from
   `htmx:oobBeforeSwap`. A re-sent id is an upsert (no animation) unless the old one is leaving
   (undo mid-collapse). A replaced `[data-roll]` element rolls from its old value (`data-flow-from`).
-  WAAPI with `--d-3`/`--ease-out`, no CSS; pure parts `arrival`, `sizeFrames` in `flow.test.js`.
+  WAAPI with `--d-3`/`--ease-out`, no CSS (frames zero `min-height` too, for `/today` blocks);
+  pure parts `arrival`, `sizeFrames` in `flow.test.js`. The hook also drops `[data-stagger]` from
+  the swap target's list (no replayed entrance) and keeps a replaced block's open `<details>`.
+  `/today` block moves (buttons, drag via `htmx.ajax`) swap with `none transition:true`, so the
+  out-of-band blocks morph to their slots by `data-vt`.
 
 ## Timer dock (Phase 11)
 
 - `ergane.views.dock(DockView)` = `#dock` on every signed-in page (after the footer, `/today`
   too), re-fetched from `/timer/bar` (and `/sessions/current`) on `timer-changed`; writes from
-  `/entries` send its content out of band instead (`dock_oob`, `innerHTML:#dock`). Built by
+  `/entries`, `/today` and a project's entries page send its content out of band instead
+  (`dock_oob`, `innerHTML:#dock`; the last two only when `dock_key` changed). Built by
   `dock_view(now)` in `src/web/tracking.blood` for GETs and plain-form writes (htmx writes skip it).
   States: running timer (money for hourly, Pause or Resume, Stop), session (tick ring around
   Stop, Skip on breaks), Resume row (`last_stopped_today`: started today, ended ≤ 12 h ago, nothing running),
@@ -305,8 +310,8 @@ Tests are `*_tests.blood` beside the code.
   on past days, no estimate = 30 min dashed. `tests/fixtures/plan_vectors.json` is the shared
   fixture (`offline-core.js` runs it too): change both sides together.
 - Write routes in `src/web/plan.blood` (`GET /plan`, `/plan/{day}` = 301 to `/today?day=`).
-  Writes answer `HX-Trigger: plan-changed`; checking the running task keeps it running and
-  answers a Stop toast. Cap: 100 live items/day (`plan_quota` in `quota_refusal`).
+  Writes answer `HX-Trigger: plan-changed` (from `/today`: out-of-band blocks, see Today);
+  checking the running task keeps it running and answers a Stop toast. Cap: 100 live items/day (`plan_quota` in `quota_refusal`).
 - Check sets the task `done`; uncheck reopens only a `done` task. Carry adds the day before's
   undone open items (ids derived from item + day, so it never repeats).
 - The dock's estimate bar: today's plan override, else the task's estimate; `spent_ms` = the
@@ -321,17 +326,33 @@ Tests are `*_tests.blood` beside the code.
   sign-in and `/` land here, manifest `start_url` = `/today` (its `id` stays `/track` so
   installed apps keep their identity). Top bar day switcher; hero, quick start and now-line on
   today only.
-- Regions: `#timeline` (`GET /today/timeline?day=`, on `plan-changed` + `timer-changed`),
-  `#hero` (page `hx-select`, `hx-select-oob="#side"`, on `timer-changed`), `#side` (unplanned +
-  entries, on `plan-changed`). Sheets (`<dialog class="sheet">`, quick start + add-to-plan) sit
-  outside them; `[data-sheet=id]` opens one (app.js), `data-autoclose` closes on htmx success.
+- Writes sent from `/today` (timer, sessions, quick start, plan add/move/estimate/check/remove/
+  restore/carry/dismiss, entry delete/undo) answer out of band (`src/web/live_pages.blood`,
+  `today_parts`): the route runs between two `today_view` renders and only what differs goes
+  back + `HX-Trigger: timer-saved`. Keyed lists (`list_oob` in live.blood: LIS of unchanged rows,
+  the rest put `afterend:` their predecessor; the app.js upsert removes the old node): blocks
+  `#plan-ID` (after `#tl-start`; compared by `block_key`, which leaves out the sliver's growth and
+  the now-line label), `#unpl-TASK` (`#unplanned` section comes/goes), `#entry-ID` in
+  `#today-list` (`#today-empty`). `#tl-list`/`#tl-empty` swap whole only between empty and not.
+  Rolling values: `#tl-planned|left|tracked`, `#today-total`, `#hero-total`; `#hero-chip` alone
+  while idle, else the whole `#hero-card` (`hero_key`); `#carry` (after `#carry-slot`); the dock
+  by `dock_key`. Blocks pack from now, so the page sends `#tl-at` (its layout time) as
+  `X-Ergane-Plan-At` (app.js `configRequest`) and the "before" timeline is laid out then: blocks
+  that moved with time are resent too (the answer updates `#tl-at`).
+- Regions still refresh themselves on events from outside a write (the now-line crossing a
+  block, a scheduler phase end, an offline sync): `#timeline` (`GET /today/timeline?day=`, on
+  `plan-changed` + `timer-changed`), `#hero` (page `hx-select`, `hx-select-oob="#side"`, on
+  `timer-changed`), `#side` (on `plan-changed`). Sheets (`<dialog class="sheet">`, quick start +
+  add-to-plan) sit outside them; `[data-sheet=id]` opens one (app.js), `data-autoclose` closes
+  on htmx success.
   The picker loads from `GET /today/pick?day=` on open (a page without JS).
 - Blocks: `block <state> [active] [dashed] [o-50] t-<color>` (`t-none` sets `--cat` only);
   `data-dur` → `--dur` (height), `data-vt`, `data-i`. Expanded actions are htmx buttons with no
   forms (only the check is a form). Alpine `nowLine` on `#timeline`: minute tick for the
-  now-line (`--now`), the running sliver (`--p`) and the end-of-day `.flow`; refreshes once when
-  now passes the block it sits on. Drag-reorder = long-press the pill (pointer events) → `move`
-  with `after=`/`to=top`.
+  now-line (`--now`), the running sliver (`--p`) and the end-of-day `.flow`, and right after any
+  out-of-band swap; the sliver and the now-line carry their own render time (`data-now`). It
+  refreshes the timeline once per block end it sees the now-line pass. Drag-reorder = long-press
+  the pill (pointer events) → `move` with `after=`/`to=top`. Carry and Dismiss are htmx forms.
 - `POST /plan/{day}/items` takes the first non-blank `estimate_min` (picker custom field first).
 
 ## Dashboard and lists (Phase 15)
@@ -370,8 +391,11 @@ Tests are `*_tests.blood` beside the code.
   gets `#days-empty`).
   Rows, day cards and `#days-empty` carry `data-enter data-leave` (they grow in / collapse out);
   `#day-total-KEY` carries `data-roll` (rolls to the new total). `GET /timer/bar` from `/entries` adds the starter + the last ended entry
-  (scheduler phase ends). Other pages keep `timer-changed`. Edit/new entry still post as plain
-  forms (full page).
+  (scheduler phase ends). `/today` and a project's entries page answer out of band too
+  (live_pages.blood, see Today); the project page diffs its day cards (`days_oob`: `#days`,
+  `#day-KEY`, rows, `#days-empty`), the chips `#pe-tracked|billable|earned` (roll) and
+  `#pe-pages`; its `#entries` region re-fetches only on an outside `timer-changed`. Other pages
+  keep `timer-changed`. Edit/new entry still post as plain forms (full page).
 - Overflow menus: a `popovertarget` button + `<div popover class="csel-pop" data-menu>` of
   `.csel-opt` items (icon + label; `.bad` = danger). app.js places it under the button and
   closes it on a pick or scroll. `.btn` is `user-select: none`.

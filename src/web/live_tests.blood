@@ -118,10 +118,10 @@ test "entries: timer writes answer only what changed, out of band" {
         let old = body_text(post_from("/timer/stop", s, csrf, "", "$PAGE_URL?range=custom&from=2026-03-01&to=2026-03-02"))
         assert !old.contains("entry-") && !old.contains("<strong>Build</strong>") && !old.contains("day-total")
 
-        // Other pages (and no page at all) keep `timer-changed` and an empty answer.
+        // Pages without out-of-band answers (and no page at all) keep `timer-changed`.
         advance_min(1)
-        let today = post_from("/tasks/$build/start", s, csrf, "", "http://127.0.0.1:3300/today")
-        assert today.header("HX-Trigger") == .Some("timer-changed") && body_text(today).is_empty()
+        let dash = post_from("/tasks/$build/start", s, csrf, "", "http://127.0.0.1:3300/dashboard")
+        assert dash.header("HX-Trigger") == .Some("timer-changed") && body_text(dash).is_empty()
         let bare = htmx_post("/timer/pause", s, csrf, "")
         assert bare.header("HX-Trigger") == .Some("timer-changed") && body_text(bare).is_empty()
         // Plain forms still redirect.
@@ -192,7 +192,7 @@ test "entries: delete and undo move one row and its day, out of band" {
         assert again.contains("hx-swap-oob=\"beforeend:#days\"") && again.contains("delete:#days-empty")
 
         // Elsewhere the delete keeps `timer-changed`.
-        let t = delete_from("/entries/$friday", s, csrf, "http://127.0.0.1:3300/today")
+        let t = delete_from("/entries/$friday", s, csrf, "http://127.0.0.1:3300/dashboard")
         assert t.header("HX-Trigger") == .Some("timer-changed") && !body_text(t).contains("hx-swap-oob")
     }
 }

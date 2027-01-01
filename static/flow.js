@@ -77,8 +77,9 @@
    */
   function sizeFrames(b, grow) {
     const px = (v) => `${Math.round((Number(v) || 0) * 100) / 100}px`;
-    const full = { height: px(b.h), paddingTop: px(b.pt), paddingBottom: px(b.pb), borderTopWidth: px(b.bt), borderBottomWidth: px(b.bb), opacity: 1, transform: "none", overflow: "clip" };
-    const none = { height: "0px", paddingTop: "0px", paddingBottom: "0px", borderTopWidth: "0px", borderBottomWidth: "0px", opacity: 0, transform: grow ? "translateY(8px)" : "none", overflow: "clip" };
+    // minHeight 0: a box with a CSS min-height (a /today block) would otherwise never shrink.
+    const full = { height: px(b.h), minHeight: "0px", paddingTop: px(b.pt), paddingBottom: px(b.pb), borderTopWidth: px(b.bt), borderBottomWidth: px(b.bb), opacity: 1, transform: "none", overflow: "clip" };
+    const none = { height: "0px", minHeight: "0px", paddingTop: "0px", paddingBottom: "0px", borderTopWidth: "0px", borderBottomWidth: "0px", opacity: 0, transform: grow ? "translateY(8px)" : "none", overflow: "clip" };
     if (b.gap && (b.side === "Bottom" || b.side === "Top")) {
       full["margin" + b.side] = px(b.m);
       none["margin" + b.side] = px((Number(b.m) || 0) - b.gap);

@@ -5,7 +5,8 @@ namespace ergane.web
 // the starter (or only its clock and Pause/Resume), the one entry row that finished or went away
 // and its day's total — instead of `timer-changed`, which would re-fetch whole regions and make
 // the page jump. It answers `HX-Trigger: timer-saved` instead, so the offline snapshot still
-// refreshes. Other pages keep `timer-changed`.
+// refreshes. `/today` and a project's entries page do the same by diffing (live_pages.blood,
+// with `list_oob` below); other pages keep `timer-changed`.
 
 /// Longest `HX-Current-URL` we look at.
 const MAX_CURRENT_URL: u64 = 4096
@@ -18,9 +19,9 @@ pub struct EntriesPage {
     pub ut: UserTime
 }
 
-/// The query string of `url` when its path is exactly `/entries` (`""` without one), else
-/// `None`. `url` is absolute (`https://host/entries?…`) or a path.
-pub fn entries_query(url: str) -> Option<str> {
+/// The path and query string (`""` without one) of `url`, absolute (`https://host/p?q`) or a
+/// path; `None` when it has no path or is too long.
+pub fn url_parts(url: str) -> Option<(str, str)> {
     if url.len() > MAX_CURRENT_URL { return .None }
     // Every separator is ASCII, so each slice starts and ends on a char boundary.
     let rest: str = match (try url.find("://")).ok() {
@@ -32,9 +33,16 @@ pub fn entries_query(url: str) -> Option<str> {
     let hash = path_q.find("#") ?? path_q.len()
     let pq = path_q[..hash].clone()
     let qm = pq.find("?") ?? pq.len()
-    if pq[..qm].clone() != "/entries" { return .None }
-    if qm >= pq.len() { return .Some("") }
-    .Some(pq[qm + 1..].clone())
+    let query = if qm >= pq.len() { "" } else { pq[qm + 1..].clone() }
+    .Some((pq[..qm].clone(), query))
+}
+
+/// The query string of `url` when its path is exactly `/entries` (`""` without one), else
+/// `None`. `url` is absolute (`https://host/entries?…`) or a path.
+pub fn entries_query(url: str) -> Option<str> {
+    let (path, query) = url_parts(url) ?? return .None
+    if path != "/entries" { return .None }
+    .Some(query)
 }
 
 /// The `/entries` page `req` (htmx) was sent from, else `None`.
@@ -201,4 +209,82 @@ pub fn entry_oob(p: EntriesPage, id: str, started_at: i64, was_listed: bool, csr
     out.push(ergane.views.oob_row(item, csrf, place))
     out.push(ergane.views.oob_day_total(g))
     html"$out"
+}
+
+// --- Keyed lists ------------------------------------------------------------------------------
+
+/// Indexes into `seq` of a longest strictly increasing run (O(n²): lists here hold ≤ a few
+/// hundred rows).
+priv fn increasing_run(seq: Vec<i64>) -> Vec<u64> {
+    let n = seq.len()
+    let len: Vec<u64> = []
+    let prev: Vec<i64> = []
+    let best: u64 = 0
+    let best_at: i64 = -1
+    for i in 0..n {
+        let vi = seq.get_cloned(i) ?? 0
+        let l: u64 = 1
+        let p: i64 = -1
+        for j in 0..i {
+            let vj = seq.get_cloned(j) ?? 0
+            let lj = len.get_cloned(j) ?? 0
+            if vj < vi && lj + 1 > l { l = lj + 1; p = j.to_i64() }
+        }
+        len.push(l)
+        prev.push(p)
+        if l > best { best = l; best_at = i.to_i64() }
+    }
+    let out: Vec<u64> = []
+    let at = best_at
+    while at >= 0 {
+        out.push(at.to_u64())
+        at = prev.get_cloned(at.to_u64()) ?? -1
+    }
+    out.reverse()
+    out
+}
+
+/// Out-of-band fragments that turn the keyed list `before` (what the page shows) into `after`:
+/// rows that left are deleted (`[data-leave]` collapses them), new or changed rows are put right
+/// after their predecessor (`first_at` for the first, e.g. `afterbegin:#list`), and rows whose
+/// order changed are put again at their place. Rows that kept their key and a longest run of
+/// their order aren't sent. app.js makes a re-sent id an upsert (the old node goes), so the page
+/// ends in `after`'s order: fragments go out in that order, each after one already in place.
+pub fn list_oob(before: Vec<ergane.views.Keyed>, after: Vec<ergane.views.Keyed>, first_at: str) -> Vec<html.Html> {
+    let out: Vec<html.Html> = []
+    let after_ids: Vec<str> = [a.id.clone() for a in after]
+    for b in before {
+        if !after_ids.contains(b.id) { out.push(ergane.views.oob_delete("#${b.id}")) }
+    }
+    // Rows in both with the same key, and where they were (their old order).
+    let same: Vec<u64> = []
+    let old_at: Vec<i64> = []
+    let i: u64 = 0
+    for a in after {
+        let j: i64 = 0
+        for b in before {
+            if b.id == a.id {
+                if b.key == a.key { same.push(i); old_at.push(j) }
+                break
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let keep: Vec<u64> = []
+    for k in increasing_run(old_at) {
+        if same.get_cloned(k) is .Some(x) { keep.push(x) }
+    }
+    let i2: u64 = 0
+    for a in after {
+        if !keep.contains(i2) {
+            if i2 == 0 {
+                out.push(ergane.views.oob_at(first_at, a.html))
+            } else if after.get_view(i2 - 1) is .Some(p) {
+                out.push(ergane.views.oob_at("afterend:#${p.id}", a.html))
+            }
+        }
+        i2 = i2 + 1
+    }
+    out
 }

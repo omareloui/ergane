@@ -2,9 +2,12 @@ namespace ergane.views
 
 // `/today` (Phase 13), the signed-in home: the LED hero (today only), the day plan as a
 // timeline, quick start and add-to-plan sheets, tasks tracked outside the plan, and the day's
-// entries. Regions refresh themselves: `#timeline` from `/today/timeline` on `plan-changed` and
-// `timer-changed`, `#hero` (with `#side` out of band) from the page on `timer-changed`, `#side`
-// on `plan-changed`. Sheets sit outside every refreshed region so a swap never closes them.
+// entries. Writes sent from the page answer with out-of-band fragments of what changed
+// (`src/web/live_today.blood`): single blocks, rows, totals, the hero card or its parts. The
+// regions still refresh themselves on `plan-changed` / `timer-changed`, which now only come from
+// outside a write (the now-line passing a block, a phase the scheduler ended, an offline sync):
+// `#timeline` from `/today/timeline`, `#hero` (with `#side` out of band) from the page, `#side`
+// from the page. Sheets sit outside every refreshed region so a swap never closes them.
 
 /// One laid-out plan item (times already in the user's zone).
 pub struct PlanBlockView {
@@ -159,10 +162,10 @@ priv fn block_actions(b: PlanBlockView) -> html.Html {
         html"<button type=\"button\" class=\"btn icon round accent sm\" hx-post=\"/tasks/${b.task_id}/start\" aria-label=\"Start timer\">${icon("play")}</button><button type=\"button\" class=\"btn ghost icon sm\" hx-post=\"/tasks/${b.task_id}/pomodoro\" aria-label=\"Start a pomodoro\">${icon("tomato")}</button>"
     }
     let up = if b.first { html.Html.empty() } else {
-        html"<button type=\"button\" class=\"btn ghost icon sm\" hx-post=\"/plan/items/$id/move\" name=\"to\" value=\"up\" aria-label=\"Move up\">${icon("arrow-up")}</button>"
+        html"<button type=\"button\" class=\"btn ghost icon sm\" hx-post=\"/plan/items/$id/move\" hx-swap=\"none transition:true\" name=\"to\" value=\"up\" aria-label=\"Move up\">${icon("arrow-up")}</button>"
     }
     let down = if b.last { html.Html.empty() } else {
-        html"<button type=\"button\" class=\"btn ghost icon sm\" hx-post=\"/plan/items/$id/move\" name=\"to\" value=\"down\" aria-label=\"Move down\">${icon("arrow-down")}</button>"
+        html"<button type=\"button\" class=\"btn ghost icon sm\" hx-post=\"/plan/items/$id/move\" hx-swap=\"none transition:true\" name=\"to\" value=\"down\" aria-label=\"Move down\">${icon("arrow-down")}</button>"
     }
     let chips: Vec<html.Html> = []
     for m in ergane.domain.ESTIMATE_CHIPS {
@@ -188,10 +191,27 @@ pub fn first_char(s: str) -> str {
     ""
 }
 
+/// What a block shows, minus what the page animates itself (the running sliver's growth, the
+/// now-line's label): equal keys render the same block, so a write resends only blocks whose
+/// key changed (their times shift when an earlier block changes).
+pub fn block_key(b: PlanBlockView) -> str {
+    let flags = "${bit(b.estimated)}${bit(b.done)}${bit(b.muted)}${bit(b.running)}${bit(b.paused)}${bit(b.first)}${bit(b.last)}${bit(b.now_line)}"
+    let out = "${b.item_id}|${b.task_id}|${b.task_title}|${b.project_name}|${b.color ?? "-"}|${b.start}|${b.end}|${b.state}|${b.length}|${b.length_min}|${b.estimate_ms}|${b.override_min}|${b.hour}|$flags"
+    // A running (not paused) sliver grows on the page; a frozen one is drawn from actual_ms.
+    if (b.state == "active" || b.state == "overrun") && !(b.running && !b.paused) { out.push("|${b.actual_ms}") }
+    if b.now_line { out.push("|${b.start_ms}|${b.end_ms}") }
+    out
+}
+
+priv fn bit(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
 /// One timeline block: hour label, category pill (initial, live sliver), card (title, times,
 /// check). Tapping the card expands its actions (`<details>`, no JS). `data-dur` sets its
 /// height, `data-vt` its view-transition name, `data-i` its stagger.
-pub fn block(b: PlanBlockView, i: u64, now_label: str, csrf: str) -> html.Html {
+/// Rendered at `now` (the sliver and now-line carry it: the page grows them from there).
+pub fn block(b: PlanBlockView, i: u64, now: i64, now_label: str, csrf: str) -> html.Html {
     let id = b.item_id.clone()
     let (done_value, pressed, label): (str, str, str) = if b.done { ("0", "true", "Mark not done") } else { ("1", "false", "Mark done") }
     // No hx-swap: it answers into #toast (the list's target): a Stop offer when it was running.
@@ -206,10 +226,10 @@ pub fn block(b: PlanBlockView, i: u64, now_label: str, csrf: str) -> html.Html {
     let initial = first_char(b.project_name)
     let run: i64 = if b.running && !b.paused { 1 } else { 0 }
     let sliver = if b.state == "active" || b.state == "overrun" {
-        html"<i data-act=\"${b.actual_ms}\" data-est=\"${b.estimate_ms}\" data-run=\"$run\"></i>"
+        html"<i data-act=\"${b.actual_ms}\" data-est=\"${b.estimate_ms}\" data-run=\"$run\" data-now=\"$now\"></i>"
     } else { html.Html.empty() }
     let now_line = if b.now_line {
-        html"<i class=\"now\" data-from=\"${b.start_ms}\" data-to=\"${b.end_ms}\"><b class=\"tnum\">$now_label</b></i>"
+        html"<i class=\"now\" data-from=\"${b.start_ms}\" data-to=\"${b.end_ms}\" data-now=\"$now\"><b class=\"tnum\">$now_label</b></i>"
     } else { html.Html.empty() }
     html"""
         <li class="${block_class(b)}" id="plan-$id" data-id="$id" data-vt="$id" data-dur="${b.length_min}" data-i="$i">
@@ -227,29 +247,50 @@ pub fn block(b: PlanBlockView, i: u64, now_label: str, csrf: str) -> html.Html {
         """
 }
 
-/// `#timeline`: sunrise at the working day start, the blocks, moon at its end, then the sums
-/// and "+ Add to plan". Empty states: nothing planned, or no open task at all.
-pub fn timeline(v: TimelineView, csrf: str) -> html.Html {
-    let rows: Vec<html.Html> = []
+/// The blocks, keyed (`plan-ID`), as `#tl-list` lists them.
+pub fn timeline_keyed(v: TimelineView, csrf: str) -> Vec<Keyed> {
+    let out: Vec<Keyed> = []
     let i: u64 = 0
     for b in v.blocks {
-        rows.push(block(b, i, v.now_label, csrf))
+        out.push(Keyed { id: "plan-${b.item_id}", key: block_key(b), html: block(b, i, v.now, v.now_label, csrf) })
         i = i + 1
     }
-    let add = html"<a class=\"btn primary\" href=\"/today/pick?day=${v.day}\" data-sheet=\"add-sheet\">${icon("plus")}Add to plan</a>"
-    let body = if !rows.is_empty() {
-        html"""
-            <ol class="timeline" hx-target="#toast" hx-swap="innerHTML" data-stagger>
-            <li class="row gap-2 fg-3 t-sm">${icon("sunrise")}<span class="tnum">${v.day_start}</span></li>
-            $rows
-            <li class="row gap-2 fg-3 t-sm">${icon("moon")}<span class="tnum">${v.day_end}</span></li>
-            </ol>
-            """
-    } else if v.has_tasks {
-        html"<p class=\"card col ai-c gap-3 tc\"><strong>Plan your day</strong><span class=\"fg-2 t-sm\">Pick the tasks you mean to do; Ergane lays them out from ${v.day_start}.</span></p>"
-    } else {
-        html"<p class=\"card fg-2\">No open tasks yet. Add tasks to a <a href=\"/projects\">project</a> to plan and track them.</p>"
+    out
+}
+
+/// `#tl-list`: sunrise at the working day start (`#tl-start`, where a first block goes), the
+/// blocks, moon at its end. Empty states (`#tl-empty`): nothing planned, or no open task at all.
+pub fn timeline_list(v: TimelineView, csrf: str) -> html.Html {
+    if v.blocks.is_empty() {
+        if v.has_tasks {
+            return html"<p class=\"card col ai-c gap-3 tc\" id=\"tl-empty\" data-enter data-leave><strong>Plan your day</strong><span class=\"fg-2 t-sm\">Pick the tasks you mean to do; Ergane lays them out from ${v.day_start}.</span></p>"
+        }
+        return html"<p class=\"card fg-2\" id=\"tl-empty\" data-enter data-leave>No open tasks yet. Add tasks to a <a href=\"/projects\">project</a> to plan and track them.</p>"
     }
+    let rows: Vec<html.Html> = [k.html.clone() for k in timeline_keyed(v, csrf)]
+    html"""
+        <ol class="timeline" id="tl-list" hx-target="#toast" hx-swap="innerHTML" data-stagger data-enter data-leave>
+        <li class="row gap-2 fg-3 t-sm" id="tl-start">${icon("sunrise")}<span class="tnum">${v.day_start}</span></li>
+        $rows
+        <li class="row gap-2 fg-3 t-sm">${icon("moon")}<span class="tnum">${v.day_end}</span></li>
+        </ol>
+        """
+}
+
+/// A timeline sum (`#tl-planned`, `#tl-left`, `#tl-tracked`; they roll when a write resends them).
+pub fn tl_sum(id: str, value: str, oob: bool) -> html.Html {
+    html"<strong data-roll=\"$id\" ${id_attrs(id, oob)}>$value</strong>"
+}
+
+/// `#tl-at`: when the timeline on the page was laid out. app.js sends it with every htmx request
+/// (`X-Ergane-Plan-At`), so a write diffs against exactly what the page shows.
+pub fn tl_at(now: i64, oob: bool) -> html.Html {
+    html"<i data-at=\"$now\" hidden ${id_attrs("tl-at", oob)}></i>"
+}
+
+/// `#timeline`: the list (or its empty state), then the sums and "+ Add to plan".
+pub fn timeline(v: TimelineView, csrf: str) -> html.Html {
+    let add = html"<a class=\"btn primary\" href=\"/today/pick?day=${v.day}\" data-sheet=\"add-sheet\">${icon("plus")}Add to plan</a>"
     let eod = match v.end_of_day {
         .Some(t) => html"<span class=\"chip\">End of day <strong class=\"flow tnum\" data-eod>$t</strong></span>"
         .None => html.Html.empty()
@@ -257,32 +298,35 @@ pub fn timeline(v: TimelineView, csrf: str) -> html.Html {
     let add_button = if v.has_tasks { add } else { html.Html.empty() }
     html"""
         <section id="timeline" class="col gap-3 mb-4" aria-label="Day plan" hx-get="/today/timeline?day=${v.day}" hx-trigger="plan-changed from:body, timer-changed from:body" hx-swap="outerHTML transition:true" ${html.attr_if("x-data", "nowLine", v.is_today)} data-now="${v.now}" data-off="${v.offset_ms}" data-end="${v.end_ms}">
-        $body
-        <div class="row wrap gap-2">$eod<span class="chip">Planned <strong>${v.planned}</strong></span><span class="chip">Left <strong>${v.remaining}</strong></span><span class="chip">Tracked <strong>${v.tracked}</strong></span></div>
+        ${timeline_list(v, csrf)}
+        <div class="row wrap gap-2">$eod<span class="chip">Planned ${tl_sum("tl-planned", v.planned, false)}</span><span class="chip">Left ${tl_sum("tl-left", v.remaining, false)}</span><span class="chip">Tracked ${tl_sum("tl-tracked", v.tracked, false)}</span></div>
         $add_button
+        ${tl_at(v.now, false)}
         </section>
         """
 }
 
 // --- Page -------------------------------------------------------------------------------------
 
-priv fn carry_banner(v: TodayView, csrf: str) -> html.Html {
-    if v.carry <= 0 { return html.Html.empty() }
-    let s = if v.carry == 1 { "" } else { "s" }
-    // Plain forms: the answer reloads the page, banner gone.
+/// `#carry`, the carry-over banner (after the hidden `#carry-slot`, where a write puts it back).
+/// htmx posts: the answer takes it out (collapsing) and adds the carried blocks; a plain form
+/// reloads the page.
+pub fn carry_banner(day: str, carry: i64, csrf: str, oob: bool) -> html.Html {
+    if carry <= 0 { return html.Html.empty() }
+    let s = if carry == 1 { "" } else { "s" }
     html"""
-        <section class="alert row wrap gap-2 ai-c mb-4" id="carry">
-        <span class="grow">${v.carry} task$s left from yesterday.</span>
-        <form method="post" action="/plan/${v.day}/carry" class="inline">${csrf_input(csrf)}<button type="submit" class="btn primary sm">Add to today</button></form>
-        <form method="post" action="/plan/${v.day}/carry/dismiss" class="inline">${csrf_input(csrf)}<button type="submit" class="btn ghost sm">Dismiss</button></form>
+        <section class="alert row wrap gap-2 ai-c mb-4" ${id_attrs("carry", oob)} data-enter data-leave>
+        <span class="grow">$carry task$s left from yesterday.</span>
+        <form method="post" action="/plan/$day/carry" hx-post="/plan/$day/carry" hx-swap="none" class="inline">${csrf_input(csrf)}<button type="submit" class="btn primary sm">Add to today</button></form>
+        <form method="post" action="/plan/$day/carry/dismiss" hx-post="/plan/$day/carry/dismiss" hx-swap="none" class="inline">${csrf_input(csrf)}<button type="submit" class="btn ghost sm">Dismiss</button></form>
         </section>
         """
 }
 
 /// A running pomodoro or countdown: caption, task, time left, Stop (and Skip on breaks).
-priv fn session_hero(r: TimerBarView, s: SessionBar, csrf: str) -> html.Html {
+priv fn session_hero(r: TimerBarView, s: SessionBar, csrf: str, oob: bool) -> html.Html {
     html"""
-        <section class="card glow hero live vt-hero col ai-c gap-2 tc">
+        <section class="card glow hero live vt-hero col ai-c gap-2 tc" ${id_attrs("hero-card", oob)}>
         <p class="chip">${icon("tomato")}${session_caption(s)}</p>
         <p><strong>${r.task_title}</strong> <a class="fg-2" href="/projects/${r.project_id}">${r.project_name}</a></p>
         ${session_clock(s, r.task_title, r.now, "led t-3xl")}
@@ -291,55 +335,99 @@ priv fn session_hero(r: TimerBarView, s: SessionBar, csrf: str) -> html.Html {
         """
 }
 
-/// `#hero` (today only). The plain hero opens the quick-start sheet when tapped.
-priv fn hero_slot(v: TodayView, csrf: str) -> html.Html {
-    if !v.is_today { return html.Html.empty() }
-    let inner = match v.session {
+/// `#hero-card`: the session hero, else the plain hero (it opens the quick-start sheet when
+/// tapped). An out-of-band swap when `oob`.
+pub fn hero_card(session: Option<TimerBarView>, hero: Option<HeroView>, csrf: str, oob: bool) -> html.Html {
+    match session {
         .Some(r) => match r.session {
-            .Some(s) => session_hero(r, s, csrf)
-            .None => html.Html.empty()
+            .Some(s) => session_hero(r, s, csrf, oob)
+            .None => html"<div hidden ${id_attrs("hero-card", oob)}></div>"
         }
-        .None => match v.hero {
-            .Some(h) => html"<div data-sheet=\"start-sheet\">${led_hero(h)}</div>"
-            .None => html.Html.empty()
+        .None => match hero {
+            .Some(h) => html"<div data-sheet=\"start-sheet\" ${id_attrs("hero-card", oob)}>${led_hero(h)}</div>"
+            .None => html"<div hidden ${id_attrs("hero-card", oob)}></div>"
         }
     }
+}
+
+/// What the hero card shows, minus the render clock (its clocks count on the page).
+pub fn hero_key(session: Option<TimerBarView>, hero: Option<HeroView>) -> str {
+    let s: Option<TimerBarView> = match session {
+        .Some(t) => .Some(TimerBarView { now: 0, ..t.clone() })
+        .None => .None
+    }
+    let h: Option<HeroView> = match hero {
+        .Some(v) => .Some(HeroView {
+            timer: match v.timer {
+                .Some(t) => .Some(TimerBarView { now: 0, ..t.clone() })
+                .None => .None
+            },
+            ..v.clone()
+        })
+        .None => .None
+    }
+    hero_card(s, h, "", false).into_str()
+}
+
+/// `#hero` (today only).
+priv fn hero_slot(v: TodayView, csrf: str) -> html.Html {
+    if !v.is_today { return html.Html.empty() }
     html"""
         <div id="hero" class="col gap-2 mb-4" hx-get="/today" hx-select="#hero" hx-select-oob="#side" hx-trigger="timer-changed from:body" hx-swap="outerHTML transition:true" hx-disinherit="*">
-        $inner
+        ${hero_card(v.session, v.hero, csrf, false)}
         <button type="button" class="btn" data-sheet="start-sheet">${icon("play")}Quick start</button>
         </div>
         """
 }
 
+/// An unplanned row (`#unpl-TASK`): the task, its time, "Add to plan".
+priv fn unplanned_row(day: str, u: UnplannedView, csrf: str) -> html.Html {
+    html"""
+        <li class="row gap-2 py-2" id="unpl-${u.task_id}" data-enter data-leave><span class="grow min-0">${u.task_title} <small class="fg-2">${u.project_name}</small></span><span class="tnum">${u.duration}</span>
+        ${post_form("/plan/$day/items", html"<input type=\"hidden\" name=\"task_id\" value=\"${u.task_id}\">", html"<button type=\"submit\" class=\"btn sm\">${icon("plus")}Add to plan</button>", csrf)}</li>
+        """
+}
+
+/// Unplanned rows, keyed.
+pub fn unplanned_keyed(day: str, rows: Vec<UnplannedView>, csrf: str) -> Vec<Keyed> {
+    let out: Vec<Keyed> = []
+    for u in rows {
+        let h = unplanned_row(day, u, csrf)
+        out.push(Keyed { id: "unpl-${u.task_id}", key: h.as_str().to_owned(), html: h })
+    }
+    out
+}
+
+/// `#unplanned` (time on tasks outside the plan; rows in `#unplanned-list`), nothing when empty.
+pub fn unplanned_section(day: str, rows: Vec<UnplannedView>, csrf: str) -> html.Html {
+    if rows.is_empty() { return html.Html.empty() }
+    let items: Vec<html.Html> = [k.html.clone() for k in unplanned_keyed(day, rows, csrf)]
+    html"<section class=\"mb-4\" id=\"unplanned\" data-enter data-leave><h2 class=\"t-xs fw-6 upper fg-2 mb-2\">Unplanned</h2><ul class=\"card py-1 divide\" id=\"unplanned-list\">$items</ul></section>"
+}
+
+/// The day's entries (`#today-list`), else `#today-empty`.
+pub fn today_list(entries: Vec<EntryItem>, is_today: bool, csrf: str) -> html.Html {
+    if entries.is_empty() {
+        let when = if is_today { "today" } else { "this day" }
+        return html"<p class=\"fg-2 py-3\" id=\"today-empty\" data-enter data-leave>Nothing tracked $when.</p>"
+    }
+    let rows: Vec<html.Html> = [k.html.clone() for k in entries_keyed(entries, csrf, true)]
+    html"<ul class=\"divide\" id=\"today-list\" hx-target=\"#toast\" hx-swap=\"innerHTML\" data-enter data-leave>$rows</ul>"
+}
+
+/// The entries' total in their summary (`#today-total`, it rolls when a write resends it).
+pub fn today_total(total: str, oob: bool) -> html.Html {
+    html"<span class=\"tnum\" data-roll=\"today-total\" ${id_attrs("today-total", oob)}>$total</span>"
+}
+
 /// `#side`: unplanned time and the day's entries (collapsed).
 priv fn side(v: TodayView, csrf: str) -> html.Html {
-    let unplanned: Vec<html.Html> = []
-    for u in v.unplanned {
-        unplanned.push(html"""
-            <li class="row gap-2 py-2"><span class="grow min-0">${u.task_title} <small class="fg-2">${u.project_name}</small></span><span class="tnum">${u.duration}</span>
-            ${post_form("/plan/${v.day}/items", html"<input type=\"hidden\" name=\"task_id\" value=\"${u.task_id}\">", html"<button type=\"submit\" class=\"btn sm\">${icon("plus")}Add to plan</button>", csrf)}</li>
-            """)
-    }
-    let unplanned_block = if unplanned.is_empty() { html.Html.empty() } else {
-        html"<section class=\"mb-4\"><h2 class=\"t-xs fw-6 upper fg-2 mb-2\">Unplanned</h2><ul class=\"card py-1 divide\">$unplanned</ul></section>"
-    }
-    let rows: Vec<html.Html> = []
-    for e in v.entries {
-        rows.push(entry_row(e, csrf, true))
-    }
-    let list = if rows.is_empty() {
-        let when = if v.is_today { "today" } else { "this day" }
-        html"<p class=\"fg-2 py-3\">Nothing tracked $when.</p>"
-    } else {
-        html"<ul class=\"divide\" hx-target=\"#toast\" hx-swap=\"innerHTML\">$rows</ul>"
-    }
     let heading = if v.is_today { "Today's entries" } else { "Entries" }
     let trigger = if v.is_today { "plan-changed from:body" } else { "plan-changed from:body, timer-changed from:body" }
     html"""
         <div id="side" hx-get="/today?day=${v.day}" hx-select="#side" hx-trigger="$trigger" hx-swap="outerHTML transition:true" hx-disinherit="*">
-        $unplanned_block
-        <details class="card" id="entries"><summary>$heading · <span class="tnum">${v.entries_total}</span></summary>$list</details>
+        ${unplanned_section(v.day, v.unplanned, csrf)}
+        <details class="card" id="entries"><summary>$heading · ${today_total(v.entries_total, false)}</summary>${today_list(v.entries, v.is_today, csrf)}</details>
         </div>
         """
 }
@@ -407,7 +495,7 @@ pub fn today_page(v: TodayView, nav: NavUser) -> html.Html {
         ${topbar(title, actions)}
         <div class="row wrap gap-2 mb-3">$sub</div>
         ${flagged_section(v.flagged, v.cap_label, csrf)}
-        ${carry_banner(v, csrf)}
+        <span id="carry-slot" hidden></span>${carry_banner(v.day, v.carry, csrf, false)}
         <div class="md:g-2 gap-5">
         <div class="min-0">
         ${hero_slot(v, csrf)}

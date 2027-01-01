@@ -83,9 +83,9 @@ test "plan a day: add, quick-create, running task active, the rest packed after 
         // from now: 09:30–10:30, 10:30–11:00, 11:00–12:30.
         assert page.contains("09:00–09:45") && page.contains("chip on\">now")
         assert page.contains("09:30–10:30") && page.contains("10:30–11:00") && page.contains("11:00–12:30")
-        assert page.contains("Planned <strong>3h 45m</strong>") && page.contains("Left <strong>3h 00m</strong>")
+        assert page.contains("Planned <strong data-roll=\"tl-planned\" id=\"tl-planned\">3h 45m</strong>") && page.contains("Left <strong data-roll=\"tl-left\" id=\"tl-left\">3h 00m</strong>")
         assert page.contains("End of day <strong class=\"flow tnum\" data-eod>12h 30m</strong>")
-        assert page.contains("Tracked <strong>30m</strong>")
+        assert page.contains("Tracked <strong data-roll=\"tl-tracked\" id=\"tl-tracked\">30m</strong>")
         // Tasks already planned aren't offered again.
         let pick = body_text(get_as("/today/pick?day=$PLAN_DAY0", s))
         assert !pick.contains("value=\"$design\"") && pick.contains("New task")

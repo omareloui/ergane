@@ -85,11 +85,11 @@ test("sizeFrames: grow goes from nothing to the measured box, collapse the rever
   const b = { h: 48.5, pt: 8, pb: 8, bt: 1, bb: 0, gap: 0, side: "", m: 0 };
   const [from, to] = F.sizeFrames(b, true);
   assert.deepEqual(from, {
-    height: "0px", paddingTop: "0px", paddingBottom: "0px", borderTopWidth: "0px", borderBottomWidth: "0px",
+    height: "0px", minHeight: "0px", paddingTop: "0px", paddingBottom: "0px", borderTopWidth: "0px", borderBottomWidth: "0px",
     opacity: 0, transform: "translateY(8px)", overflow: "clip",
   });
   assert.deepEqual(to, {
-    height: "48.5px", paddingTop: "8px", paddingBottom: "8px", borderTopWidth: "1px", borderBottomWidth: "0px",
+    height: "48.5px", minHeight: "0px", paddingTop: "8px", paddingBottom: "8px", borderTopWidth: "1px", borderBottomWidth: "0px",
     opacity: 1, transform: "none", overflow: "clip",
   });
   const [a, z] = F.sizeFrames(b, false);

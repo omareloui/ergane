@@ -4,9 +4,9 @@ namespace ergane.web
 // with undo, review of forgotten timers) and a project's entries. Everything runs inside the
 // user's tenant scope, so another user's task or entry id is simply unknown (404).
 //
-// htmx actions answer `HX-Trigger: timer-changed`; the dock and /today's regions re-fetch
-// themselves on it. From `/entries` they answer out-of-band fragments instead (live.blood).
-// Plain forms get a 303.
+// htmx actions answer `HX-Trigger: timer-changed`; the dock re-fetches itself on it. From
+// `/entries` (live.blood), `/today` and a project's entries page (live_pages.blood) they answer
+// out-of-band fragments of what changed instead. Plain forms get a 303.
 
 const ROUTE_TIMER_BAR: u32 = 40
 const ROUTE_TIMER_STOP: u32 = 41
@@ -720,9 +720,15 @@ priv fn entry_review(req: http.Request, now: i64) -> http.Response needs { sql.D
 
 priv fn project_entries(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let .Some(id) = path_id(req) else { return not_found() }
-    let .Some(p) = ergane.store.tenant.get_project(id)? else { return not_found() }
+    let .Some(view) = project_entries_view(id, query_pairs(req), now)? else { return not_found() }
+    page_response(200, ergane.views.project_entries_page(view, nav))
+}
+
+/// What `/projects/{id}/entries` shows for its query (`from`, `to`, `page`); `None` for an
+/// unknown project. Also the before/after of a write sent from that page (live_pages.blood).
+pub fn project_entries_view(id: str, q: Vec<(str, str)>, now: i64) -> Option<ergane.views.ProjectEntriesView> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let .Some(p) = ergane.store.tenant.get_project(id)? else { return .None }
     let ut = user_time()?
-    let q = query_pairs(req)
     let from_d = ergane.domain.parse_date_input(http.Form.get_cloned(q, "from") ?? "")
     let to_d = ergane.domain.parse_date_input(http.Form.get_cloned(q, "to") ?? "")
     let from: i64 = match from_d { .Some(d) => ergane.domain.day_start_ms(ut.tz, d), .None => 0 }
@@ -740,7 +746,7 @@ priv fn project_entries(req: http.Request, nav: ergane.views.NavUser, now: i64) 
     } else { .None }
     let from_s = match from_d { .Some(d) => ergane.domain.format_date(d), .None => "" }
     let to_s = match to_d { .Some(d) => ergane.domain.format_date(d), .None => "" }
-    let view = ergane.views.ProjectEntriesView {
+    .Some(ergane.views.ProjectEntriesView {
         project_id: p.id.clone(),
         project_name: p.name.clone(),
         from: from_s.clone(),
@@ -752,8 +758,7 @@ priv fn project_entries(req: http.Request, nav: ergane.views.NavUser, now: i64) 
         page,
         has_next,
         self_url: "/projects/${p.id}/entries?from=$from_s&to=$to_s&page=$page",
-    }
-    page_response(200, ergane.views.project_entries_page(view, nav))
+    })
 }
 
 // --- Retro rate choice ------------------------------------------------------------------------

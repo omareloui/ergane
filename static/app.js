@@ -434,6 +434,13 @@ function showNotice(message) {
   bar.querySelector("span").textContent = message;
 }
 
+// /today: every htmx request says when the page's timeline was laid out (#tl-at), so a write
+// answers with the blocks that moved since, not only the ones it changed.
+document.addEventListener("htmx:configRequest", (ev) => {
+  const at = document.getElementById("tl-at");
+  if (at && at.dataset.at && ev.detail && ev.detail.headers) ev.detail.headers["X-Ergane-Plan-At"] = at.dataset.at;
+});
+
 document.addEventListener("htmx:responseError", (ev) => {
   const xhr = ev.detail && ev.detail.xhr;
   if (!xhr) return;
@@ -643,12 +650,21 @@ document.addEventListener("htmx:oobBeforeSwap", (ev) => {
     return;
   }
   if (!d.fragment.children) return;
+  // A list that staggered in on first paint (the timeline) mustn't replay it for one new row.
+  const stagger = d.target.closest && d.target.closest("[data-stagger]");
+  if (stagger) stagger.removeAttribute("data-stagger");
   for (const el of [...d.fragment.children]) {
     const old = el.id ? document.getElementById(el.id) : null;
     const how = F ? F.arrival(!!old, !!(old && old._leaving), el.hasAttribute("data-enter")) : "plain";
     if (how === "replace" && el.hasAttribute("data-roll")) {
       const from = F.current(old);
       if (from !== (el.textContent || "").trim()) el.dataset.flowFrom = from;
+    }
+    // A replaced block keeps its expanded actions open.
+    if (old && how === "replace") {
+      for (const det of old.querySelectorAll("details[data-open-key][open]")) {
+        for (const n of el.querySelectorAll("details[data-open-key]")) if (n.dataset.openKey === det.dataset.openKey) n.open = true;
+      }
     }
     if (old && old !== d.target && !old.contains(d.target)) old.remove();
     if (how === "enter") queueMicrotask(() => F.grow(el));
@@ -834,16 +850,23 @@ document.addEventListener("input", (ev) => {
     const same = after ? before === after : !(before && before.dataset.id);
     clear();
     if (same) return;
-    const body = new URLSearchParams(after ? { after: after.dataset.id } : { to: "top" });
-    fetch("/plan/items/" + encodeURIComponent(d.block.dataset.id) + "/move", {
+    const values = after ? { after: after.dataset.id } : { to: "top" };
+    const url = "/plan/items/" + encodeURIComponent(d.block.dataset.id) + "/move";
+    // htmx (CSRF + HX-Current-URL from the page): the answer moves the blocks out of band, inside
+    // a view transition so each glides to its new slot. Errors show through htmx:responseError.
+    if (window.htmx) {
+      window.htmx.ajax("POST", url, { source: d.block, values, swap: "none transition:true" }).catch(() => showNotice("Couldn't move it. Try again."));
+      return;
+    }
+    fetch(url, {
       method: "POST",
       credentials: "same-origin",
       headers: { "X-CSRF-Token": csrfToken(), "HX-Request": "true" },
-      body,
+      body: new URLSearchParams(values),
     })
       .then((r) => {
         if (!r.ok) showNotice(r.headers.get("X-Ergane-Error") || "Couldn't move it. Try again.");
-        if (window.htmx) window.htmx.trigger(document.body, "plan-changed");
+        location.reload();
       })
       .catch(() => showNotice("Couldn't move it. Try again."));
   };
@@ -1071,8 +1094,9 @@ document.addEventListener("alpine:init", () => {
   window.Alpine.data("nowLine", () => ({
     skew: 0,
     rendered: 0,
-    crossed: false,
+    crossed: null,
     handle: null,
+    onSwap: null,
     init() {
       const d = this.$el.dataset;
       this.rendered = Number(d.now) || Date.now();
@@ -1083,10 +1107,14 @@ document.addEventListener("alpine:init", () => {
         this.tick();
         this.handle = setInterval(() => this.tick(), 60000);
       }, wait);
+      // Writes resend single blocks out of band: draw their sliver and now-line at once.
+      this.onSwap = () => queueMicrotask(() => this.tick());
+      document.addEventListener("htmx:oobAfterSwap", this.onSwap);
     },
     destroy() {
       clearTimeout(this.handle);
       clearInterval(this.handle);
+      document.removeEventListener("htmx:oobAfterSwap", this.onSwap);
     },
     tick() {
       const root = this.$el;
@@ -1101,14 +1129,17 @@ document.addEventListener("alpine:init", () => {
         const local = new Date(now + (Number(root.dataset.off) || 0));
         const label = line.querySelector("b");
         if (label) label.textContent = pad(local.getUTCHours()) + ":" + pad(local.getUTCMinutes());
-        if (now >= to && this.rendered < to && !this.crossed && window.htmx) {
-          this.crossed = true;
+        // Each block carries when it was drawn (data-now): a write may have resent it since.
+        const drawn = Number(line.dataset.now) || this.rendered;
+        if (now >= to && drawn < to && this.crossed !== to && window.htmx) {
+          this.crossed = to;
           window.htmx.trigger(document.body, "plan-changed");
         }
       }
       for (const s of root.querySelectorAll(".bar i[data-est]")) {
         const d = s.dataset;
-        const act = Number(d.act) + (d.run === "1" ? Math.max(0, now - this.rendered) : 0);
+        const drawn = Number(d.now) || this.rendered;
+        const act = Number(d.act) + (d.run === "1" ? Math.max(0, now - drawn) : 0);
         s.style.setProperty("--p", String(Math.max(0, Math.min(1, act / Number(d.est) || 0))));
       }
       const eod = root.querySelector("[data-eod]");

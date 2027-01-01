@@ -1,0 +1,254 @@
+namespace ergane.web
+
+// Minimal updates of `/today` and a project's entries page (`/projects/{id}/entries`), like
+// `/entries` (live.blood). A write sent from one of them (htmx tells us with `HX-Current-URL`)
+// is answered with out-of-band fragments of only what it changed, worked out by rendering the
+// page's parts before and after the write and comparing them: single timeline blocks (the ones
+// whose times shifted too), unplanned and entry rows, day cards, totals, the hero card (or just
+// its total and chip), the carry banner, the dock. It answers `HX-Trigger: timer-saved` (the
+// offline snapshot refreshes) instead of `timer-changed` / `plan-changed`, so no region
+// re-fetches itself. Refusals, no-ops (204) and redirects pass through unchanged.
+//
+// The timeline packs blocks from now, so it moves with time alone: the page sends the time its
+// timeline was laid out (`#tl-at`, `X-Ergane-Plan-At`) and the "before" layout is made at that
+// time, so blocks that moved since are resent too and the page stays one consistent layout.
+
+/// How far back a page's layout time is believed (older or in the future: now).
+const PLAN_AT_MAX_AGE: i64 = 172_800_000
+
+/// Writes that `/today` or a project's entries page can send, as htmx (not GETs).
+priv fn page_write(req: http.Request) -> bool {
+    if !is_htmx(req) || req.method() is .Get | .Head { return false }
+    let id = req.route_id
+    is_timer_route(id) || is_session_write(id) || id == ROUTE_ENTRY_DELETE || id == ROUTE_ENTRY_DELETE_POST
+        || id == ROUTE_ENTRY_RESTORE || is_plan_write(id)
+}
+
+priv fn is_plan_write(id: u32) -> bool {
+    is_plan_route(id) && id != ROUTE_PLAN_DAY && id != ROUTE_PLAN_TODAY
+}
+
+/// A write from `/today` or a project's entries page, answered out of band; `None` for any
+/// other request (it runs as usual).
+pub fn page_live(req: http.Request, nav: ergane.views.NavUser, now: i64) -> Option<http.Response> needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    if !page_write(req) { return .None }
+    let url = req.header("HX-Current-URL") ?? return .None
+    let (path, query) = url_parts(url) ?? return .None
+    if path == "/today" {
+        let day = http.Form.get_cloned(http.Form.parse(query), "day") ?? ""
+        return .Some(today_live(req, day, nav, now)?)
+    }
+    if is_plan_write(req.route_id) { return .None }
+    let .Some(project) = project_entries_path(path) else { return .None }
+    .Some(project_live(req, project, http.Form.parse(query), nav, now)?)
+}
+
+/// The project id of a `/projects/{id}/entries` path.
+pub fn project_entries_path(path: str) -> Option<str> {
+    let prefix = "/projects/"
+    let suffix = "/entries"
+    if !path.starts_with(prefix) || !path.ends_with(suffix) || path.len() <= prefix.len() + suffix.len() { return .None }
+    // Both ends are ASCII, so the cut is on char boundaries.
+    let id = path[prefix.len()..path.len() - suffix.len()].clone()
+    if ergane.store.valid_id(id) { .Some(id) } else { .None }
+}
+
+/// Whether the write's answer is one to replace: a 200 that would refresh regions.
+priv fn refreshes(res: http.Response) -> bool {
+    if res.status != 200 { return false }
+    let t = res.header("HX-Trigger")
+    t == .Some("timer-changed") || t == .Some("plan-changed")
+}
+
+/// `res`'s own body (a toast, or nothing) followed by `parts`, as a `timer-saved` answer.
+priv fn with_parts(res: http.Response, parts: Vec<html.Html>) -> http.Response {
+    let own = std.text.from_utf8_lossy(res.body.as_bytes())
+    saved(html"${html.Html.raw_trusted(own)}$parts")
+}
+
+/// The dock out of band when it shows something else now.
+priv fn dock_part(before: ergane.views.DockView, after: ergane.views.DockView, csrf: str, mut out: Vec<html.Html>) {
+    if ergane.views.dock_key(before, csrf) != ergane.views.dock_key(after, csrf) {
+        out.push(ergane.views.dock_oob(after, csrf))
+    }
+}
+
+// --- /today -----------------------------------------------------------------------------------
+
+/// When the page's timeline was laid out (`X-Ergane-Plan-At`), else now.
+priv fn plan_at(req: http.Request, now: i64) -> i64 {
+    let raw = req.header("X-Ergane-Plan-At") ?? return now
+    if raw.is_empty() || raw.len() > 16 { return now }
+    let t = std.num.parse_i64(raw) ?? return now
+    if t > now || t < now - PLAN_AT_MAX_AGE { now } else { t }
+}
+
+/// A `/today` write: the route runs between two renders of the page's parts.
+priv fn today_live(req: http.Request, day: str, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let c = ctx_for(day, now)?
+    let before = today_view(c, plan_at(req, now), now)?
+    let dock_before = dock_view(now)?
+    let res = if is_plan_route(req.route_id) { plan_page(req, nav, now)? } else { timer_routes(req, nav, now)? }
+    if !refreshes(res) { return res }
+    let after = today_view(ctx_for(day, now)?, now, now)?
+    let parts: Vec<html.Html> = []
+    dock_part(dock_before, dock_view(now)?, nav.csrf, mut parts)
+    for p in today_parts(before, after, nav.csrf) { parts.push(p.clone()) }
+    with_parts(res, parts)
+}
+
+/// Whether the hero shows today's total (no timer, no session).
+priv fn idle_hero(v: ergane.views.TodayView) -> bool {
+    if v.session.is_some() { return false }
+    match v.hero {
+        .Some(h) => h.timer.is_none()
+        .None => false
+    }
+}
+
+/// What changed on `/today` between `b` (what the page shows) and `a`, out of band.
+pub fn today_parts(b: ergane.views.TodayView, a: ergane.views.TodayView, csrf: str) -> Vec<html.Html> {
+    let out: Vec<html.Html> = []
+    // The hero: its total and chip alone while idle, else the card.
+    if a.is_today && ergane.views.hero_key(b.session, b.hero) != ergane.views.hero_key(a.session, a.hero) {
+        let parts_only = match (b.hero, a.hero) {
+            (.Some(x), .Some(y)) => idle_hero(b) && idle_hero(a) && x.chip.is_empty() == y.chip.is_empty()
+            _ => false
+        }
+        if parts_only {
+            if b.hero is .Some(x) {
+                if a.hero is .Some(y) {
+                    if x.total_ms != y.total_ms { out.push(ergane.views.hero_total(y.total_ms, true)) }
+                    if x.chip != y.chip { out.push(ergane.views.hero_chip(y.chip, true)) }
+                }
+            }
+        } else {
+            out.push(ergane.views.hero_card(a.session, a.hero, csrf, true))
+        }
+    }
+    // The carry banner.
+    if b.carry != a.carry {
+        if a.carry <= 0 {
+            out.push(ergane.views.oob_delete("#carry"))
+        } else if b.carry <= 0 {
+            out.push(ergane.views.oob_at("afterend:#carry-slot", ergane.views.carry_banner(a.day, a.carry, csrf, false)))
+        } else {
+            out.push(ergane.views.carry_banner(a.day, a.carry, csrf, true))
+        }
+    }
+    // The timeline: blocks (or the empty state), its sums, its layout time.
+    let bt = b.timeline
+    let at = a.timeline
+    if bt.blocks.is_empty() || at.blocks.is_empty() {
+        let was = ergane.views.timeline_list(bt, csrf)
+        let now_list = ergane.views.timeline_list(at, csrf)
+        if was.as_str() != now_list.as_str() {
+            out.push(ergane.views.oob_delete(if bt.blocks.is_empty() { "#tl-empty" } else { "#tl-list" }))
+            out.push(ergane.views.oob_at("afterbegin:#timeline", now_list))
+        }
+    } else {
+        for p in list_oob(ergane.views.timeline_keyed(bt, csrf), ergane.views.timeline_keyed(at, csrf), "afterend:#tl-start") {
+            out.push(p.clone())
+        }
+    }
+    if bt.planned != at.planned { out.push(ergane.views.tl_sum("tl-planned", at.planned, true)) }
+    if bt.remaining != at.remaining { out.push(ergane.views.tl_sum("tl-left", at.remaining, true)) }
+    if bt.tracked != at.tracked { out.push(ergane.views.tl_sum("tl-tracked", at.tracked, true)) }
+    out.push(ergane.views.tl_at(at.now, true))
+    // Unplanned time: the section comes and goes with its first and last row.
+    if b.unplanned.is_empty() != a.unplanned.is_empty() {
+        if a.unplanned.is_empty() {
+            out.push(ergane.views.oob_delete("#unplanned"))
+        } else {
+            out.push(ergane.views.oob_at("afterbegin:#side", ergane.views.unplanned_section(a.day, a.unplanned, csrf)))
+        }
+    } else if !a.unplanned.is_empty() {
+        for p in list_oob(ergane.views.unplanned_keyed(b.day, b.unplanned, csrf), ergane.views.unplanned_keyed(a.day, a.unplanned, csrf), "afterbegin:#unplanned-list") {
+            out.push(p.clone())
+        }
+    }
+    // The day's entries: the total, the rows (or the empty note).
+    if b.entries_total != a.entries_total { out.push(ergane.views.today_total(a.entries_total, true)) }
+    if b.entries.is_empty() != a.entries.is_empty() {
+        out.push(ergane.views.oob_delete(if b.entries.is_empty() { "#today-empty" } else { "#today-list" }))
+        out.push(ergane.views.oob_at("beforeend:#entries", ergane.views.today_list(a.entries, a.is_today, csrf)))
+    } else if !a.entries.is_empty() {
+        for p in list_oob(ergane.views.entries_keyed(b.entries, csrf, true), ergane.views.entries_keyed(a.entries, csrf, true), "afterbegin:#today-list") {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+// --- A project's entries ------------------------------------------------------------------------
+
+/// A write from `/projects/{id}/entries` (the dock, a row's Play, delete, undo).
+priv fn project_live(req: http.Request, project: str, q: Vec<(str, str)>, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let before = project_entries_view(project, q, now)?
+    let dock_before = dock_view(now)?
+    let res = timer_routes(req, nav, now)?
+    if !refreshes(res) { return res }
+    let parts: Vec<html.Html> = []
+    dock_part(dock_before, dock_view(now)?, nav.csrf, mut parts)
+    if before is .Some(b) {
+        if project_entries_view(project, q, now)? is .Some(a) {
+            for p in project_parts(b, a, nav.csrf) { parts.push(p.clone()) }
+        }
+    }
+    with_parts(res, parts)
+}
+
+/// What changed on a project's entries page between `b` and `a`, out of band.
+pub fn project_parts(b: ergane.views.ProjectEntriesView, a: ergane.views.ProjectEntriesView, csrf: str) -> Vec<html.Html> {
+    let out: Vec<html.Html> = []
+    if b.total != a.total { out.push(ergane.views.oob_pe_value("pe-tracked", a.total)) }
+    if b.billable != a.billable { out.push(ergane.views.oob_pe_value("pe-billable", a.billable)) }
+    if b.earnings.is_some() && a.earnings.is_some() && b.earnings != a.earnings {
+        out.push(ergane.views.oob_pe_value("pe-earned", a.earnings ?? ""))
+    }
+    for p in days_oob(b.groups, a.groups, csrf, false) { out.push(p.clone()) }
+    if ergane.views.pe_pages(b, false) != ergane.views.pe_pages(a, false) { out.push(ergane.views.pe_pages(a, true)) }
+    out
+}
+
+/// Fragments that turn the day cards `before` into `after` inside `#days` (`#days-empty` when
+/// there are none): cards that left go, new ones go in day order, kept ones get their total and
+/// their rows diffed.
+pub fn days_oob(before: Vec<ergane.views.DayGroup>, after: Vec<ergane.views.DayGroup>, csrf: str, show_project: bool) -> Vec<html.Html> {
+    let out: Vec<html.Html> = []
+    if before.is_empty() && after.is_empty() { return out }
+    if before.is_empty() { out.push(ergane.views.oob_delete("#days-empty")) }
+    let after_keys: Vec<str> = [g.key.clone() for g in after]
+    for g in before {
+        if !after_keys.contains(g.key) { out.push(ergane.views.oob_delete("#day-${g.key}")) }
+    }
+    if after.is_empty() {
+        out.push(ergane.views.oob_days_empty_at("beforeend:#days"))
+        return out
+    }
+    let prev: Option<str> = .None
+    for g in after {
+        let old: Option<ergane.views.DayGroup> = .None
+        for x in before {
+            if x.key == g.key { old = .Some(x.clone()); break }
+        }
+        match old {
+            .Some(o) => {
+                if o.total != g.total { out.push(ergane.views.oob_day_total(g)) }
+                let first = "afterbegin:#day-${g.key} ul"
+                for p in list_oob(ergane.views.entries_keyed(o.items, csrf, show_project), ergane.views.entries_keyed(g.items, csrf, show_project), first) {
+                    out.push(p.clone())
+                }
+            }
+            .None => {
+                let at = match prev {
+                    .Some(k) => "afterend:#day-$k"
+                    .None => "afterbegin:#days"
+                }
+                out.push(ergane.views.oob_day_of(g, csrf, at, show_project))
+            }
+        }
+        prev = .Some(g.key.clone())
+    }
+    out
+}

@@ -3,9 +3,10 @@ namespace ergane.web
 // The day plan's writes (Phase 12). Phase 13 moved the page to `/today?day=`: `GET /plan` and
 // `/plan/{day}` answer 301 there. Days are local dates within
 // `PLAN_DAY_WINDOW` days of today; item ids are looked up inside the tenant scope, so another
-// user's ids are simply unknown (404). Every write answers `HX-Trigger: plan-changed` to htmx
-// (`#timeline` re-fetches itself), plain forms a 303 back to the day. Checking an item never stops
-// the timer: checking the running task answers with a toast offering Stop.
+// user's ids are simply unknown (404). Every write answers `HX-Trigger: plan-changed` to htmx,
+// plain forms a 303 back to the day; sent from `/today`, live_pages.blood turns that into
+// out-of-band fragments of the blocks and rows that changed. Checking an item never stops the
+// timer: checking the running task answers with a toast offering Stop.
 
 const ROUTE_PLAN_DAY: u32 = 110
 const ROUTE_PLAN_ADD: u32 = 111

@@ -23,13 +23,13 @@ test "block states map to classes" {
 
 test "a block: hour label, initial, time, dur; the now-line only where asked" {
     let b = tv_block("upcoming", true, false, .Some("blue"))
-    let out = block(b, 3, "08:20", "tok").into_str()
+    let out = block(b, 3, 5_000, "08:20", "tok").into_str()
     assert out.contains("<span class=\"led dim t-2xl tr\">08</span>")
     assert out.contains("data-dur=\"15\"") && out.contains("data-i=\"3\"") && out.contains("data-vt=\"0123456789abcdef0123456789abcdef\"")
     assert out.contains("08:15–08:30 (15m)") && out.contains("data-grip aria-hidden=\"true\">Ü</span>")
     assert !out.contains("class=\"now\"") && !out.contains("style=")
-    let line = block(PlanBlockView { now_line: true, ..tv_block("active", true, false, .None) }, 0, "08:20", "tok").into_str()
+    let line = block(PlanBlockView { now_line: true, ..tv_block("active", true, false, .None) }, 0, 5_000, "08:20", "tok").into_str()
     assert line.contains("class=\"now\" data-from=\"1000\" data-to=\"901000\"") && line.contains(">08:20</b>")
-    assert line.contains("data-est=\"900000\"")
+    assert line.contains("data-est=\"900000\"") && line.contains("data-now=\"5000\"")
     assert first_char("") == "" && first_char("Ümlaut") == "Ü" && first_char("a") == "a"
 }
