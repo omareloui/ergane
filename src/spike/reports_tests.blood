@@ -57,15 +57,9 @@ priv fn r_dashboard(path: str, preset: ergane.domain.Preset, now: i64) -> u64 ne
         let s = ergane.store.tenant.get_settings()? ?? fail sql.Error.Connection
         let tz = ergane.web.load_zone(s.tz)
         let range = ergane.domain.preset_range(tz, s.week_start, preset, now)
-        let projects = ergane.store.tenant.report_projects()?
-        let entries = ergane.store.tenant.report_entries(range.from_ms, range.to_ms)?
-        let stats = ergane.domain.aggregate(projects, entries, now)
-        let lifetime = if preset == .All { stats.clone() } else {
-            ergane.domain.aggregate(projects, ergane.store.tenant.fixed_report_entries()?, now)
-        }
-        let d = ergane.domain.dashboard(ergane.domain.project_reports(stats, lifetime, range))
-        let chart = ergane.domain.chart(tz, s.week_start, range, projects, entries, now)
-        let page = ergane.views.dashboard_page(ergane.views.DashboardView { range, dashboard: d, chart }, r_nav())
+        // The real route's path: reports, chart, accuracy, both neighbours and the plan ring.
+        let ut = ergane.web.UserTime { tz, week_start: s.week_start, cap_ms: 0 }
+        let page = ergane.views.dashboard_page(ergane.web.dashboard_view(ut, range, now)?, r_nav())
         page.as_str().len()
     }
 }

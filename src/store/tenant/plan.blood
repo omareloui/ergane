@@ -343,3 +343,22 @@ pub struct DoneEstimate {
 pub fn done_estimated_tasks() -> Vec<DoneEstimate> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, estimate_min FROM tasks WHERE status = 'done' AND estimate_min IS NOT NULL".query_as<DoneEstimate>()?
 }
+
+// --- Planned time (dashboard ring) --------------------------------------------------------------
+
+@derive(sql.Row, Eq, Show, Copy)
+priv struct PlannedRow {
+    estimate_min: Option<i64>
+    task_estimate_min: Option<i64>
+}
+
+/// Live plan items on days `first..=last` (`YYYY-MM-DD`, compared as text): (the day's
+/// override, the task's estimate), for `ergane.domain.planned_ms`.
+pub fn planned_estimates(first: str, last: str) -> Vec<(Option<i64>, Option<i64>)> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT i.estimate_min AS estimate_min, t.estimate_min AS task_estimate_min
+        FROM plan_items i JOIN tasks t ON t.id = i.task_id
+        WHERE i.deleted_at IS NULL AND i.day >= $first AND i.day <= $last
+        """.query_as<PlannedRow>()?
+    [(r.estimate_min, r.task_estimate_min) for r in rows]
+}

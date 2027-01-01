@@ -299,10 +299,11 @@ test "task estimates from the edit form feed the dock and the dashboard" {
         assert htmx_post("/timer/stop", s, csrf, "").status == 200
         assert htmx_post("/tasks/$design/status", s, csrf, "status=done").status == 200
         let dash = body_text(get_as("/dashboard", s))
-        assert dash.contains("Estimates <strong class=\"tnum\">50%</strong>") && dash.contains("1 task<")
+        assert dash.contains("data-roll=\"accuracy\">under by 50%<") && dash.contains("50% of estimates · 1 done task<")
         // Clearing: no chip, no custom.
         assert post_as("/tasks/$design/edit", s, csrf, "title=Design&notes=&rate_override=&estimate_min=&estimate_custom=").status == 303
-        assert !body_text(get_as("/dashboard", s)).contains("Estimates")
+        let cleared = body_text(get_as("/dashboard", s))
+        assert cleared.contains("data-roll=\"accuracy\">—<") && cleared.contains("no done task with an estimate")
         assert body_text(get_as("/projects/$p", s)).contains("Design")
     }
 }

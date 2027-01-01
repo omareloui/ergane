@@ -20,11 +20,6 @@ pub enum Preset {
     Custom
 }
 
-/// Every preset, in the order the filter offers them.
-pub fn presets() -> Vec<Preset> {
-    [.Week, .LastWeek, .Month, .LastMonth, .Year, .All, .Custom]
-}
-
 /// The `range=` query value.
 pub fn preset_key(p: Preset) -> str {
     match p {
@@ -76,6 +71,8 @@ pub struct Range {
     pub from_ms: i64
     /// UTC ms of the day after `last` (`END_OF_TIME_MS` without an upper bound).
     pub to_ms: i64
+    /// A week/month/year other than the current one (`?at=` in links).
+    pub anchored: bool = false
 }
 
 /// The first day of `date`'s month.
@@ -133,6 +130,56 @@ pub fn preset_range(tz: time.TimeZone, week_start: i64, p: Preset, now: i64) -> 
     }
 }
 
+/// The week/month/year (`p`'s kind; last week/month count as week/month) that holds `day`.
+/// Other presets: all time.
+pub fn period_on(tz: time.TimeZone, week_start: i64, p: Preset, day: std.time.Date) -> Range {
+    match p {
+        .Week | .LastWeek => {
+            let first = week_start_date(day, week_start)
+            days_range(tz, .Week, first, std.time.add_days(first, 6))
+        }
+        .Month | .LastMonth => {
+            let first = month_start(day)
+            days_range(tz, .Month, first, std.time.add_days(std.time.add_months(first, 1), -1))
+        }
+        .Year => {
+            let first = year_start(day)
+            days_range(tz, .Year, first, std.time.add_days(std.time.add_months(first, 12), -1))
+        }
+        .All | .Custom => all_time()
+    }
+}
+
+/// The period `n` steps before (`n` < 0) or after `r`: a week/month/year moves by one of its
+/// kind, a custom range with both dates by its own length. `None` for open ranges (all time).
+pub fn Range.shift(r: Range, tz: time.TimeZone, week_start: i64, n: i64) -> Option<Range> {
+    let .Some(first) = r.first else { return .None }
+    let .Some(last) = r.last else { return .None }
+    let k = std.num.clamp(n, -1000, 1000)
+    match r.preset {
+        .Week | .LastWeek => .Some(Range { anchored: true, ..period_on(tz, week_start, .Week, std.time.add_days(first, 7 * k)) })
+        .Month | .LastMonth => .Some(Range { anchored: true, ..period_on(tz, week_start, .Month, std.time.add_months(first, k)) })
+        .Year => .Some(Range { anchored: true, ..period_on(tz, week_start, .Year, std.time.add_months(first, 12 * k)) })
+        .Custom => {
+            let len = std.time.days_from_civil(last) - std.time.days_from_civil(first) + 1
+            let a = std.time.add_days(first, len * k)
+            let b = std.time.add_days(last, len * k)
+            .Some(days_range(tz, .Custom, a, b))
+        }
+        .All => .None
+    }
+}
+
+/// Week, month or year (last week/month count as week/month); `None` for the others.
+pub fn Range.kind(r: Range) -> Option<Preset> {
+    match r.preset {
+        .Week | .LastWeek => .Some(.Week)
+        .Month | .LastMonth => .Some(.Month)
+        .Year => .Some(.Year)
+        _ => .None
+    }
+}
+
 /// Custom dates (either may be missing: open on that side). Reversed dates are swapped.
 pub fn custom_range(tz: time.TimeZone, first: Option<std.time.Date>, last: Option<std.time.Date>) -> Range {
     let (a, b): (Option<std.time.Date>, Option<std.time.Date>) = match (first, last) {
@@ -150,8 +197,19 @@ pub fn custom_range(tz: time.TimeZone, first: Option<std.time.Date>, last: Optio
 
 /// What the filter sent: `range=` (a preset), and `from`/`to` dates for a custom range. Dates
 /// without a preset (or with `custom`) make a custom range; anything unknown falls back to
-/// `fallback`.
-pub fn read_range(tz: time.TimeZone, week_start: i64, range: str, from: str, to: str, fallback: Preset, now: i64) -> Range {
+/// `fallback`. `at` is a date inside the week/month/year to show instead of the current one
+/// (the dashboard's neighbour periods); ignored for other presets, and when it isn't a date.
+pub fn read_range(tz: time.TimeZone, week_start: i64, range: str, from: str, to: str, at: str, fallback: Preset, now: i64) -> Range {
+    let r = read_range_plain(tz, week_start, range, from, to, fallback, now)
+    let .Some(day) = parse_date_input(at) else { return r }
+    if r.kind().is_none() || parse_preset(range).is_none() { return r }
+    let cur = period_on(tz, week_start, r.preset, local_date(tz, now))
+    let there = period_on(tz, week_start, r.preset, day)
+    if there.first == cur.first { return cur }
+    Range { anchored: true, ..there }
+}
+
+priv fn read_range_plain(tz: time.TimeZone, week_start: i64, range: str, from: str, to: str, fallback: Preset, now: i64) -> Range {
     let first = parse_date_input(from)
     let last = parse_date_input(to)
     let has_dates = first.is_some() || last.is_some()
@@ -194,6 +252,10 @@ pub fn range_label(r: Range) -> str {
 /// The range as query parameters (`range=…`, plus `from`/`to` for custom), for links.
 pub fn range_query(r: Range) -> str {
     let out = "range=${preset_key(r.preset)}"
+    if r.anchored && r.kind().is_some() {
+        out.push("&at=")
+        if r.first is .Some(d) { out.push(format_date(d)) }
+    }
     if r.preset == .Custom {
         out.push("&from=")
         if r.first is .Some(d) { out.push(format_date(d)) }

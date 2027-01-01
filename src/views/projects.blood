@@ -22,36 +22,79 @@ pub struct ProjectFilter {
     pub archived: bool
 }
 
-/// `/projects`: projects grouped by client, with category/client/archived filters.
-pub fn projects_page(
-    list: Vec<ergane.store.tenant.ProjectListItem>,
-    filter: ProjectFilter,
-    clients: Vec<ergane.store.tenant.Client>,
-    categories: Vec<ergane.store.tenant.Category>,
-    nav: NavUser,
-) -> html.Html {
+/// A project card's numbers.
+pub struct ProjectCardStat {
+    pub id: str
+    /// Tracked this month.
+    pub month_ms: i64
+    /// Earned this month (`earned_text`).
+    pub earned: str
+    /// Fixed price: all-time hours vs the sum of its tasks' estimates (0: no bar).
+    pub spent_ms: i64
+    pub estimate_ms: i64
+}
+
+/// What `/projects` shows.
+pub struct ProjectsView {
+    pub list: Vec<ergane.store.tenant.ProjectListItem>
+    /// Archived projects (collapsed group; empty when the filter already shows archived ones).
+    pub archived: Vec<ergane.store.tenant.ProjectListItem>
+    pub filter: ProjectFilter
+    pub clients: Vec<ergane.store.tenant.Client>
+    pub categories: Vec<ergane.store.tenant.Category>
+    pub stats: Vec<ProjectCardStat>
+}
+
+/// One project card: category dot, name, client, hours this month, earned (or the price), and a
+/// progress bar of hours vs estimates for fixed-price projects whose tasks have estimates.
+priv fn project_card(p: ergane.store.tenant.ProjectListItem, st: Option<ProjectCardStat>) -> html.Html {
+    let dot = color_swatch(p.category_color)
+    let client = match p.client_name { .Some(n) => html"<span>$n</span>", .None => html.Html.empty() }
+    let cat = match p.category_name { .Some(n) => html"<span>$n</span>", .None => html.Html.empty() }
+    let money = billing_summary(p.billing, p.currency, p.hourly_rate, p.fixed_price)
+    let tasks = if p.open_tasks == 1 { "1 open task" } else { "${p.open_tasks} open tasks" }
+    let (month, earned, progress) = match st {
+        .Some(x) => {
+            let bar = if x.estimate_ms > 0 {
+                let over = if x.spent_ms > x.estimate_ms { " warn" } else { "" }
+                html"""
+                    ${hbar(x.spent_ms, x.estimate_ms, p.category_color)}
+                    <span class="t-xs fg-2 tnum$over">${ergane.domain.format_duration(x.spent_ms)} of ${ergane.domain.format_duration(x.estimate_ms)} estimated</span>
+                    """
+            } else { html.Html.empty() }
+            (ergane.domain.format_duration(x.month_ms), x.earned.clone(), bar)
+        }
+        .None => ("0m", "—", html.Html.empty())
+    }
+    html"""
+        <a class="card col gap-2" href="/projects/${p.id}">
+        <span class="row gap-2">$dot<strong class="t-lg fw-6 grow min-0 trunc">${p.name}</strong><span class="tnum fw-6">$month</span></span>
+        <span class="row wrap gap-3 t-sm fg-2">$client$cat<span class="tnum">$money</span><span>$tasks</span><span class="tnum">This month: $earned</span></span>
+        $progress
+        </a>
+        """
+}
+
+/// `/projects`: project cards grouped by client, with category/client/archived filters;
+/// archived projects in a collapsed group at the end.
+pub fn projects_page(v: ProjectsView, nav: NavUser) -> html.Html {
+    let filter = v.filter
+    let categories = v.categories
+    let clients = v.clients
+    // Ids are server-made random hex: an unseeded map is fine.
+    let at: Map<str, ProjectCardStat> = Map.new()
+    for x in v.stats { at.insert(x.id.clone(), x.clone()) }
     let cards: Vec<html.Html> = []
     let current_group: Option<str> = .None
     let first = true
-    for p in list {
+    for p in v.list {
         if first || p.client_id != current_group {
             let heading = p.client_name.clone() ?? "No client"
             cards.push(html"<h2 class=\"t-xs fw-6 upper fg-2 mt-5 mb-2 span-all\">$heading</h2>")
             current_group = p.client_id.clone()
             first = false
         }
-        let cat = match (p.category_name.clone(), p.category_color.clone()) {
-            (.Some(n), .Some(c)) => html"<span class=\"row gap-1\">${swatch(c)}$n</span>"
-            _ => html.Html.empty()
-        }
-        let money = billing_summary(p.billing, p.currency, p.hourly_rate, p.fixed_price)
-        let tasks = if p.open_tasks == 1 { "1 open task" } else { "${p.open_tasks} open tasks" }
-        cards.push(html"""
-            <a class="card col gap-1" href="/projects/${p.id}">
-            <strong class="t-lg fw-6">${p.name}</strong>
-            <span class="row wrap gap-3 t-sm fg-2">$cat<span class="tnum">$money</span><span>$tasks</span></span>
-            </a>
-            """)
+        cards.push(project_card(p, at.lookup(p.id)))
     }
     let filtered = filter.category_id.is_some() || filter.client_id.is_some()
     let empty = if !cards.is_empty() {
@@ -71,6 +114,15 @@ pub fn projects_page(
     } else {
         html"<div class=\"card col gap-3 ai-s fg-2\"><p>No projects yet.</p><a class=\"btn primary\" href=\"/projects/new\">${icon("plus")}New project</a></div>"
     }
+    let archived_cards: Vec<html.Html> = []
+    for p in v.archived { archived_cards.push(project_card(p, at.lookup(p.id))) }
+    let archived_block = if archived_cards.is_empty() { html.Html.empty() } else {
+        html"""
+            <details class="mt-5"><summary>Archived (${archived_cards.len()})</summary>
+            <div class="grid md:g-2 gap-3 o-50">$archived_cards</div>
+            </details>
+            """
+    }
     let cat_opts: Vec<(str, str, bool)> = [("", "All categories", filter.category_id.is_none())]
     for c in categories {
         cat_opts.push((c.id.clone(), c.name.clone(), filter.category_id == .Some(c.id.clone())))
@@ -82,7 +134,7 @@ pub fn projects_page(
     let title = if filter.archived { "Archived projects" } else { "Projects" }
     let body = html"""
         <main>
-        ${topbar(title, html"<a class=\"btn primary\" href=\"/projects/new\">${icon("plus")}New</a>")}
+        ${topbar(title, html"<a class=\"btn primary\" href=\"/projects/new\" hx-get=\"/projects/new\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\">${icon("plus")}New</a>")}
         <form method="get" action="/projects" class="g-2 md:g-3 gap-2 ai-c mb-4">
         <select name="category" aria-label="Category">${Options { items: cat_opts }}</select>
         <select name="client" aria-label="Client">${Options { items: client_opts }}</select>
@@ -91,6 +143,7 @@ pub fn projects_page(
         </form>
         $empty
         <div class="grid md:g-2 gap-3" data-stagger>$cards</div>
+        $archived_block
         </main>
         """
     page(title, body, .Some(nav.clone()))
@@ -129,7 +182,7 @@ priv fn rounding_label(m: i64) -> str {
     if m == 0 { "No rounding" } else if m == 1 { "Up to the minute" } else { "Up to $m minutes" }
 }
 
-priv fn project_form(f: ProjectFormView, choices: ProjectFormChoices, csrf: str) -> html.Html {
+pub fn project_form(f: ProjectFormView, choices: ProjectFormChoices, csrf: str) -> html.Html {
     let (action, button) = match f.id {
         .Some(id) => ("/projects/$id/edit", "Save")
         .None => ("/projects", "Create project")
@@ -222,8 +275,11 @@ pub struct ProjectView {
 
 /// The tasks section: add form, open tasks, done (collapsed), archived (hidden toggle). Swapped
 /// whole by htmx after each task action.
-pub fn tasks_section(p: ergane.store.tenant.Project, tasks: Vec<ergane.store.tenant.Task>, error: Option<str>, csrf: str) -> html.Html {
+pub fn tasks_section(p: ergane.store.tenant.Project, tasks: Vec<ergane.store.tenant.Task>, spent: Vec<(str, i64)>, error: Option<str>, csrf: str) -> html.Html {
     let hourly = p.billing != "fixed"
+    // Ids are server-made random hex: an unseeded map is fine.
+    let spent_of: Map<str, i64> = Map.new()
+    for (id, ms) in spent { spent_of.insert(id.clone(), ms) }
     let open: Vec<html.Html> = []
     let done: Vec<html.Html> = []
     let archived: Vec<html.Html> = []
@@ -232,11 +288,22 @@ pub fn tasks_section(p: ergane.store.tenant.Project, tasks: Vec<ergane.store.ten
             .Some(r) => html" <small class=\"fg-2 tnum\">${ergane.domain.format_money(r, p.currency)}/h</small>"
             .None => html.Html.empty()
         }
-        let edit = html"<a class=\"btn ghost icon sm\" href=\"/tasks/${t.id}/edit\" title=\"Edit\" aria-label=\"Edit ${t.title}\">${icon("edit")}</a>"
+        let edit = html"<a class=\"btn ghost icon sm\" href=\"/tasks/${t.id}/edit\" hx-get=\"/tasks/${t.id}/edit\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\" title=\"Edit\" aria-label=\"Edit ${t.title}\">${icon("edit")}</a>"
         if t.status == "open" {
             let start = if p.archived_at.is_none() { start_button(t.id, csrf, "/projects/${p.id}") } else { html.Html.empty() }
+            let done_ms = spent_of.lookup(t.id) ?? 0
+            let est = match t.estimate_min {
+                .Some(m) => {
+                    let est_ms = ergane.domain.clamp_estimate(m) * ergane.domain.MS_PER_MIN
+                    let over = if done_ms > est_ms { " warn" } else { "" }
+                    html"""
+                        ${hbar(done_ms, est_ms, .Some("accent"))}<small class="fg-2 tnum$over">${ergane.domain.format_duration(done_ms)} of ${ergane.domain.format_duration(est_ms)}</small>
+                        """
+                }
+                .None => if done_ms > 0 { html"<small class=\"fg-2 tnum\">${ergane.domain.format_duration(done_ms)}</small>" } else { html.Html.empty() }
+            }
             open.push(html"""
-                <li class="row gap-2 py-2">${status_button(t.id, "done", "check", "Mark done", csrf)}<span class="grow min-0">${t.title}$rate</span>$start$edit</li>
+                <li class="row gap-2 py-2">${status_button(t.id, "done", "check", "Mark done", csrf)}<span class="col gap-1 grow min-0"><span>${t.title}$rate</span>$est</span>$start$edit</li>
                 """)
         } else if t.status == "done" {
             done.push(html"""
@@ -253,6 +320,10 @@ pub fn tasks_section(p: ergane.store.tenant.Project, tasks: Vec<ergane.store.ten
     } else {
         html.Html.empty()
     }
+    let chips: Vec<html.Html> = [html"<label><input type=\"radio\" name=\"estimate_min\" value=\"\" checked><span>None</span></label>"]
+    for m in ergane.domain.ESTIMATE_CHIPS {
+        chips.push(html"<label><input type=\"radio\" name=\"estimate_min\" value=\"$m\"><span>${if m < 60 { "${m}m" } else { short_hours(m * ergane.domain.MS_PER_MIN) }}</span></label>")
+    }
     let add = if p.archived_at.is_some() {
         html"<p class=\"fg-2\">This project is archived; restore it to add tasks.</p>"
     } else {
@@ -260,6 +331,7 @@ pub fn tasks_section(p: ergane.store.tenant.Project, tasks: Vec<ergane.store.ten
             <form method="post" action="/projects/${p.id}/tasks" hx-post="/projects/${p.id}/tasks" hx-target="#tasks" hx-swap="outerHTML transition:true" class="g-2 gap-2 mb-2">
             ${csrf_input(csrf)}
             <input name="title" maxlength="120" required autocomplete="off" placeholder="New task" aria-label="New task" class="span-all">
+            <div class="seg span-all" role="radiogroup" aria-label="Estimate">$chips</div>
             $rate_field
             <button type="submit" class="btn primary">${icon("plus")}Add</button>
             </form>
@@ -334,7 +406,7 @@ pub fn project_page(v: ProjectView, summary: html.Html, tasks: html.Html, nav: N
     let body = html"""
         <main>
         ${back_link("/projects", "Projects")}
-        ${topbar(p.name, html"<a class=\"btn\" href=\"/projects/${p.id}/edit\">${icon("edit")}Edit</a>")}
+        ${topbar(p.name, html"<a class=\"btn\" href=\"/projects/${p.id}/edit\" hx-get=\"/projects/${p.id}/edit\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\">${icon("edit")}Edit</a>")}
         $archived_note
         <p class="row wrap gap-3 t-sm fg-2 mb-4">$client $cat<span class="tnum">$money</span><span>$rounding</span></p>
         $notes
@@ -385,8 +457,8 @@ priv fn estimate_field(current: str) -> html.Html {
         """
 }
 
-/// `/tasks/{id}/edit`.
-pub fn task_edit_page(f: TaskFormView, nav: NavUser) -> html.Html {
+/// The task edit form (page or sheet).
+pub fn task_form(f: TaskFormView, csrf: str) -> html.Html {
     let rate = if f.allow_rate {
         html"""
             <div x-data="rateChange" data-rate="${f.rate_before}" class="col gap-3">
@@ -398,12 +470,9 @@ pub fn task_edit_page(f: TaskFormView, nav: NavUser) -> html.Html {
     } else {
         html.Html.empty()
     }
-    let body = html"""
-        <main>
-        ${back_link("/projects/${f.project_id}", f.project_name)}
-        ${topbar("Edit task", html.Html.empty())}
+    html"""
         <form method="post" action="/tasks/${f.id}/edit" class="card col gap-4 max-w">
-        ${csrf_input(nav.csrf)}
+        ${csrf_input(csrf)}
         ${error_box(f.error)}
         <label class="field"><span>Title</span><input name="title" value="${f.title}" maxlength="120" required autocomplete="off"></label>
         ${estimate_field(f.estimate)}
@@ -411,6 +480,16 @@ pub fn task_edit_page(f: TaskFormView, nav: NavUser) -> html.Html {
         <label class="field"><span>Notes</span><textarea name="notes" rows="3" maxlength="4000">${f.notes}</textarea></label>
         <button type="submit" class="btn primary">Save</button>
         </form>
+        """
+}
+
+/// `/tasks/{id}/edit`.
+pub fn task_edit_page(f: TaskFormView, nav: NavUser) -> html.Html {
+    let body = html"""
+        <main>
+        ${back_link("/projects/${f.project_id}", f.project_name)}
+        ${topbar("Edit task", html.Html.empty())}
+        ${task_form(f, nav.csrf)}
         </main>
         """
     page("Edit task", body, .Some(nav.clone()))

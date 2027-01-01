@@ -34,6 +34,11 @@ impl html.Render for Options {
     }
 }
 
+/// A form opened in the form sheet (`#sheet-body`): its title and the form, no page chrome.
+pub fn sheet_form(title: str, form: html.Html) -> html.Html {
+    html"<h2 class=\"mb-3\">$title</h2>$form"
+}
+
 /// A colored dot for a palette key (`ergane.domain.category_colors`).
 pub fn swatch(color: str) -> html.Html {
     html"<span class=\"size-3 pill shrink-0 c-$color\" aria-hidden=\"true\"></span>"
@@ -84,7 +89,7 @@ priv fn color_picker(selected: str) -> html.Html {
     html"<fieldset><legend>Color</legend><div class=\"row wrap gap-3\">$items</div></fieldset>"
 }
 
-priv fn category_form(f: CategoryFormView, csrf: str) -> html.Html {
+pub fn category_form(f: CategoryFormView, csrf: str) -> html.Html {
     let (action, button) = match f.id {
         .Some(id) => ("/categories/$id/edit", "Save")
         .None => ("/categories", "Add category")
@@ -108,7 +113,7 @@ pub fn categories_page(list: Vec<ergane.store.tenant.Category>, archived: bool, 
         let actions = if archived {
             post_button("/categories/${c.id}/unarchive", "Restore", csrf, "btn sm")
         } else {
-            html"<a class=\"btn ghost sm\" href=\"/categories/${c.id}/edit\">Edit</a>${post_button("/categories/${c.id}/archive", "Archive", csrf, "btn ghost sm")}"
+            html"<a class=\"btn ghost sm\" href=\"/categories/${c.id}/edit\" hx-get=\"/categories/${c.id}/edit\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\">Edit</a>${post_button("/categories/${c.id}/archive", "Archive", csrf, "btn ghost sm")}"
         }
         rows.push(html"<li class=\"row gap-2 py-2\">${swatch(c.color)}<span class=\"grow min-0\">${c.name}</span>$actions</li>")
     }
@@ -155,7 +160,7 @@ pub struct ClientFormView {
     pub error: Option<str>
 }
 
-priv fn client_form(f: ClientFormView, csrf: str) -> html.Html {
+pub fn client_form(f: ClientFormView, csrf: str) -> html.Html {
     let (action, button) = match f.id {
         .Some(id) => ("/clients/$id/edit", "Save")
         .None => ("/clients", "Add client")
@@ -179,7 +184,7 @@ pub fn clients_page(list: Vec<ergane.store.tenant.Client>, archived: bool, form:
         let actions = if archived {
             post_button("/clients/${c.id}/unarchive", "Restore", csrf, "btn sm")
         } else {
-            html"<a class=\"btn ghost sm\" href=\"/clients/${c.id}/edit\">Edit</a>${post_button("/clients/${c.id}/archive", "Archive", csrf, "btn ghost sm")}"
+            html"<a class=\"btn ghost sm\" href=\"/clients/${c.id}/edit\" hx-get=\"/clients/${c.id}/edit\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\">Edit</a>${post_button("/clients/${c.id}/archive", "Archive", csrf, "btn ghost sm")}"
         }
         let notes = match c.notes {
             .Some(n) => html"<br><small class=\"fg-2 clamp-2\">$n</small>"

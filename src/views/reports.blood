@@ -1,28 +1,8 @@
 namespace ergane.views
 
-// Report pages: the range filter, a project's report block and the dashboard. The filter is a
-// plain GET form; with htmx it swaps `#report` on change and pushes the URL, so every range is
-// a shareable link.
-
-/// The range filter. The date inputs show the current range; editing one switches the select
-/// to Custom (`static/app.js`).
-pub fn range_filter(action: str, r: ergane.domain.Range) -> html.Html {
-    let opts: Vec<(str, str, bool)> = []
-    for p in ergane.domain.presets() {
-        opts.push((ergane.domain.preset_key(p), ergane.domain.preset_label(p), p == r.preset))
-    }
-    let from = match r.first { .Some(d) => ergane.domain.format_date(d), .None => "" }
-    let to = match r.last { .Some(d) => ergane.domain.format_date(d), .None => "" }
-    html"""
-        <form method="get" action="$action" class="g-2 md:g-3 gap-2 ai-e" data-range-filter
-          hx-get="$action" hx-trigger="change" hx-target="#report" hx-select="#report" hx-swap="outerHTML transition:true" hx-push-url="true">
-        <label class="field span-all"><span>Range</span><select name="range">${Options { items: opts }}</select></label>
-        <label class="field"><span>From</span><input type="date" name="from" value="$from"></label>
-        <label class="field"><span>To</span><input type="date" name="to" value="$to"></label>
-        <button type="submit" class="btn span-all">Show</button>
-        </form>
-        """
-}
+// Report pages: the range control (`.seg` + a Custom sheet), a project's report block and the
+// dashboard. The control is a plain GET form; with htmx it swaps `#report` on change and pushes
+// the URL, so every range is a shareable link.
 
 priv fn money(amount: i64, currency: str) -> str {
     ergane.domain.format_money(amount, currency)
@@ -114,18 +94,77 @@ pub fn project_report(v: ProjectReportView) -> html.Html {
         } else { html.Html.empty() }
         html"<span class=\"chip\">Earnings <strong>$amount</strong>$unrated</span>"
     }
+    let action = "/projects/${v.project_id}"
     html"""
-        <section id="report" class="card col gap-3 min-0">
-        ${range_filter("/projects/${v.project_id}", v.range)}
-        <h2 class="t-xs fw-6 upper fg-2">${ergane.domain.range_label(v.range)}</h2>
-        <p class="row wrap gap-2"><span class="chip">Tracked <strong>${ergane.domain.format_duration(t.raw_ms)}</strong></span><span class="chip">Billable <strong>${ergane.domain.format_duration(t.billable_ms)}</strong></span>$earned</p>
+        <section id="report" class="card glow hero vt-hero col gap-3 min-0">
+        ${range_seg(action, v.range, html.Html.empty())}
+        <h2 class="t-xs fw-6 upper fg-2 tc">${ergane.domain.range_label(v.range)}</h2>
+        <p class="tc"><span class="flow led t-3xl" data-roll="hero">${short_hours(t.raw_ms)}</span></p>
+        <p class="row wrap jc-c gap-2"><span class="chip">Tracked <strong>${ergane.domain.format_duration(t.raw_ms)}</strong></span><span class="chip">Billable <strong>${ergane.domain.format_duration(t.billable_ms)}</strong></span>$earned</p>
         ${task_table(r)}
         <p class="t-sm"><a href="${v.entries_url}">Entries in this range →</a></p>
         </section>
+        ${range_sheet(action, v.range)}
+        """
+}
+
+// --- Range control (Phase 15) -------------------------------------------------------------------
+
+/// The `.seg` range control: Week · Month · Year · All · Custom. Changing it swaps `#report`
+/// (htmx) and pushes the URL; Custom opens `#range-sheet` (`range_sheet`) for the dates. `extra`
+/// goes in the same form (the `/entries` project/client selects). Its Show button is for pages
+/// without JS (app.js removes `[data-nojs]`; a `<noscript>` would make `html` render the whole
+/// template empty). Custom dates need the sheet, so JS.
+pub fn range_seg(action: str, r: ergane.domain.Range, extra: html.Html) -> html.Html {
+    let on = match r.preset {
+        .Week | .LastWeek => "week"
+        .Month | .LastMonth => "month"
+        .Year => "year"
+        .All => "all"
+        .Custom => "custom"
+    }
+    let items: Vec<html.Html> = []
+    for (key, label) in [("week", "Week"), ("month", "Month"), ("year", "Year"), ("all", "All")] {
+        items.push(html"<label><input type=\"radio\" name=\"range\" value=\"$key\" ${html.flag("checked", on == key)}><span>$label</span></label>")
+    }
+    html"""
+        <form method="get" action="$action" class="col gap-2" data-range-filter
+          hx-get="$action" hx-trigger="change" hx-target="#report" hx-select="#report" hx-swap="outerHTML transition:true" hx-push-url="true">
+        <div class="seg" role="radiogroup" aria-label="Range">$items<label><input type="radio" name="range" value="custom" data-sheet="range-sheet" ${html.flag("checked", on == "custom")}><span>Custom</span></label></div>
+        $extra
+        <button type="submit" class="btn" data-nojs>Show</button>
+        </form>
+        """
+}
+
+/// The Custom range sheet (outside `#report`, so a swap never closes it). It sends the other
+/// filters of the page along (`hx-include` of `#report`'s selects).
+pub fn range_sheet(action: str, r: ergane.domain.Range) -> html.Html {
+    let from = match r.first { .Some(d) => ergane.domain.format_date(d), .None => "" }
+    let to = match r.last { .Some(d) => ergane.domain.format_date(d), .None => "" }
+    html"""
+        <dialog class="sheet" id="range-sheet" data-autoclose aria-label="Custom range">
+        <form method="get" action="$action" class="col gap-3" hx-get="$action" hx-include="#report select" hx-target="#report" hx-select="#report" hx-swap="outerHTML transition:true" hx-push-url="true">
+        <h2>Custom range</h2>
+        <input type="hidden" name="range" value="custom">
+        <div class="g-2 gap-3">
+        <label class="field"><span>From</span><input type="date" name="from" value="$from"></label>
+        <label class="field"><span>To</span><input type="date" name="to" value="$to"></label>
+        </div>
+        <button type="submit" class="btn primary">Show</button>
+        </form>
+        </dialog>
         """
 }
 
 // --- Dashboard ----------------------------------------------------------------------------------
+
+/// A neighbouring period of the dashboard's range (hours only, and its tracked-vs-planned).
+pub struct Neighbour {
+    pub range: ergane.domain.Range
+    pub raw_ms: i64
+    pub plan_pct: Option<i64>
+}
 
 pub struct DashboardView {
     pub range: ergane.domain.Range
@@ -133,31 +172,163 @@ pub struct DashboardView {
     pub chart: ergane.domain.Chart
     /// Σ actual / Σ estimate of done tasks with estimates and time in the range.
     pub accuracy: Option<ergane.domain.Accuracy> = Option.None
+    /// The period before and after (`None`: none, or the next one hasn't started).
+    pub prev: Option<Neighbour> = Option.None
+    pub next: Option<Neighbour> = Option.None
+    /// Planned time (day plan estimates) in the range, ms.
+    pub planned_ms: i64 = 0
 }
 
-priv fn accuracy_chip(a: Option<ergane.domain.Accuracy>) -> html.Html {
-    let .Some(x) = a else { return html.Html.empty() }
-    let s = if x.tasks == 1 { "" } else { "s" }
-    html"<span class=\"chip\" title=\"Time tracked on done tasks as a share of their estimates\">Estimates <strong class=\"tnum\">${x.percent}%</strong> <span class=\"fg-2\">${x.tasks} task$s</span></span>"
+/// `week`, `month`, `year` or `period`.
+priv fn period_word(r: ergane.domain.Range) -> str {
+    match r.kind() {
+        .Some(.Week) => "week"
+        .Some(.Month) => "month"
+        .Some(.Year) => "year"
+        _ => "period"
+    }
 }
 
-priv fn currency_cards(d: ergane.domain.Dashboard) -> html.Html {
+/// How the sentence names the period before: `last week` for the current week, else `the week
+/// before`.
+pub fn prev_name(r: ergane.domain.Range) -> str {
+    let w = period_word(r)
+    if r.kind().is_some() && !r.anchored && r.preset != .LastWeek && r.preset != .LastMonth { "last $w" } else { "the $w before" }
+}
+
+/// Hours for LED numbers: `12.5h`.
+priv fn led_hours(ms: i64) -> str {
+    short_hours(ms)
+}
+
+/// A dimmed neighbour number: a link to that period (swaps `#report`), or an empty cell.
+priv fn neighbour_link(action: str, n: Option<Neighbour>, value: str, label: str, cls: str, key: str) -> html.Html {
+    let .Some(x) = n else { return html"<span></span>" }
+    let href = "$action?${ergane.domain.range_query(x.range)}"
+    html"""
+        <a href="$href" class="led dim t-xl o-50 nowrap $cls" data-nb="$key" hx-get="$href" hx-target="#report" hx-select="#report" hx-swap="outerHTML transition:true" hx-push-url="true" aria-label="$label ${ergane.domain.range_label(x.range)}: $value">$value</a>
+        """
+}
+
+/// "You tracked [+12%] more than last week, mostly on [Leather]."
+priv fn hero_sentence(v: DashboardView) -> html.Html {
+    let d = v.dashboard
+    let cur = d.tally.raw_ms
+    if cur <= 0 { return html"<p class=\"t-sm fg-2\">Nothing tracked in this range.</p>" }
+    let mostly = match d.categories.get_view(0) {
+        .Some(g) => html", mostly on <span class=\"chip\">${g.name}</span>"
+        .None => html.Html.empty()
+    }
+    let prev = match v.prev { .Some(p) => p.raw_ms, .None => 0 }
+    let delta = match ergane.domain.delta_pct(cur, prev) {
+        .Some(p) => {
+            let word = if p > 0 { "more than" } else if p < 0 { "less than" } else { "the same as" }
+            html" <span class=\"chip\">${ergane.domain.format_delta(p)}</span> $word ${prev_name(v.range)}"
+        }
+        .None => html" ${ergane.domain.format_duration(cur)}"
+    }
+    html"<p class=\"t-sm fg-2\">You tracked$delta$mostly.</p>"
+}
+
+/// The LED hero: the range's hours, the neighbours dimmed at the sides (tap or swipe to move),
+/// the range under it and a sentence.
+priv fn dashboard_hero(v: DashboardView) -> html.Html {
+    let w = period_word(v.range)
+    let prev_h = match v.prev { .Some(p) => led_hours(p.raw_ms), .None => "" }
+    let next_h = match v.next { .Some(p) => led_hours(p.raw_ms), .None => "" }
+    html"""
+        <section class="card glow hero vt-hero col ai-c gap-3 tc" data-swipe>
+        <h2 class="t-xs fw-6 upper fg-2">${ergane.domain.range_label(v.range)}</h2>
+        <div class="nb w-full">
+        ${neighbour_link("/dashboard", v.prev, prev_h, "Previous $w,", "tr", "prev")}
+        <span class="flow led t-3xl" data-roll="hero">${led_hours(v.dashboard.tally.raw_ms)}</span>
+        ${neighbour_link("/dashboard", v.next, next_h, "Next $w,", "", "next")}
+        </div>
+        ${hero_sentence(v)}
+        </section>
+        """
+}
+
+/// One bento number.
+priv fn stat(label: str, value: str, key: str, sub: html.Html, glow: bool) -> html.Html {
+    let cls = if glow { "card glow stat" } else { "card stat" }
+    html"""
+        <div class="$cls">
+        <span class="fg-2 t-xs upper">$label</span>
+        <strong><span class="flow" data-roll="$key">$value</span></strong>
+        $sub
+        </div>
+        """
+}
+
+/// Earnings per currency, effective rate, billable vs raw, estimate accuracy, entries.
+priv fn bento(v: DashboardView) -> html.Html {
+    let d = v.dashboard
     let cards: Vec<html.Html> = []
+    let rates: Vec<str> = []
     for c in d.currencies {
         let outside = if c.prices_outside > 0 {
             let s = if c.prices_outside == 1 { "" } else { "s" }
             html"<span class=\"fg-2 t-xs\">${c.prices_outside} fixed price$s not in range</span>"
         } else { html.Html.empty() }
-        cards.push(html"""
-            <div class="card glow stat">
-            <span class="fg-2 t-xs upper">${c.currency}</span>
-            <strong>${money(c.earned, c.currency)}</strong>
-            <span class="t-sm tnum">${ergane.domain.format_duration(c.tally.raw_ms)} <span class="fg-2">· billable ${ergane.domain.format_duration(c.tally.billable_ms)}</span></span>
-            $outside
-            </div>
-            """)
+        cards.push(stat("Earned · ${c.currency}", money(c.earned, c.currency), "earn-${c.currency}", outside, true))
+        if ergane.domain.effective_rate(c.earned, c.tally.billable_ms) is .Some(r) {
+            if c.earned > 0 { rates.push("${money(r, c.currency)}/h") }
+        }
     }
-    html"<div class=\"grid md:g-3 gap-3\" data-stagger>$cards</div>"
+    let rate_main = rates.get_cloned(0) ?? "—"
+    let rate_more: Vec<str> = []
+    for r in rates {
+        if r != rate_main { rate_more.push(r.clone()) }
+    }
+    let rate_sub = if rate_more.is_empty() { html"<span class=\"fg-2 t-xs\">per billable hour</span>" } else { html"<span class=\"fg-2 t-xs tnum\">${std.text.join(rate_more, " · ")}</span>" }
+    cards.push(stat("Effective rate", rate_main, "rate", rate_sub, false))
+    cards.push(stat("Billable", ergane.domain.format_duration(d.tally.billable_ms), "billable", html"<span class=\"fg-2 t-xs tnum\">of ${ergane.domain.format_duration(d.tally.raw_ms)} tracked</span>", false))
+    let acc_sub = match v.accuracy {
+        .Some(a) => {
+            let s = if a.tasks == 1 { "" } else { "s" }
+            html"<span class=\"fg-2 t-xs tnum\">${a.percent}% of estimates · ${a.tasks} done task$s</span>"
+        }
+        .None => html"<span class=\"fg-2 t-xs\">no done task with an estimate</span>"
+    }
+    cards.push(stat("Estimates", ergane.domain.accuracy_text(v.accuracy), "accuracy", acc_sub, false))
+    let n = d.tally.entries
+    cards.push(stat("Entries", "$n", "entries", html.Html.empty(), false))
+    html"<div class=\"g-2 md:g-3 gap-3\" data-stagger>$cards</div>"
+}
+
+/// A neighbour's tracked-vs-planned percentage beside the ring.
+priv fn ring_side(n: Option<Neighbour>, cls: str) -> html.Html {
+    match n {
+        .Some(x) => html"<span class=\"led dim t-xl o-50 nowrap $cls\">${pct_text(x.plan_pct)}</span>"
+        .None => html"<span></span>"
+    }
+}
+
+priv fn pct_text(p: Option<i64>) -> str {
+    match p { .Some(x) => "$x%", .None => "—" }
+}
+
+/// Tracked vs planned: a segmented ring with the percentage inside, the neighbours' at the sides.
+priv fn plan_ring(v: DashboardView) -> html.Html {
+    let tracked = v.dashboard.tally.raw_ms
+    let pct = ergane.domain.plan_pct(tracked, v.planned_ms)
+    let total: i64 = 40
+    let lit = match pct { .Some(p) => std.num.min(p, 100) * total / 100, .None => 0 }
+    let caption = if v.planned_ms > 0 {
+        "${ergane.domain.format_duration(tracked)} tracked of ${ergane.domain.format_duration(v.planned_ms)} planned"
+    } else { "Nothing planned in this range." }
+    html"""
+        <section class="card col ai-c gap-3 tc">
+        <h2 class="t-xs fw-6 upper fg-2">Tracked vs planned</h2>
+        <div class="nb w-full">
+        ${ring_side(v.prev, "tr")}
+        <div class="rel">${ring_sized(lit, total, 160)}<span class="abs inset-0 row jc-c"><span class="flow led t-2xl" data-roll="plan">${pct_text(pct)}</span></span></div>
+        ${ring_side(v.next, "")}
+        </div>
+        <p class="t-sm fg-2">$caption</p>
+        </section>
+        """
 }
 
 priv fn group_list(title: str, groups: Vec<ergane.domain.GroupStat>, colored: bool) -> html.Html {
@@ -168,12 +339,11 @@ priv fn group_list(title: str, groups: Vec<ergane.domain.GroupStat>, colored: bo
     let rows: Vec<html.Html> = []
     for g in groups {
         let color: Option<str> = if colored { g.color.clone() } else { .Some("accent") }
-        let dot = if colored { color_swatch(g.color) } else { html.Html.empty() }
+        let dot = if colored { color_swatch(g.color) } else { swatch("none") }
         rows.push(html"""
-            <li class="col gap-1 py-2">
-            <span class="row gap-2"><span class="row gap-2 grow min-0">$dot${g.name}</span><span class="tnum fw-6">${ergane.domain.format_duration(g.tally.raw_ms)}</span></span>
-            ${hbar(g.tally.raw_ms, max, color)}
-            <span class="fg-2 t-xs tnum">${money_list(g.earnings)}</span>
+            <li class="row gap-3 py-2">$dot
+            <span class="col gap-1 grow min-0"><span class="trunc">${g.name}</span>${hbar(g.tally.raw_ms, max, color)}</span>
+            <span class="col ai-e"><span class="tnum fw-6">${ergane.domain.format_duration(g.tally.raw_ms)}</span><span class="fg-2 t-xs tnum">${money_list(g.earnings)}</span></span>
             </li>
             """)
     }
@@ -187,6 +357,10 @@ priv fn group_list(title: str, groups: Vec<ergane.domain.GroupStat>, colored: bo
 
 priv fn project_rows(d: ergane.domain.Dashboard, r: ergane.domain.Range) -> html.Html {
     let q = ergane.domain.range_query(r)
+    let max: i64 = 0
+    for pr in d.projects {
+        if pr.stat.tally.raw_ms > max { max = pr.stat.tally.raw_ms }
+    }
     let rows: Vec<html.Html> = []
     for pr in d.projects {
         let p = pr.stat.project
@@ -197,11 +371,10 @@ priv fn project_rows(d: ergane.domain.Dashboard, r: ergane.domain.Range) -> html
         }
         let rate = if p.billing == "fixed" { html" <span class=\"fg-2\">· ${rate_text(pr)}</span>" } else { html.Html.empty() }
         rows.push(html"""
-            <li class="card col gap-1">
-            <a href="/projects/${p.id}?$q" class="fg"><strong>${p.name}</strong></a>
-            <span class="row wrap gap-3 tnum"><span>${ergane.domain.format_duration(pr.stat.tally.raw_ms)}</span><span>${earned_text(pr)}$rate</span></span>
-            <span class="fg-2 t-xs">${std.text.join(top, " · ")}</span>
-            </li>
+            <li><a href="/projects/${p.id}?$q" class="card row gap-3">${color_swatch(p.category_color)}
+            <span class="col gap-1 grow min-0"><strong class="trunc">${p.name}</strong>${hbar(pr.stat.tally.raw_ms, max, p.category_color)}<span class="fg-2 t-xs trunc">${std.text.join(top, " · ")}</span></span>
+            <span class="col ai-e tnum"><span class="fw-6">${ergane.domain.format_duration(pr.stat.tally.raw_ms)}</span><span class="t-xs fg-2">${earned_text(pr)}$rate</span></span>
+            </a></li>
             """)
     }
     html"""
@@ -212,31 +385,38 @@ priv fn project_rows(d: ergane.domain.Dashboard, r: ergane.domain.Range) -> html
         """
 }
 
-/// `/dashboard`.
+/// `/dashboard`: range control, LED hero with neighbours, bento, tracked-vs-planned ring, hours
+/// chart, breakdowns. Cards stack as they scroll away (`.stack-scroll`, progressive).
 pub fn dashboard_page(v: DashboardView, nav: NavUser) -> html.Html {
     let d = v.dashboard
     let content = if d.tally.entries == 0 {
-        html"<p class=\"card fg-2\">Nothing tracked in this range.</p>"
-    } else {
         html"""
-            <p class="row wrap gap-2"><span class="chip">Tracked <strong>${ergane.domain.format_duration(d.tally.raw_ms)}</strong></span><span class="chip">${d.tally.entries} entries</span>${accuracy_chip(v.accuracy)}</p>
-            ${currency_cards(d)}
-            <section class="card min-0"><h2 class="mb-2">Hours</h2>${hours_chart(v.chart)}</section>
-            <div class="grid md:g-2 gap-3 ai-s">
-            ${group_list("By category", d.categories, true)}
-            ${group_list("By client", d.clients, false)}
-            ${project_rows(d, v.range)}
+            <div class="col gap-4 stack-scroll">
+            ${plan_ring(v)}
             </div>
             """
+    } else {
+        html"""
+            ${bento(v)}
+            <div class="col gap-4 stack-scroll">
+            ${plan_ring(v)}
+            <section class="card min-0"><h2 class="mb-2">Hours</h2>${hours_chart(v.chart)}</section>
+            ${group_list("By category", d.categories, true)}
+            ${group_list("By client", d.clients, false)}
+            </div>
+            ${project_rows(d, v.range)}
+            """
     }
+    let q = ergane.domain.range_query(v.range)
     let body = html"""
         <main>
-        ${topbar("Dashboard", html.Html.empty())}
+        ${topbar("Dashboard", html"<a class=\"btn\" href=\"/entries?$q\">${icon("clock")}Entries</a>")}
         <div id="report" class="col gap-4">
-        ${range_filter("/dashboard", v.range)}
-        <h2 class="t-xs fw-6 upper fg-2">${ergane.domain.range_label(v.range)}</h2>
+        ${range_seg("/dashboard", v.range, html.Html.empty())}
+        ${dashboard_hero(v)}
         $content
         </div>
+        ${range_sheet("/dashboard", v.range)}
         </main>
         """
     page("Dashboard", body, .Some(nav.clone()))

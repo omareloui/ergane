@@ -75,7 +75,7 @@ test "preview: write every page to target/preview" {
         advance_min(25)
         let paths: Vec<str> = [
             "/today", "/dashboard?range=last_month", "/projects", "/projects/new", "/projects/$website",
-            "/projects/$wallet?range=last_month", "/projects/$website/entries", "/entries/new", "/clients",
+            "/projects/$wallet?range=last_month", "/projects/$website/entries", "/entries/new", "/entries", "/clients",
             "/categories", "/settings", "/settings/account",
         ]
         for path in paths {

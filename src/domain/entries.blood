@@ -489,6 +489,25 @@ pub fn format_date(d: std.time.Date) -> str {
     std.time.format_date(d)
 }
 
+/// A day group's heading: `Today · Fri 1 Jan`, `Yesterday · Thu 31 Dec`, `3 days ago · Tue 29
+/// Dec` (up to 6 days), then the date alone; the year is added when it isn't `today`'s.
+pub fn day_heading(d: std.time.Date, today: std.time.Date) -> str {
+    let out: str = std.time.weekday_short(std.time.weekday(d))
+    out.push(" ")
+    std.text.push_i64(mut out, d.day.to_i64())
+    out.push(" ")
+    out.push(std.time.month_short(d.month))
+    if d.year != today.year {
+        out.push(" ")
+        std.text.push_i64(mut out, d.year.to_i64())
+    }
+    let ago = std.time.days_from_civil(today) - std.time.days_from_civil(d)
+    if ago == 0 { return "Today · $out" }
+    if ago == 1 { return "Yesterday · $out" }
+    if ago >= 2 && ago <= 6 { return "$ago days ago · $out" }
+    out
+}
+
 /// A date for headings: `Mon 5 Jan 2026`.
 pub fn format_day(d: std.time.Date) -> str {
     let out: str = std.time.weekday_short(std.time.weekday(d))

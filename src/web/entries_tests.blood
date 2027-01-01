@@ -1,0 +1,205 @@
+namespace ergane.web
+
+// Route tests for `/entries` (day groups, filters, paging by whole days) and the sheet forms
+// (an htmx GET of a form route answers the form alone). Helpers: app_tests, domain_tests,
+// tracking_tests (`to_day0`, `website`), reports_tests (`manual`, `one_task_project`).
+
+/// `HH:MM` for `min` minutes after midnight.
+priv fn hm(min: i64) -> str {
+    let out: str = ""
+    let h = min / 60
+    let m = min % 60
+    if h < 10 { out.push("0") }
+    std.text.push_i64(mut out, h)
+    out.push(":")
+    if m < 10 { out.push("0") }
+    std.text.push_i64(mut out, m)
+    out
+}
+
+/// `n` 10-minute entries on `date` from 00:00, 15 minutes apart. Each write waits a second so
+/// the per-user write limiter never trips.
+priv fn many(s: str, csrf: str, task: str, date: str, first: i64, n: i64) needs { http.App, std.sys.Clock.TestControl } {
+    for i in 0..n {
+        let start = (first + i) * 15
+        manual(s, csrf, task, date, hm(start), hm(start + 10))
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+    }
+}
+
+priv fn rows_in(page: str) -> u64 {
+    page.split("id=\"entry-").len() - 1
+}
+
+test "entries: grouped by day with totals, filters by project and client" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let acme = new_client(s, csrf, "Acme")?
+        let leather = new_category(s, csrf, "Leather", "amber")?
+        let (website, design, _) = website(s, csrf)?
+        let (shop, listing) = one_task_project(s, csrf, "name=Shop&client_id=$acme&category_id=$leather&billing=hourly&currency=EUR&hourly_rate=40&fixed_price=&rounding_min=0&notes=", "Listing")?
+        manual(s, csrf, design, "2026-03-30", "07:00", "08:30")
+        manual(s, csrf, listing, "2026-03-30", "08:30", "09:00")
+        manual(s, csrf, design, "2026-03-29", "08:00", "09:00")
+        manual(s, csrf, listing, "2026-03-20", "08:00", "08:45")
+
+        let all = body_text(get_as("/entries", s))
+        assert all.contains("<h1 class=\"vt-title\">Entries</h1>")
+        assert all.contains("value=\"all\" checked")
+        assert all.contains("Today · Mon 30 Mar</span><span class=\"tnum fw-6 fg\">2h 00m</span>")
+        assert all.contains("Yesterday · Sun 29 Mar</span><span class=\"tnum fw-6 fg\">1h 00m</span>")
+        assert all.contains("Fri 20 Mar</span><span class=\"tnum fw-6 fg\">45m</span>")
+        assert all.contains("data-day=\"2026-03-30\"") && rows_in(all) == 4
+        // Row: task, project link, category chip, times, money, play, the overflow menu.
+        assert all.contains("<strong>Listing</strong> <a class=\"accent t-sm\" href=\"/projects/$shop\">Shop</a>")
+        assert all.contains("<span class=\"chip\"><span class=\"size-3 pill shrink-0 c-amber\" aria-hidden=\"true\"></span>Leather</span>")
+        assert all.contains("07:00–08:30") && all.contains("37.50 USD") && all.contains("20.00 EUR")
+        assert all.contains("hx-post=\"/tasks/$listing/start\"") && all.contains("aria-label=\"More actions\"")
+        assert !all.contains("Load more")
+
+        let by_project = body_text(get_as("/entries?project=$website", s))
+        assert rows_in(by_project) == 2
+        assert !by_project.contains("<strong>Listing</strong>")
+        assert by_project.contains("<option value=\"$website\" selected>")
+        let by_client = body_text(get_as("/entries?client=$acme", s))
+        assert rows_in(by_client) == 2 && !by_client.contains("<strong>Design</strong>")
+        let ranged = body_text(get_as("/entries?range=week", s))
+        assert rows_in(ranged) == 2
+        let custom = body_text(get_as("/entries?range=custom&from=2026-03-20&to=2026-03-20", s))
+        assert rows_in(custom) == 1 && custom.contains("20 Mar 2026")
+        // Junk filters are ignored, not errors.
+        assert rows_in(body_text(get_as("/entries?project=../x&client=zz&before=2026-99-01", s))) == 4
+        // Reachable from the dashboard and the rail.
+        let d = body_text(get_as("/dashboard", s))
+        assert d.contains("href=\"/entries?range=month\"") && d.contains("href=\"/entries\" title=\"Entries\"")
+        // The project's entries page groups by day too.
+        let pe = body_text(get_as("/projects/$website/entries", s))
+        assert pe.contains("Today · Mon 30 Mar") && rows_in(pe) == 2
+    }
+}
+
+test "entries: pages stop at a day boundary and never split a day" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, _) = website(s, csrf)?
+        many(s, csrf, design, "2026-03-29", 0, 58)
+        many(s, csrf, design, "2026-03-28", 0, 5)
+        many(s, csrf, design, "2026-03-27", 0, 2)
+
+        // 61 rows fetched: the 61st is on the 28th, so the page is the 29th alone.
+        let first = body_text(get_as("/entries", s))
+        assert rows_in(first) == 58 && !first.contains("data-day=\"2026-03-28\"")
+        assert first.contains("href=\"/entries?range=all&amp;project=&amp;client=&amp;before=2026-03-29\"")
+        // htmx "Load more": just the next groups, no page around them, no further button.
+        let more = http.call(.Get, "/entries?range=all&project=&client=&before=2026-03-29", "Cookie: $SESSION_COOKIE=$s\r\nHX-Request: true")
+        let next = body_text(more)
+        assert more.status == 200 && !next.contains("<!DOCTYPE") && !next.contains("<main>")
+        assert rows_in(next) == 7 && next.contains("data-day=\"2026-03-28\"") && next.contains("data-day=\"2026-03-27\"")
+        assert !next.contains("Load more")
+        // Without JS the same link is a full page.
+        assert body_text(get_as("/entries?range=all&project=&client=&before=2026-03-29", s)).contains("<!DOCTYPE")
+
+        // A day with more than a page comes whole.
+        many(s, csrf, design, "2026-03-29", 58, 3)
+        let big = body_text(get_as("/entries", s))
+        assert rows_in(big) == 61 && big.contains("before=2026-03-29\"")
+        assert rows_in(body_text(get_as("/entries?before=2026-03-29", s))) == 7
+        // An empty range says so.
+        assert body_text(get_as("/entries?range=custom&from=2025-01-01&to=2025-01-02", s)).contains("No entries in this range.")
+    }
+}
+
+test "cross-tenant: /entries lists only the caller's entries" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let a = sign_in("sub-a", "a@x.com")?
+        let csrf_a = csrf_of(a)?
+        let (pa, design, _) = website(a, csrf_a)?
+        manual(a, csrf_a, design, "2026-03-30", "07:00", "08:00")
+        let b = sign_in("sub-b", "b@x.com")?
+        let csrf_b = csrf_of(b)?
+        let (_, solo) = one_task_project(b, csrf_b, "name=Mine&client_id=&category_id=&billing=hourly&currency=GBP&hourly_rate=10&fixed_price=&rounding_min=0&notes=", "Solo")?
+        manual(b, csrf_b, solo, "2026-03-30", "07:00", "08:00")
+
+        let mine = body_text(get_as("/entries", b))
+        assert rows_in(mine) == 1 && mine.contains("Solo") && !mine.contains("Design") && !mine.contains("Website")
+        // A's project id as a filter finds nothing in B's file.
+        let probe = get_as("/entries?project=$pa", b)
+        assert probe.status == 200 && body_text(probe).contains("No entries in this range.")
+        assert rows_in(body_text(get_as("/entries", a))) == 1
+    }
+}
+
+test "sheet forms: htmx gets the form alone, a plain GET the page" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let acme = new_client(s, csrf, "Acme")?
+        let cat = new_category(s, csrf, "Leather", "amber")?
+        let (p, design, _) = website(s, csrf)?
+        manual(s, csrf, design, "2026-03-30", "07:00", "08:00")
+        let entry = entry_ids(body_text(get_as("/entries", s))).get_cloned(0) ?? fail std.NotFound {}
+        let forms: Vec<(str, str)> = [
+            ("/projects/new", "New project"),
+            ("/projects/$p/edit", "Edit project"),
+            ("/tasks/$design/edit", "Edit task"),
+            ("/entries/new", "Add entry"),
+            ("/entries/$entry/edit", "Edit entry"),
+            ("/clients/$acme/edit", "Edit client"),
+            ("/categories/$cat/edit", "Edit category"),
+        ]
+        for (path, title) in forms {
+            let hx = http.call(.Get, path, "Cookie: $SESSION_COOKIE=$s\r\nHX-Request: true")
+            let frag = body_text(hx)
+            assert hx.status == 200
+            assert frag.contains("<h2 class=\"mb-3\">$title</h2>") && frag.contains("<form method=\"post\"")
+            assert !frag.contains("<!DOCTYPE") && !frag.contains("class=\"topbar\"") && !frag.contains("id=\"form-sheet\"")
+            let full = body_text(get_as(path, s))
+            assert full.contains("<!DOCTYPE") && full.contains("<h1 class=\"vt-title\">$title</h1>")
+        }
+        // The lists open them in the sheet (every signed-in page carries it once).
+        let list = body_text(get_as("/projects", s))
+        assert list.contains("hx-get=\"/projects/new\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\"")
+        assert list.split("id=\"form-sheet\"").len() == 2
+        assert body_text(get_as("/projects/$p", s)).contains("hx-get=\"/tasks/$design/edit\" hx-target=\"#sheet-body\"")
+        // A sheet form still posts as a plain form.
+        assert post_as("/clients/$acme/edit", s, csrf, "name=Acme%20Ltd&notes=").status == 303
+
+        // Another user's ids are 404 as fragments too.
+        let b = sign_in("sub-b", "b@x.com")?
+        for path in ["/projects/$p/edit", "/tasks/$design/edit", "/entries/$entry/edit", "/clients/$acme/edit", "/categories/$cat/edit"] {
+            assert http.call(.Get, path, "Cookie: $SESSION_COOKIE=$b\r\nHX-Request: true").status == 404
+        }
+    }
+}
+
+test "projects: cards show this month, fixed-price progress and estimates on tasks" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (wallet, stitch) = one_task_project(s, csrf, "name=Wallet&client_id=&category_id=&billing=fixed&currency=EUR&hourly_rate=&fixed_price=300&rounding_min=0&notes=", "Stitch")?
+        // New tasks take an estimate chip.
+        assert post_as("/projects/$wallet/tasks", s, csrf, "title=Cut&rate_override=&estimate_min=90").status == 303
+        assert post_as("/tasks/$stitch/edit", s, csrf, "title=Stitch&notes=&rate_override=&estimate_min=60&estimate_custom=").status == 303
+        manual(s, csrf, stitch, "2026-03-02", "09:00", "10:30")
+        manual(s, csrf, stitch, "2026-02-02", "09:00", "09:30")
+
+        let list = body_text(get_as("/projects", s))
+        assert list.contains("<span class=\"tnum fw-6\">1h 30m</span>")
+        assert list.contains("2h 00m of 2h 30m estimated")
+        let page = body_text(get_as("/projects/$wallet", s))
+        assert page.contains("2h 00m of 1h 00m") && page.contains("0m of 1h 30m")
+        assert page.contains("name=\"estimate_min\" value=\"90\"")
+    }
+}

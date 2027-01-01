@@ -29,21 +29,6 @@ document.addEventListener("click", (ev) => {
   select.value = tz;
 });
 
-// Report filters: editing a date switches the range to Custom. Capture phase, so the select is
-// set before htmx (listening on the form) reads the values.
-document.addEventListener(
-  "change",
-  (ev) => {
-    const input = ev.target;
-    if (!(input instanceof HTMLInputElement) || input.type !== "date") return;
-    const form = input.closest("form[data-range-filter]");
-    if (!form) return;
-    const select = form.querySelector("select[name=range]");
-    if (select) select.value = "custom";
-  },
-  true,
-);
-
 // Service worker (offline shell + push). Root scope via /sw.js. Registered from signed-in pages
 // and /offline. A new version (every deploy) waits; the page offers to reload into it.
 function offerUpdate(worker) {
@@ -182,6 +167,8 @@ function chime() {
 function motion(scope) {
   if (!scope || !scope.querySelectorAll) return;
   const all = (sel) => (scope.matches && scope.matches(sel) ? [scope] : []).concat(Array.from(scope.querySelectorAll(sel)));
+  // Fallback controls for pages without JS (a range's Show button).
+  for (const el of all("[data-nojs]")) el.remove();
   for (const list of all("[data-stagger]")) {
     Array.from(list.children).forEach((c, i) => c.style.setProperty("--i", String(Math.min(Number(c.dataset.i) || i, 10))));
   }
@@ -221,6 +208,75 @@ document.addEventListener("htmx:beforeSwap", (ev) => {
   openBlocks.clear();
   for (const d of ev.detail.target.querySelectorAll("details[data-open-key][open]")) openBlocks.add(d.dataset.openKey);
 });
+
+// Reports (Phase 15): when #report is swapped (range control, a neighbour period), every
+// [data-roll] number rolls from its old value to the new one.
+const rollFrom = new Map();
+document.addEventListener("htmx:beforeSwap", (ev) => {
+  const t = ev.detail.target;
+  if (!t || t.id !== "report") return;
+  rollFrom.clear();
+  for (const el of t.querySelectorAll("[data-roll]")) rollFrom.set(el.dataset.roll, (el.textContent || "").trim());
+});
+document.addEventListener("htmx:afterSettle", () => {
+  if (!rollFrom.size || !window.erganeFlow) return;
+  for (const el of document.querySelectorAll("#report [data-roll]")) {
+    const old = rollFrom.get(el.dataset.roll);
+    if (old !== undefined && old !== (el.textContent || "").trim()) window.erganeFlow.rollFrom(el, old);
+  }
+  rollFrom.clear();
+});
+// Dashboard hero: a horizontal swipe moves to the previous/next period (the dimmed numbers).
+(() => {
+  let x0 = null;
+  let y0 = 0;
+  document.addEventListener("touchstart", (ev) => {
+    const t = ev.touches[0];
+    x0 = ev.target.closest && ev.target.closest("[data-swipe]") && t ? t.clientX : null;
+    y0 = t ? t.clientY : 0;
+  }, { passive: true });
+  document.addEventListener("touchend", (ev) => {
+    const t = ev.changedTouches[0];
+    if (x0 === null || !t) return;
+    const dx = t.clientX - x0;
+    const hero = ev.target.closest && ev.target.closest("[data-swipe]");
+    x0 = null;
+    if (!hero || Math.abs(dx) < 50 || Math.abs(t.clientY - y0) > Math.abs(dx)) return;
+    const link = hero.querySelector(dx > 0 ? "[data-nb=prev]" : "[data-nb=next]");
+    if (link) link.click();
+  });
+})();
+// Entry day groups: collapsed days are remembered on this device.
+const DAYS_CLOSED = "ergane.days.closed";
+function closedDays() {
+  try {
+    const v = JSON.parse(localStorage.getItem(DAYS_CLOSED) || "[]");
+    return Array.isArray(v) ? v : [];
+  } catch (_) {
+    return [];
+  }
+}
+document.addEventListener(
+  "toggle",
+  (ev) => {
+    const d = ev.target;
+    if (!(d instanceof HTMLDetailsElement) || !d.dataset.day) return;
+    const keep = closedDays().filter((k) => k !== d.dataset.day);
+    if (!d.open) keep.unshift(d.dataset.day);
+    try {
+      localStorage.setItem(DAYS_CLOSED, JSON.stringify(keep.slice(0, 200)));
+    } catch (_) {}
+  },
+  true,
+);
+function restoreDays(scope) {
+  if (!scope || !scope.querySelectorAll) return;
+  const closed = new Set(closedDays());
+  if (!closed.size) return;
+  for (const d of scope.querySelectorAll("details[data-day]")) if (closed.has(d.dataset.day)) d.open = false;
+}
+document.addEventListener("DOMContentLoaded", () => restoreDays(document.body));
+document.addEventListener("htmx:load", (ev) => restoreDays(ev.target.parentNode || ev.target));
 
 // Sheets (<dialog class="sheet">): [data-sheet="id"] opens one (it may be a link: without JS it
 // navigates instead). Native modal dialogs trap focus and close on Escape; a tap on the backdrop

@@ -495,6 +495,7 @@ priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>, push: 
 /// Which shell item a page belongs to (`aria-current` in the tab bar and rail).
 priv fn nav_section(id: u32) -> str {
     if is_today_route(id) || (id >= ROUTE_ENTRY_NEW && id <= ROUTE_ENTRY_UPDATE) || is_plan_route(id) { return "today" }
+    if is_entries_route(id) { return "entries" }
     if is_report_route(id) { return "dashboard" }
     if id >= ROUTE_CLIENTS && id <= ROUTE_CLIENT_UNARCHIVE { return "clients" }
     if id >= ROUTE_CATEGORIES && id <= ROUTE_CATEGORY_UNARCHIVE { return "categories" }

@@ -5,19 +5,31 @@ namespace ergane.web
 // come from `?range=` (+ `from`/`to` for custom) in the user's zone and week start.
 
 const ROUTE_DASHBOARD: u32 = 90
+const ROUTE_ENTRIES: u32 = 91
+
+/// Entries per `/entries` page before it stops at a day boundary; one day is never split.
+const ENTRIES_PAGE_ROWS: i64 = 60
+/// Most entries one day group shows.
+const ENTRIES_DAY_MAX: i64 = 2000
 
 pub fn report_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/dashboard", ROUTE_DASHBOARD)?
+    b.add(.Get, "/entries", ROUTE_ENTRIES)?
 }
 
 pub fn is_report_route(id: u32) -> bool {
-    id == ROUTE_DASHBOARD
+    id == ROUTE_DASHBOARD || id == ROUTE_ENTRIES
+}
+
+pub fn is_entries_route(id: u32) -> bool {
+    id == ROUTE_ENTRIES
 }
 
 /// Answers a report route inside the tenant scope.
 pub fn report_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     match req.route_id {
         ROUTE_DASHBOARD => dashboard_show(req, nav, now)?
+        ROUTE_ENTRIES => entries_show(req, nav, now)?
         _ => not_found()
     }
 }
@@ -28,7 +40,8 @@ pub fn request_range(req: http.Request, ut: UserTime, fallback: ergane.domain.Pr
     let range = http.Form.get_cloned(q, "range") ?? ""
     let from = http.Form.get_cloned(q, "from") ?? ""
     let to = http.Form.get_cloned(q, "to") ?? ""
-    ergane.domain.read_range(ut.tz, ut.week_start, range, from, to, fallback, now)
+    let at = http.Form.get_cloned(q, "at") ?? ""
+    ergane.domain.read_range(ut.tz, ut.week_start, range, from, to, at, fallback, now)
 }
 
 priv fn is_all_time(r: ergane.domain.Range) -> bool {
@@ -58,6 +71,12 @@ priv fn fixed_lifetime(
 priv fn dashboard_show(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let ut = user_time()?
     let range = request_range(req, ut, .Month, now)
+    page_response(200, ergane.views.dashboard_page(dashboard_view(ut, range, now)?, nav))
+}
+
+/// The dashboard's numbers for `range`: reports, chart, estimate accuracy, the neighbouring
+/// periods' hours and tracked-vs-planned.
+pub fn dashboard_view(ut: UserTime, range: ergane.domain.Range, now: i64) -> ergane.views.DashboardView needs { sql.Db } fails { sql.Error } {
     let projects = ergane.store.tenant.report_projects()?
     let entries = ergane.store.tenant.report_entries(range.from_ms, range.to_ms)?
     let stats = ergane.domain.aggregate(projects, entries, now)
@@ -66,7 +85,104 @@ priv fn dashboard_show(req: http.Request, nav: ergane.views.NavUser, now: i64) -
     let chart = ergane.domain.chart(ut.tz, ut.week_start, range, projects, entries, now)
     let done: Vec<(str, i64)> = [(t.id.clone(), t.estimate_min) for t in ergane.store.tenant.done_estimated_tasks()?]
     let accuracy = ergane.domain.range_accuracy(done, entries, now)
-    page_response(200, ergane.views.dashboard_page(ergane.views.DashboardView { range, dashboard: d, chart, accuracy }, nav))
+    ergane.views.DashboardView {
+        range,
+        dashboard: d,
+        chart,
+        accuracy,
+        prev: neighbour(ut, range, -1, now)?,
+        next: neighbour(ut, range, 1, now)?,
+        planned_ms: planned_in(range)?,
+    }
+}
+
+/// Planned time (day plan estimates) on the days of `r`.
+priv fn planned_in(r: ergane.domain.Range) -> i64 needs { sql.Db } fails { sql.Error } {
+    let first = match r.first { .Some(d) => ergane.domain.format_date(d), .None => "0000-01-01" }
+    let last = match r.last { .Some(d) => ergane.domain.format_date(d), .None => "9999-12-31" }
+    ergane.domain.planned_ms(ergane.store.tenant.planned_estimates(first, last)?)
+}
+
+/// The period `n` steps from `r` with its hours and tracked-vs-planned; `None` for all time, and
+/// for a period that hasn't started yet.
+priv fn neighbour(ut: UserTime, r: ergane.domain.Range, n: i64, now: i64) -> Option<ergane.views.Neighbour> needs { sql.Db } fails { sql.Error } {
+    let .Some(shifted) = r.shift(ut.tz, ut.week_start, n) else { return .None }
+    if shifted.from_ms > now { return .None }
+    // The current week/month/year needs no `at=` in its link.
+    let cur = ergane.domain.period_on(ut.tz, ut.week_start, shifted.preset, ergane.domain.local_date(ut.tz, now))
+    let x = if shifted.kind().is_some() && cur.first == shifted.first { cur } else { shifted }
+    let raw = ergane.domain.entries_raw_ms(ergane.store.tenant.report_entries(x.from_ms, x.to_ms)?, now)
+    .Some(ergane.views.Neighbour { range: x, raw_ms: raw, plan_pct: ergane.domain.plan_pct(raw, planned_in(x)?) })
+}
+
+// --- Entries ----------------------------------------------------------------------------------
+
+/// A valid id from the query string, `""` when missing or not an id.
+priv fn query_id_or_blank(req: http.Request, name: str) -> str {
+    let v = http.Form.get_cloned(query_pairs(req), name) ?? return ""
+    if ergane.store.valid_id(v) { v } else { "" }
+}
+
+/// `GET /entries?range=&project=&client=&before=`: every entry in the range (all time by
+/// default), grouped by day, newest first, a page of whole days at a time. `before=YYYY-MM-DD`
+/// starts at the day before that date; htmx asks for it from the "Load more" button and gets
+/// just the next groups and button back.
+priv fn entries_show(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let ut = user_time()?
+    let range = request_range(req, ut, .All, now)
+    let project = query_id_or_blank(req, "project")
+    let client = query_id_or_blank(req, "client")
+    let before_raw = http.Form.get_cloned(query_pairs(req), "before") ?? ""
+    let before = ergane.domain.parse_date_input(before_raw)
+    let to = match before {
+        .Some(d) => std.num.min(range.to_ms, ergane.domain.day_start_ms(ut.tz, d))
+        .None => range.to_ms
+    }
+    let (rows, next_before) = entries_page(ut, range.from_ms, to, project, client)?
+    let base = "/entries?${ergane.domain.range_query(range)}&project=$project&client=$client"
+    let more: Option<str> = match next_before {
+        .Some(d) => .Some("$base&before=${ergane.domain.format_date(d)}")
+        .None => .None
+    }
+    let groups = day_groups(rows, ut.tz, now)
+    if before.is_some() && is_htmx(req) {
+        return page_response(200, ergane.views.entry_days(groups, more, nav.csrf, true))
+    }
+    let projects: Vec<(str, str, bool)> = [("", "All projects", project.is_empty())]
+    for p in ergane.store.tenant.list_projects(false)? {
+        projects.push((p.id.clone(), p.name.clone(), p.id == project))
+    }
+    let clients: Vec<(str, str, bool)> = [("", "All clients", client.is_empty())]
+    for c in ergane.store.tenant.list_clients(false)? {
+        clients.push((c.id.clone(), c.name.clone(), c.id == client))
+    }
+    let view = ergane.views.EntriesView { range, projects, clients, groups, more }
+    page_response(200, ergane.views.entries_page(view, nav))
+}
+
+/// Up to `ENTRIES_PAGE_ROWS` entries in `[from, to)`, cut at a day boundary (a day with more
+/// comes whole), and the `before=` day of the next page (`None` when this is the last).
+priv fn entries_page(ut: UserTime, from: i64, to: i64, project: str, client: str) -> (Vec<ergane.store.tenant.EntryRow>, Option<std.time.Date>) needs { sql.Db } fails { sql.Error } {
+    let rows = ergane.store.tenant.filtered_entries(from, to, project, client, ENTRIES_PAGE_ROWS + 1)?
+    if rows.len().to_i64() <= ENTRIES_PAGE_ROWS { return (rows, .None) }
+    let .Some(first) = rows.get_view(0) else { return (rows, .None) }
+    let .Some(extra) = rows.get_view(ENTRIES_PAGE_ROWS.to_u64()) else { return (rows, .None) }
+    let first_day = ergane.domain.local_date(ut.tz, first.started_at)
+    let cut = ergane.domain.local_date(ut.tz, extra.started_at)
+    if cut == first_day {
+        // One day holds more than a page: show all of it.
+        let lo = std.num.max(from, ergane.domain.day_start_ms(ut.tz, cut))
+        let hi = std.num.min(to, ergane.domain.day_start_ms(ut.tz, ergane.domain.add_days(cut, 1)))
+        let day = ergane.store.tenant.filtered_entries(lo, hi, project, client, ENTRIES_DAY_MAX)?
+        let more: Option<std.time.Date> = if lo > from { .Some(cut) } else { .None }
+        return (day, more)
+    }
+    let kept: Vec<ergane.store.tenant.EntryRow> = []
+    for r in rows {
+        if ergane.domain.local_date(ut.tz, r.started_at) == cut { break }
+        kept.push(r.clone())
+    }
+    (kept, .Some(ergane.domain.add_days(cut, 1)))
 }
 
 /// A project's report block for `range`.

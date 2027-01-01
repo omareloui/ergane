@@ -85,24 +85,24 @@ test "DST weeks are an hour short or long, starting at local midnight" {
 test "reading the filter: presets, custom dates, junk" {
     let utc = time.TimeZone.utc()
     let now = utc_at("2026-03-30", 12)
-    assert read_range(utc, 1, "last_month", "", "", .Month, now).preset == .LastMonth
+    assert read_range(utc, 1, "last_month", "", "", "", .Month, now).preset == .LastMonth
     // Unknown or missing preset: the fallback.
-    assert read_range(utc, 1, "fortnight", "", "", .Month, now).preset == .Month
-    assert read_range(utc, 1, "", "", "", .All, now).preset == .All
+    assert read_range(utc, 1, "fortnight", "", "", "", .Month, now).preset == .Month
+    assert read_range(utc, 1, "", "", "", "", .All, now).preset == .All
     // Dates alone are a custom range; inclusive of the last day.
-    let c = read_range(utc, 1, "", "2026-03-01", "2026-03-15", .Month, now)
+    let c = read_range(utc, 1, "", "2026-03-01", "2026-03-15", "", .Month, now)
     assert c.preset == .Custom && days_of(c) == ("2026-03-01", "2026-03-15")
     assert c.to_ms == utc_at("2026-03-16", 0)
     // Reversed dates are swapped; one side may be open.
-    assert days_of(read_range(utc, 1, "custom", "2026-03-15", "2026-03-01", .Month, now)) == ("2026-03-01", "2026-03-15")
-    let open = read_range(utc, 1, "custom", "2026-03-01", "", .Month, now)
+    assert days_of(read_range(utc, 1, "custom", "2026-03-15", "2026-03-01", "", .Month, now)) == ("2026-03-01", "2026-03-15")
+    let open = read_range(utc, 1, "custom", "2026-03-01", "", "", .Month, now)
     assert open.to_ms == END_OF_TIME_MS && range_label(open) == "Since 1 Mar 2026"
     // `custom` without dates: the fallback. Dates with another preset are ignored.
-    assert read_range(utc, 1, "custom", "", "", .Week, now).preset == .Week
-    assert read_range(utc, 1, "week", "2020-01-01", "2020-01-02", .Month, now).preset == .Week
+    assert read_range(utc, 1, "custom", "", "", "", .Week, now).preset == .Week
+    assert read_range(utc, 1, "week", "2020-01-01", "2020-01-02", "", .Month, now).preset == .Week
     // Bad dates are no dates.
-    assert read_range(utc, 1, "custom", "2026-13-01", "nope", .Year, now).preset == .Year
-    assert read_range(utc, 1, "custom", "1999-12-31", "", .Year, now).preset == .Year
+    assert read_range(utc, 1, "custom", "2026-13-01", "nope", "", .Year, now).preset == .Year
+    assert read_range(utc, 1, "custom", "1999-12-31", "", "", .Year, now).preset == .Year
 }
 
 test "labels, query strings and coverage" {
@@ -112,14 +112,14 @@ test "labels, query strings and coverage" {
     assert range_label(w) == "30 Mar 2026 – 5 Apr 2026"
     assert range_query(w) == "range=week"
     assert range_label(all_time()) == "All time"
-    let c = read_range(utc, 1, "custom", "2026-03-02", "2026-03-02", .Month, now)
+    let c = read_range(utc, 1, "custom", "2026-03-02", "2026-03-02", "", .Month, now)
     assert range_label(c) == "2 Mar 2026"
     assert range_query(c) == "range=custom&from=2026-03-02&to=2026-03-02"
     assert w.covers(w.from_ms, w.to_ms - 1)
     assert !w.covers(w.from_ms - 1, w.from_ms)
     assert !w.covers(w.from_ms, w.to_ms)
     assert all_time().covers(0, utc_at("2100-01-01", 0))
-    for p in presets() {
+    for p in [Preset.Week, .LastWeek, .Month, .LastMonth, .Year, .All, .Custom] {
         assert parse_preset(preset_key(p)) == .Some(p)
     }
 }
@@ -153,4 +153,71 @@ test "plan day parsing never traps and stays in the window" {
             .None => true
         }
     }
+}
+
+priv fn shift(r: Range, n: i64) -> (str, str) {
+    days_of(r.shift(time.TimeZone.utc(), 1, n) ?? all_time())
+}
+
+test "neighbour periods: weeks by week start, months, years, custom lengths, all time" {
+    let utc = time.TimeZone.utc()
+    // Monday 2026-03-30, noon.
+    let now = utc_at("2026-03-30", 12)
+    let mon = preset_range(utc, 1, .Week, now)
+    assert shift(mon, -1) == ("2026-03-23", "2026-03-29")
+    assert shift(mon, 1) == ("2026-04-06", "2026-04-12")
+    assert (mon.shift(utc, 1, -1) ?? all_time()).anchored
+    // Sunday and Saturday week starts keep their own alignment.
+    let sun = preset_range(utc, 0, .Week, now)
+    assert days_of(sun.shift(utc, 0, -1) ?? all_time()) == ("2026-03-22", "2026-03-28")
+    let sat = preset_range(utc, 6, .Week, now)
+    assert days_of(sat.shift(utc, 6, 1) ?? all_time()) == ("2026-04-04", "2026-04-10")
+    // Last week/month move as their kind and come back as plain week/month.
+    let lw = preset_range(utc, 1, .LastWeek, now).shift(utc, 1, -1) ?? all_time()
+    assert days_of(lw) == ("2026-03-16", "2026-03-22") && lw.preset == .Week
+    assert shift(preset_range(utc, 1, .Month, now), -1) == ("2026-02-01", "2026-02-28")
+    assert shift(preset_range(utc, 1, .Month, now), 1) == ("2026-04-01", "2026-04-30")
+    assert shift(preset_range(utc, 1, .LastMonth, now), -1) == ("2026-01-01", "2026-01-31")
+    assert shift(preset_range(utc, 1, .Year, now), -1) == ("2025-01-01", "2025-12-31")
+    // A custom range moves by its own length.
+    let c = read_range(utc, 1, "custom", "2026-03-10", "2026-03-19", "", .Month, now)
+    assert shift(c, -1) == ("2026-02-28", "2026-03-09") && shift(c, 1) == ("2026-03-20", "2026-03-29")
+    // All time and open custom ranges have no neighbours.
+    assert preset_range(utc, 1, .All, now).shift(utc, 1, -1).is_none()
+    assert read_range(utc, 1, "custom", "2026-03-10", "", "", .Month, now).shift(utc, 1, 1).is_none()
+}
+
+test "neighbour periods follow the zone and DST" {
+    provide { std.sys.Host } {
+        let cairo = time.load_system("Africa/Cairo")?
+        let now = utc_at("2026-03-31", 22) + 30 * 60_000
+        // Saturday weeks in Cairo: 28 Mar – 3 Apr; the one before starts at Cairo midnight.
+        let prev = preset_range(cairo, 6, .Week, now).shift(cairo, 6, -1) ?? all_time()
+        assert days_of(prev) == ("2026-03-21", "2026-03-27")
+        assert prev.from_ms == utc_at("2026-03-20", 22)
+        let ny = time.load_system("America/New_York")?
+        // The week before the spring-forward week (8–14 March) is a full 7 × 24 h.
+        let dst = preset_range(ny, 0, .Week, utc_at("2026-03-10", 15))
+        let before = dst.shift(ny, 0, -1) ?? all_time()
+        assert days_of(before) == ("2026-03-01", "2026-03-07")
+        assert before.to_ms - before.from_ms == 7 * 24 * RH
+        assert dst.to_ms - dst.from_ms == 7 * 24 * RH - RH
+    }
+}
+
+test "at= picks another week/month/year; the current one stays unanchored" {
+    let utc = time.TimeZone.utc()
+    let now = utc_at("2026-03-30", 12)
+    let jan = read_range(utc, 1, "month", "", "", "2026-01-15", .Month, now)
+    assert days_of(jan) == ("2026-01-01", "2026-01-31") && jan.anchored
+    assert range_query(jan) == "range=month&at=2026-01-01"
+    let cur = read_range(utc, 1, "month", "", "", "2026-03-02", .Month, now)
+    assert !cur.anchored && range_query(cur) == "range=month"
+    let wk = read_range(utc, 1, "last_week", "", "", "2026-03-04", .Month, now)
+    assert days_of(wk) == ("2026-03-02", "2026-03-08") && wk.preset == .Week
+    // Ignored for all time, custom, a missing preset and junk dates.
+    assert read_range(utc, 1, "all", "", "", "2026-01-15", .Month, now).preset == .All
+    assert !read_range(utc, 1, "", "", "", "2026-01-15", .Month, now).anchored
+    assert !read_range(utc, 1, "year", "", "", "2026-13-40", .Month, now).anchored
+    assert read_range(utc, 1, "custom", "2026-03-01", "2026-03-02", "2020-01-01", .Month, now).preset == .Custom
 }

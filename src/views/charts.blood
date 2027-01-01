@@ -85,6 +85,8 @@ priv fn chart_svg(c: ergane.domain.Chart, summary: str) -> html.Html {
     let gap = if slot >= 40 { slot / 5 } else { 0 }
     let every = if n > MAX_LABELS { (n + MAX_LABELS - 1) / MAX_LABELS } else { 1 }
     let show_values = n <= MAX_LABELS
+    // Rounded bars: a quarter of the bar width, at most 4 units.
+    let radius = tenths(std.num.clamp((slot - gap) / 4, 0, 40))
     let colors: Vec<str> = []
     for s in c.series { colors.push(fill_class(s.color)) }
     let buf = html.Buffer.new()
@@ -102,7 +104,8 @@ priv fn chart_svg(c: ergane.domain.Chart, summary: str) -> html.Html {
         for b in c.bars {
             let x = i * slot + gap / 2
             let w = slot - gap
-            s.element_with("g", { t => t.attr("class", "bar") }) { g =>
+            let bar_cls = if b.today { "bar hi" } else { "bar" }
+            s.element_with("g", { t => t.attr("class", bar_cls) }) { g =>
                 g.element("title", [], "${b.title}: ${ergane.domain.format_duration(b.total)}")
                 let y = PLOT_BASE * 10
                 let k: u64 = 0
@@ -111,7 +114,7 @@ priv fn chart_svg(c: ergane.domain.Chart, summary: str) -> html.Html {
                     if h > 0 {
                         y = y - h
                         let cls = colors.get_cloned(k) ?? "f-none"
-                        g.element("rect", [("x", tenths(x)), ("y", tenths(y)), ("width", tenths(w)), ("height", tenths(h)), ("class", cls)], "")
+                        g.element("rect", [("x", tenths(x)), ("y", tenths(y)), ("width", tenths(w)), ("height", tenths(h)), ("rx", radius.clone()), ("class", cls)], "")
                     }
                     k = k + 1
                 }
@@ -119,8 +122,8 @@ priv fn chart_svg(c: ergane.domain.Chart, summary: str) -> html.Html {
                     g.element("text", [("x", tenths(x + w / 2)), ("y", tenths(y - 40)), ("class", "val")], short_hours(b.total))
                 }
             }
-            if i % every == 0 {
-                s.element("text", [("x", tenths(x + w / 2)), ("y", tenths(LABEL_Y * 10)), ("class", "lbl")], b.label)
+            if i % every == 0 || b.today {
+                s.element("text", [("x", tenths(x + w / 2)), ("y", tenths(LABEL_Y * 10)), ("class", if b.today { "lbl hi" } else { "lbl" })], b.label)
             }
             i = i + 1
         }
@@ -187,12 +190,22 @@ pub const RING_MAX_TICKS: i64 = 60
 /// `on` lit (`.tk.on`). Each tick is the same short line rotated about the centre, so no trig.
 /// `--i` for the fill stagger comes from the tick's index in `static/app.js`.
 pub fn ring(on: i64, total: i64) -> html.Html {
+    ring_sized(on, total, 0)
+}
+
+/// `ring` drawn `px` CSS pixels wide (0: sized by CSS, as in the dock); the dashboard's
+/// tracked-vs-planned card.
+pub fn ring_sized(on: i64, total: i64, px: i64) -> html.Html {
     let n = std.num.clamp(total, 1, RING_MAX_TICKS)
     let lit = std.num.clamp(on, 0, n)
     let buf = html.Buffer.new()
     buf.element_with("svg", { t =>
         t.attr("viewBox", "0 0 56 56")
         t.attr("class", "ring")
+        if px > 0 {
+            t.attr("width", "$px")
+            t.attr("height", "$px")
+        }
         t.attr("aria-hidden", "true")
     }) { s =>
         for i in 0..n {

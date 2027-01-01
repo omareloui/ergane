@@ -62,6 +62,7 @@ test "the shell marks the current section and keeps the sync chip and toast" {
             ("/today", "/today"), ("/dashboard", "/dashboard"), ("/projects", "/projects"),
             ("/projects/new", "/projects"), ("/clients", "/settings"), ("/categories", "/settings"),
             ("/settings", "/settings"), ("/settings/account", "/settings"), ("/entries/new", "/today"),
+            ("/entries", "/dashboard"),
         ]
         for (path, tab) in sections {
             let page = body_text(get_as(path, s))
@@ -104,7 +105,8 @@ test "no rendered page carries inline styles" {
         let paths: Vec<str> = [
             "/today", "/today?day=2026-03-31", "/today/timeline", "/today/pick", "/timer/bar", "/dashboard", "/dashboard?range=last_month", "/projects", "/projects?archived=1",
             "/projects/new", "/projects/$website", "/projects/$wallet?range=last_month", "/projects/$website/edit",
-            "/projects/$website/entries", "/tasks/$task/edit", "/entries/new", "/entries/$entry/edit",
+            "/projects/$website/entries", "/tasks/$task/edit", "/entries/new", "/entries/$entry/edit", "/entries",
+            "/entries?range=week", "/dashboard?range=month&at=2026-02-01", "/dashboard?range=all",
             "/clients", "/clients/$client/edit", "/categories", "/categories/$cat/edit", "/settings",
             "/settings/account", "/push/devices",
         ]

@@ -210,3 +210,41 @@ test "estimate accuracy over a range: done tasks with estimates and time in it" 
     let none: Vec<(str, i64)> = [("t4", 30)]
     assert range_accuracy(none, es, 0).is_none()
 }
+
+priv fn acc(p: i64) -> Accuracy {
+    Accuracy { tasks: 1, actual_ms: 0, estimate_ms: 1, percent: p }
+}
+
+priv fn day_of(s: str) -> std.time.Date {
+    parse_date_input(s) ?? std.time.civil_from_days(0)
+}
+
+test "hero and bento numbers: deltas, accuracy words, tracked vs planned" {
+    assert delta_pct(112, 100) == .Some(12)
+    assert delta_pct(50, 200) == .Some(-75)
+    assert delta_pct(100, 100) == .Some(0)
+    assert delta_pct(5, 0) == .None
+    assert format_delta(12) == "+12%" && format_delta(-8) == "−8%" && format_delta(0) == "±0%"
+    // No estimates: a dash.
+    assert accuracy_text(.None) == "—"
+    assert accuracy_text(.Some(acc(100))) == "on target" && accuracy_text(.Some(acc(104))) == "on target"
+    assert accuracy_text(.Some(acc(118))) == "over by 18%"
+    assert accuracy_text(.Some(acc(88))) == "under by 12%"
+    // An empty plan: nothing to compare with.
+    assert planned_ms([]) == 0
+    assert plan_pct(3 * RHR, 0) == .None
+    assert planned_ms([(.Some(30), .Some(60)), (.None, .Some(60)), (.None, .None)]) == 90 * RM
+    assert plan_pct(45 * RM, 90 * RM) == .Some(50)
+    assert plan_pct(3 * RHR, RHR) == .Some(300)
+    let es: Vec<ReportEntry> = [ent("p", "t", 0, .Some(RHR), .None), ent("p", "t", 5 * RHR, .None, .None)]
+    assert entries_raw_ms(es, 5 * RHR + 30 * RM) == RHR + 30 * RM
+}
+
+test "day headings: relative for the last week, then dates" {
+    let today = day_of("2027-01-01")
+    assert day_heading(today, today) == "Today · Fri 1 Jan"
+    assert day_heading(day_of("2026-12-31"), today) == "Yesterday · Thu 31 Dec 2026"
+    assert day_heading(day_of("2026-12-30"), today) == "2 days ago · Wed 30 Dec 2026"
+    assert day_heading(day_of("2026-12-20"), today) == "Sun 20 Dec 2026"
+    assert day_heading(day_of("2027-01-02"), today) == "Sat 2 Jan"
+}

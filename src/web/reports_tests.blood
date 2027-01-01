@@ -48,12 +48,13 @@ test "dashboard: last month matches a manual sum, money per currency" {
         let d = body_text(get_as("/dashboard?range=last_month", s))
         assert d.contains("1 Feb 2026 – 28 Feb 2026")
         // 1h + 50m + 2h30m + 2h = 6h 20m; the deleted 3h are not there.
-        assert d.contains("Tracked <strong>6h 20m</strong>")
-        assert d.contains(">4 entries</span>")
+        assert d.contains("data-roll=\"hero\">6.3h<") && d.contains("of 6h 20m tracked")
+        assert d.contains("data-roll=\"billable\">6h 30m<")
+        assert d.contains("data-roll=\"entries\">4<")
         // USD: Website 1h + 50m (billable 2h) at 25 = 50.00. EUR: Shop 2h30m at 40 = 100.00; the
         // Wallet price isn't counted (its March entry is outside February).
-        assert d.contains("<strong>50.00 USD</strong>")
-        assert d.contains("<strong>100.00 EUR</strong>")
+        assert d.contains("data-roll=\"earn-USD\">50.00 USD<")
+        assert d.contains("data-roll=\"earn-EUR\">100.00 EUR<")
         assert d.contains("1 fixed price not in range")
         assert !d.contains("150.00") && !d.contains("400.00 EUR")
         assert d.contains("300.00 EUR (price not in range)")
@@ -62,22 +63,41 @@ test "dashboard: last month matches a manual sum, money per currency" {
         assert d.contains("<svg") && d.contains("Hours per day, 6h 20m in all")
         assert d.contains("class=\"f-amber\"")
         assert d.contains("<title>Tue 10 Feb 2026: 1h 00m</title>")
-        assert d.split("<g class=\"bar\">").len() == 29
+        assert d.split("<g class=\"bar\">").len() == 29 && !d.contains("bar hi")
+        // Neighbours: January (2h, anchored) and March (this month, no `at`); the sentence.
+        assert d.contains("href=\"/dashboard?range=month&amp;at=2026-01-01\" class=\"led dim t-xl o-50 nowrap tr\" data-nb=\"prev\"")
+        assert d.contains(">2h</a>")
+        assert d.contains("href=\"/dashboard?range=month\" class=\"led dim t-xl o-50 nowrap \" data-nb=\"next\"")
+        assert d.contains("<span class=\"chip\">+217%</span> more than the month before, mostly on <span class=\"chip\">Leather</span>.")
+        assert d.contains("href=\"/entries?range=last_month\"")
 
         // This month (the default): March's 2 entries; the Wallet's 3 hours aren't all in March.
         let m = body_text(get_as("/dashboard", s))
-        assert m.contains("<option value=\"month\" selected>")
-        assert m.contains("Tracked <strong>2h 00m</strong>")
+        assert m.contains("value=\"month\" checked")
+        assert m.contains("data-roll=\"hero\">2h<") && m.contains("of 2h 00m tracked")
+        // Today's bar is highlighted; next month hasn't started, so it isn't offered.
+        assert m.contains("<g class=\"bar hi\">") && m.contains("class=\"lbl hi\"")
+        assert m.contains("data-nb=\"prev\"") && !m.contains("data-nb=\"next\"")
+        assert m.contains("<span class=\"chip\">−68%</span> less than last month")
+        // A neighbour link: January through `at`, with its own neighbours.
+        let jan = body_text(get_as("/dashboard?range=month&at=2026-01-15", s))
+        assert jan.contains("1 Jan 2026 – 31 Jan 2026") && jan.contains("data-roll=\"hero\">2h<")
+        assert jan.contains("href=\"/dashboard?range=month&amp;at=2026-02-01\"")
+        assert jan.contains("href=\"/dashboard?range=month&amp;at=2025-12-01\"") && jan.contains(">0h</a>")
+        assert jan.contains("You tracked 2h 00m, mostly on <span class=\"chip\">No category</span>.")
+        // `at` inside the current month is just this month.
+        assert body_text(get_as("/dashboard?range=month&at=2026-03-02", s)).contains("data-roll=\"hero\">2h<")
         // All time: the Wallet price counts and its rate is 300 / 3 h.
         let all = body_text(get_as("/dashboard?range=all", s))
-        assert all.contains("Tracked <strong>10h 20m</strong>")
-        assert all.contains("<strong>400.00 EUR</strong>")
+        assert all.contains("of 10h 20m tracked") && all.contains("data-roll=\"hero\">10.3h<")
+        assert all.contains("data-roll=\"earn-EUR\">400.00 EUR<")
+        assert !all.contains("data-nb=")
         assert all.contains("100.00 EUR/h")
         assert !all.contains("not in range")
         // A custom range covering both Wallet entries counts its price too.
         let custom = body_text(get_as("/dashboard?range=custom&from=2026-02-01&to=2026-03-15", s))
-        assert custom.contains("<option value=\"custom\" selected>")
-        assert custom.contains("<strong>400.00 EUR</strong>")
+        assert custom.contains("value=\"custom\" data-sheet=\"range-sheet\" checked")
+        assert custom.contains("data-roll=\"earn-EUR\">400.00 EUR<")
         // Junk ranges fall back to this month instead of failing.
         assert get_as("/dashboard?range=../../x&from=2026-99-99", s).status == 200
         // htmx swaps the report block.
@@ -95,7 +115,7 @@ test "project report: range, per-task table, fixed price in and out of range" {
         let (website, wallet) = seed_reports(s, csrf)?
         // All time by default.
         let p = body_text(get_as("/projects/$website", s))
-        assert p.contains("<option value=\"all\" selected>")
+        assert p.contains("value=\"all\" checked") && p.contains("data-roll=\"hero\">4.8h<")
         assert p.contains("Tracked <strong>4h 50m</strong>")
         // Last month: Design 1h (55%), Build 50m (45%); billable 2h at 25.
         let feb = body_text(get_as("/projects/$website?range=last_month", s))
@@ -128,9 +148,9 @@ test "a running entry counts up to now" {
         assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
         advance_min(40)
         let d = body_text(get_as("/dashboard?range=week", s))
-        assert d.contains("Tracked <strong>40m</strong>")
+        assert d.contains("of 40m tracked")
         // Billable rounds up to 45 min: 18.75 USD.
-        assert d.contains("<strong>18.75 USD</strong>")
+        assert d.contains("data-roll=\"earn-USD\">18.75 USD<")
         advance_min(20)
         assert body_text(get_as("/projects/$p?range=week", s)).contains("Tracked <strong>1h 00m</strong>")
     }
@@ -149,14 +169,34 @@ test "cross-tenant: reports only aggregate the caller's own data" {
         manual(b, csrf_b, mine, "2026-02-12", "10:00", "11:00")
 
         let db = body_text(get_as("/dashboard?range=all", b))
-        assert db.contains("Tracked <strong>1h 00m</strong>")
-        assert db.contains("<strong>10.00 GBP</strong>")
+        assert db.contains("of 1h 00m tracked")
+        assert db.contains("data-roll=\"earn-GBP\">10.00 GBP<")
         assert !db.contains("Website") && !db.contains("Wallet") && !db.contains("USD") && !db.contains("EUR")
         // A's projects (with any range) don't exist for B.
         assert get_as("/projects/$website?range=all", b).status == 404
         assert get_as("/projects/$wallet?range=last_month", b).status == 404
         // And A's numbers are unchanged by B.
         let da = body_text(get_as("/dashboard?range=all", a))
-        assert da.contains("Tracked <strong>10h 20m</strong>") && !da.contains("GBP")
+        assert da.contains("of 10h 20m tracked") && !da.contains("GBP")
+    }
+}
+
+test "tracked vs planned: the ring, with and without a plan" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, _) = website(s, csrf)?
+        let empty = body_text(get_as("/dashboard?range=week", s))
+        assert empty.contains("Nothing planned in this range.") && empty.contains("data-roll=\"plan\">—<")
+        assert empty.contains("Nothing tracked in this range.")
+        assert htmx_post("/plan/2026-03-30/items", s, csrf, "task_id=$design&estimate_min=60").status == 200
+        assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
+        advance_min(30)
+        let half = body_text(get_as("/dashboard?range=week", s))
+        assert half.contains("data-roll=\"plan\">50%<") && half.contains("30m tracked of 1h 00m planned")
+        // Last week had no plan: its side shows a dash.
+        assert half.contains("<span class=\"led dim t-xl o-50 nowrap tr\">—</span>")
     }
 }

@@ -79,3 +79,19 @@ pub fn delete_task(id: str, now: i64) -> TaskDelete needs { sql.Db } fails { sql
         }
     })?
 }
+
+@derive(sql.Row, Eq, Show)
+priv struct EstimateRow {
+    project_id: str
+    estimate_min: i64
+}
+
+/// (project id, estimate minutes) of every task with an estimate that isn't archived: the
+/// projects list's "hours vs estimates" progress.
+pub fn task_estimates() -> Vec<(str, i64)> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT project_id, estimate_min FROM tasks
+        WHERE estimate_min IS NOT NULL AND status != 'archived'
+        """.query_as<EstimateRow>()?
+    [(r.project_id.clone(), r.estimate_min) for r in rows]
+}

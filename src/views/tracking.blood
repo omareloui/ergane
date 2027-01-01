@@ -322,6 +322,10 @@ pub struct EntryItem {
     pub note: Option<str>
     pub overlaps: bool
     pub flagged: bool
+    /// For Play; empty hides it.
+    pub task_id: str = ""
+    pub category_name: Option<str> = .None
+    pub category_color: Option<str> = .None
 }
 
 priv fn entry_meta(e: EntryItem) -> html.Html {
@@ -330,38 +334,124 @@ priv fn entry_meta(e: EntryItem) -> html.Html {
         .None => "now"
     }
     let note = match e.note {
-        .Some(n) => html"<span class=\"fg min-0\">$n</span>"
+        .Some(n) => html"<span class=\"fg min-0 trunc\">$n</span>"
         .None => html.Html.empty()
     }
     let money = match e.earnings {
-        .Some(m) => html"<span>$m</span>"
+        .Some(m) => html"<span class=\"tnum\">$m</span>"
         .None => html.Html.empty()
+    }
+    let cat = match (e.category_name, e.category_color) {
+        (.Some(n), .Some(c)) => html"<span class=\"chip\">${swatch(c)}$n</span>"
+        _ => html.Html.empty()
     }
     let overlap = if e.overlaps { html"<span class=\"chip warn\" title=\"This entry overlaps another one\">overlaps</span>" } else { html.Html.empty() }
     let flag = if e.flagged { html"<span class=\"chip warn\">needs review</span>" } else { html.Html.empty() }
     let running = if e.end.is_none() { html"<span class=\"chip on\">running</span>" } else { html.Html.empty() }
-    html"<span class=\"row wrap gap-2 t-sm fg-2\"><span class=\"tnum\">${e.start}–$end</span>$money$running$overlap$flag$note</span>"
+    html"<span class=\"row wrap gap-2 t-sm fg-2\">$cat<span class=\"tnum\">${e.start}–$end</span>$money$running$overlap$flag$note</span>"
 }
 
-/// One entry row with edit and delete (delete answers with the undo toast). Put rows in
-/// `entry_list`: it carries the delete's htmx target and swap for every row.
+/// One entry row: task (bold) and project (accent link), category chip, times, money (hourly),
+/// badges; duration; Play (a new entry on the task); an overflow menu with Edit (a sheet from a
+/// list) and Delete (answers with the undo toast). Two lines on phones, one on md. Put rows in
+/// `entry_list` or `entry_days`: they carry the delete's htmx target and swap for every row.
 pub fn entry_row(e: EntryItem, csrf: str, show_project: bool) -> html.Html {
     let project = if show_project {
-        html" <a class=\"fg-2 t-sm\" href=\"/projects/${e.project_id}\">${e.project_name}</a>"
+        html" <a class=\"accent t-sm\" href=\"/projects/${e.project_id}\">${e.project_name}</a>"
     } else {
         html.Html.empty()
     }
+    let play = if e.task_id.is_empty() { html.Html.empty() } else {
+        html"<button type=\"button\" class=\"btn ghost icon sm\" hx-post=\"/tasks/${e.task_id}/start\" hx-swap=\"none\" aria-label=\"Start ${e.task_title} again\">${icon("play")}</button>"
+    }
     html"""
         <li class="row gap-2 py-2" id="entry-${e.id}">
-        <div class="grow min-0"><strong>${e.task_title}</strong>$project
+        <div class="col md:row gap-1 grow min-0"><span class="trunc"><strong>${e.task_title}</strong>$project</span>
         ${entry_meta(e)}</div>
         <span class="tnum fw-6 nowrap">${e.duration}</span>
-        <a href="/entries/${e.id}/edit" class="btn ghost icon sm" aria-label="Edit">${icon("edit")}</a>
+        $play
+        <details><summary class="btn ghost icon sm" aria-label="More actions">${icon("more")}</summary>
+        <span class="col gap-1">
+        <a href="/entries/${e.id}/edit" hx-get="/entries/${e.id}/edit" hx-target="#sheet-body" hx-swap="innerHTML" data-sheet="form-sheet" class="btn ghost icon sm" aria-label="Edit">${icon("edit")}</a>
         <form method="post" action="/entries/${e.id}/delete" hx-delete="/entries/${e.id}" class="inline">
         ${csrf_input(csrf)}<button type="submit" class="btn ghost icon sm" aria-label="Delete">${icon("trash")}</button>
         </form>
+        </span>
+        </details>
         </li>
         """
+}
+
+// --- Day groups (Phase 15) ----------------------------------------------------------------------
+
+/// One day of entries.
+pub struct DayGroup {
+    /// `YYYY-MM-DD` (the collapsed state is remembered per day in `localStorage`).
+    pub key: str
+    /// `Today · Fri 1 Jan`
+    pub heading: str
+    /// The day's raw total.
+    pub total: str
+    pub items: Vec<EntryItem>
+}
+
+/// Entries grouped by day: a collapsible card per day (heading, total, chevron), then "Load
+/// more" (`more` = the next page's URL; htmx replaces the button with the next days).
+pub fn entry_days(groups: Vec<DayGroup>, more: Option<str>, csrf: str, show_project: bool) -> html.Html {
+    let cards: Vec<html.Html> = []
+    for g in groups {
+        let rows: Vec<html.Html> = []
+        for e in g.items { rows.push(entry_row(e, csrf, show_project)) }
+        cards.push(html"""
+            <details class="card py-1" open data-day="${g.key}">
+            <summary class="row gap-2"><span class="grow fw-6 fg">${g.heading}</span><span class="tnum fw-6 fg">${g.total}</span>${icon("chevron-down")}</summary>
+            <ul class="divide b-t" hx-target="#toast" hx-swap="innerHTML">$rows</ul>
+            </details>
+            """)
+    }
+    let more_btn = match more {
+        .Some(u) => html"<a class=\"btn w-full\" href=\"$u\" hx-get=\"$u\" hx-target=\"this\" hx-swap=\"outerHTML\">Load more</a>"
+        .None => html.Html.empty()
+    }
+    html"$cards$more_btn"
+}
+
+/// What `/entries` shows.
+pub struct EntriesView {
+    pub range: ergane.domain.Range
+    /// Select options (value, label, selected).
+    pub projects: Vec<(str, str, bool)>
+    pub clients: Vec<(str, str, bool)>
+    pub groups: Vec<DayGroup>
+    pub more: Option<str>
+}
+
+/// `/entries`: every entry, same range control as the dashboard plus project/client filters,
+/// grouped by day with totals, paged by whole days.
+pub fn entries_page(v: EntriesView, nav: NavUser) -> html.Html {
+    let filters = html"""
+        <div class="g-2 gap-2">
+        <select name="project" aria-label="Project">${Options { items: v.projects.clone() }}</select>
+        <select name="client" aria-label="Client">${Options { items: v.clients.clone() }}</select>
+        </div>
+        """
+    let list = if v.groups.is_empty() {
+        html"<p class=\"card fg-2\">No entries in this range.</p>"
+    } else {
+        entry_days(v.groups, v.more, nav.csrf, true)
+    }
+    let body = html"""
+        <main>
+        ${topbar("Entries", html"<a class=\"btn\" href=\"/entries/new\" hx-get=\"/entries/new\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\">${icon("plus")}Entry</a>")}
+        <div id="report" class="col gap-4">
+        ${range_seg("/entries", v.range, filters)}
+        <h2 class="t-xs fw-6 upper fg-2">${ergane.domain.range_label(v.range)}</h2>
+        <div class="col gap-3">$list</div>
+        </div>
+        ${range_sheet("/entries", v.range)}
+        </main>
+        """
+    page("Entries", body, .Some(nav.clone()))
 }
 
 /// Entry rows in a card; deletes answer into `#toast`.
@@ -445,11 +535,11 @@ pub struct EntryFormView {
     pub error: Option<str>
 }
 
-/// `/entries/new` and `/entries/{id}/edit`.
-pub fn entry_form_page(f: EntryFormView, nav: NavUser) -> html.Html {
-    let (title, action, button) = match f.id {
-        .Some(id) => ("Edit entry", "/entries/$id/edit", "Save")
-        .None => ("Add entry", "/entries/new", "Add entry")
+/// The entry form (page or sheet).
+pub fn entry_form(f: EntryFormView, csrf: str) -> html.Html {
+    let (action, button) = match f.id {
+        .Some(id) => ("/entries/$id/edit", "Save")
+        .None => ("/entries/new", "Add entry")
     }
     let rate = match f.rate {
         .Some(r) => html"""
@@ -459,12 +549,9 @@ pub fn entry_form_page(f: EntryFormView, nav: NavUser) -> html.Html {
         .None => html.Html.empty()
     }
     let end_hint = if f.running { "End (blank keeps it running)" } else { "End" }
-    let body = html"""
-        <main>
-        ${back_link("/today", "Today")}
-        ${topbar(title, html.Html.empty())}
+    html"""
         <form method="post" action="$action" class="card col gap-4">
-        ${csrf_input(nav.csrf)}
+        ${csrf_input(csrf)}
         ${error_box(f.error)}
         <label class="field"><span>Task</span><select name="task_id" required>${Options { items: f.tasks.clone() }}</select></label>
         <label class="field"><span>Date</span><input type="date" name="date" value="${f.date}" required></label>
@@ -479,6 +566,22 @@ pub fn entry_form_page(f: EntryFormView, nav: NavUser) -> html.Html {
         <label class="field"><span>Note</span><textarea name="note" rows="2" maxlength="4000">${f.note}</textarea></label>
         <button type="submit" class="btn primary">$button</button>
         </form>
+        """
+}
+
+/// The form's title: `Edit entry` or `Add entry`.
+pub fn entry_form_title(f: EntryFormView) -> str {
+    if f.id.is_some() { "Edit entry" } else { "Add entry" }
+}
+
+/// `/entries/new` and `/entries/{id}/edit`.
+pub fn entry_form_page(f: EntryFormView, nav: NavUser) -> html.Html {
+    let title = entry_form_title(f)
+    let body = html"""
+        <main>
+        ${back_link("/today", "Today")}
+        ${topbar(title, html.Html.empty())}
+        ${entry_form(f, nav.csrf)}
         </main>
         """
     page(title, body, .Some(nav.clone()))
@@ -492,7 +595,7 @@ pub struct ProjectEntriesView {
     pub project_name: str
     pub from: str
     pub to: str
-    pub items: Vec<EntryItem>
+    pub groups: Vec<DayGroup>
     pub total: str
     pub billable: str
     pub earnings: Option<str>
@@ -508,20 +611,10 @@ priv fn page_link(v: ProjectEntriesView, page: i64) -> str {
 
 /// A project's entries in a date range, grouped by day, with totals and paging.
 pub fn project_entries_page(v: ProjectEntriesView, nav: NavUser) -> html.Html {
-    let csrf = nav.csrf.clone()
-    let rows: Vec<html.Html> = []
-    let day: str = ""
-    for e in v.items {
-        if e.day != day {
-            day = e.day.clone()
-            rows.push(html"<li class=\"t-xs fw-6 upper fg-2 pt-4 pb-1\">$day</li>")
-        }
-        rows.push(entry_row(e, csrf, false))
-    }
-    let list = if rows.is_empty() {
+    let list = if v.groups.is_empty() {
         html"<p class=\"fg-2 py-3\">No entries in this range.</p>"
     } else {
-        entry_list(rows)
+        entry_days(v.groups, .None, nav.csrf, false)
     }
     let earnings = match v.earnings {
         .Some(m) => html"<span class=\"chip\">Earned <strong>$m</strong></span>"
@@ -532,7 +625,7 @@ pub fn project_entries_page(v: ProjectEntriesView, nav: NavUser) -> html.Html {
     let body = html"""
         <main>
         ${back_link("/projects/${v.project_id}", v.project_name)}
-        ${topbar("Entries", html"<a class=\"btn\" href=\"/entries/new\">${icon("plus")}Entry</a>")}
+        ${topbar("Entries", html"<a class=\"btn\" href=\"/entries/new\" hx-get=\"/entries/new\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\">${icon("plus")}Entry</a>")}
         <form method="get" action="/projects/${v.project_id}/entries" class="g-2 md:g-3 gap-2 ai-e mb-4">
         <label class="field"><span>From</span><input type="date" name="from" value="${v.from}"></label>
         <label class="field"><span>To</span><input type="date" name="to" value="${v.to}"></label>
@@ -540,7 +633,7 @@ pub fn project_entries_page(v: ProjectEntriesView, nav: NavUser) -> html.Html {
         </form>
         <div id="entries" hx-get="${v.self_url}" hx-select="#entries" hx-target="this" hx-swap="outerHTML transition:true" hx-trigger="timer-changed from:body">
         <p class="row wrap gap-2 mb-2"><span class="chip">Tracked <strong>${v.total}</strong></span><span class="chip">Billable <strong>${v.billable}</strong></span>$earnings</p>
-        $list
+        <div class="col gap-3">$list</div>
         <div class="row gap-2 jc-sb mt-4">$prev$next</div>
         </div>
         </main>

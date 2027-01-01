@@ -264,7 +264,8 @@ Tests are `*_tests.blood` beside the code.
 - The dock's estimate bar: today's plan override, else the task's estimate; `spent_ms` = the
   task's finished time today before the running entry (`dock_estimate` in `src/web/tracking.blood`).
 - Estimate accuracy (`ergane.domain.range_accuracy`): Σ time in the range / Σ estimates over done
-  tasks with an estimate and time in the range; a dashboard chip for now (Phase 15 restyles).
+  tasks with an estimate and time in the range; the dashboard bento's Estimates card
+  (`accuracy_text`).
 
 ## Today (Phase 13)
 
@@ -284,6 +285,32 @@ Tests are `*_tests.blood` beside the code.
   now passes the block it sits on. Drag-reorder = long-press the pill (pointer events) → `move`
   with `after=`/`to=top`.
 - `POST /plan/{day}/items` takes the first non-blank `estimate_min` (picker custom field first).
+
+## Dashboard and lists (Phase 15)
+
+- Range control: `range_seg(action, range, extra)` (`.seg` Week · Month · Year · All · Custom,
+  swaps `#report` with `hx-select`) + `range_sheet` (Custom dates, a `<dialog>` outside `#report`,
+  `hx-include="#report select"`). `?at=YYYY-MM-DD` picks another week/month/year
+  (`read_range(.., at, ..)`, `Range.anchored`, `range_query` writes it back); `Range.shift(n)`
+  gives the neighbours (custom ranges move by their length, all time has none). The old select
+  filter is gone. A `<noscript>` in an `html"..."` template renders the whole template empty:
+  no-JS fallbacks use `data-nojs` (app.js removes them).
+- Dashboard: `dashboard_view(ut, range, now)` (`src/web/reports.blood`) = reports + both
+  neighbours' hours (`entries_raw_ms`, one extra query each; the next period only once it has
+  started) + planned time (`planned_estimates` → `planned_ms`, per-day override else the task's
+  estimate) for the ring. Numbers that should roll on a `#report` swap carry `data-roll="<key>"`
+  (app.js remembers the old text before the swap); the hero `[data-swipe]` clicks
+  `[data-nb=prev|next]` on a horizontal swipe. Chart bars: `rx`, today's bar `g.bar.hi`.
+- `/entries?range=&at=&project=&client=&before=` (route 91, section `entries`, tab Dashboard):
+  pages of ≤ 60 entries cut at a day boundary (a bigger day comes whole); `before=D` = entries
+  before local day D; an htmx GET with `before` answers just the next groups + button.
+  `entry_days(groups, more, csrf, show_project)` (also on the project entries page);
+  `day_groups(rows, tz, now)` in `src/web/tracking.blood`; collapsed days in localStorage
+  (`ergane.days.closed`). `EntryRow` carries the category.
+- Form sheet: every signed-in page has `#form-sheet` (`#sheet-body`). List links carry
+  `hx-get=<form url> hx-target="#sheet-body" data-sheet="form-sheet"`; the GET handlers of
+  project new/edit, task edit, entry new/edit, client/category edit answer htmx with
+  `sheet_form(title, <form>)` only. The forms still post as plain forms (full page after).
 
 ## Upgrading Blood
 

@@ -368,6 +368,8 @@ pub struct ChartBar {
     pub title: str
     pub values: Vec<i64>
     pub total: i64
+    /// The bar that holds today (highlighted).
+    pub today: bool = false
 }
 
 /// Hours per day (or week/month/year for long ranges), stacked by category.
@@ -484,6 +486,7 @@ pub fn chart(tz: time.TimeZone, week_start: i64, range: Range, projects: Vec<Rep
         .Year => year_start(first)
     }
     let count = bar_index(unit, start, last) + 1
+    let today_bar = bar_index(unit, start, today)
 
     // Series: every category of `projects` plus "no category"; empty ones dropped below.
     let series_at: Map<str, u64> = Map.new()
@@ -541,7 +544,7 @@ pub fn chart(tz: time.TimeZone, week_start: i64, range: Range, projects: Vec<Rep
             values.push(v)
             total = sat_add(total, v)
         }
-        bars.push(ChartBar { first: d, label, title, values, total })
+        bars.push(ChartBar { first: d, label, title, values, total, today: bi.to_i64() == today_bar })
     }
     Chart { unit, series: kept, bars }
 }
@@ -565,4 +568,56 @@ pub fn range_accuracy(done: Vec<(str, i64)>, entries: Vec<ReportEntry>, now: i64
         if hit { tasks.push(EstimatedTask { task_id: id.clone(), estimate_min: est, actual_ms: actual }) }
     }
     estimate_accuracy(tasks)
+}
+
+// --- Dashboard hero and bento (Phase 15) --------------------------------------------------------
+
+/// Raw time of `entries`, running ones up to `now`.
+pub fn entries_raw_ms(entries: Vec<ReportEntry>, now: i64) -> i64 {
+    let total: i64 = 0
+    for e in entries {
+        let span = Span { started_at: e.started_at, ended_at: e.ended_at, rate: e.rate }
+        total = sat_add(total, effective_end(span, now) - e.started_at)
+    }
+    total
+}
+
+/// How much `cur` differs from `prev`, as a whole signed percentage of `prev` (rounded half away
+/// from zero). `None` when `prev` is 0 (nothing to compare with).
+pub fn delta_pct(cur: i64, prev: i64) -> Option<i64> {
+    if prev <= 0 || cur < 0 { return .None }
+    let diff = cur - prev
+    let mag = if diff < 0 { -diff } else { diff }
+    let .Some(n) = (try mag.checked_mul(100)).ok() else { return .None }
+    let pct = (n + prev / 2) / prev
+    .Some(if diff < 0 { -pct } else { pct })
+}
+
+/// `+12%`, `−8%` (a real minus, the LED font has it), `±0%`.
+pub fn format_delta(pct: i64) -> str {
+    if pct > 0 { "+$pct%" } else if pct < 0 { "−${-pct}%" } else { "±0%" }
+}
+
+/// Estimate accuracy in words: `—` without estimates, `on target` within 5%, else `over by 18%`
+/// or `under by 12%`.
+pub fn accuracy_text(a: Option<Accuracy>) -> str {
+    let .Some(x) = a else { return "—" }
+    if x.percent >= 95 && x.percent <= 105 { return "on target" }
+    if x.percent > 100 { "over by ${x.percent - 100}%" } else { "under by ${100 - x.percent}%" }
+}
+
+/// Tracked time as a whole percentage of planned time; `None` when nothing was planned.
+pub fn plan_pct(tracked_ms: i64, planned_ms: i64) -> Option<i64> {
+    if planned_ms <= 0 { return .None }
+    .Some(share_pct(tracked_ms, planned_ms))
+}
+
+/// Σ planned minutes of plan items (`(override, task estimate)`, the override wins), in ms.
+pub fn planned_ms(items: Vec<(Option<i64>, Option<i64>)>) -> i64 {
+    let total: i64 = 0
+    for (own, task) in items {
+        let m = own ?? (task ?? 0)
+        if m > 0 { total = sat_add(total, clamp_estimate(m) * MS_PER_MIN) }
+    }
+    total
 }

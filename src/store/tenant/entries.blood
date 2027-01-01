@@ -21,16 +21,20 @@ pub struct EntryRow {
     pub rate: Option<i64>
     pub note: Option<str>
     pub flagged: i64
+    pub category_name: Option<str>
+    pub category_color: Option<str>
 }
 
 const ENTRY_SELECT: str = """
     SELECT e.id AS id, e.task_id AS task_id, t.title AS task_title, p.id AS project_id,
       p.name AS project_name, p.billing AS billing, p.currency AS currency,
       p.rounding_min AS rounding_min, e.started_at AS started_at, e.ended_at AS ended_at,
-      e.source AS source, e.rate AS rate, e.note AS note, e.flagged AS flagged
+      e.source AS source, e.rate AS rate, e.note AS note, e.flagged AS flagged,
+      g.name AS category_name, g.color AS category_color
     FROM time_entries e
     JOIN tasks t ON t.id = e.task_id
     JOIN projects p ON p.id = t.project_id
+    LEFT JOIN categories g ON g.id = p.category_id
     """
 
 /// What a task's entries need to know: rate inputs and whether it can be tracked.
@@ -242,6 +246,18 @@ pub fn project_entries(project_id: str, from: i64, to: i64, limit: i64, offset: 
         WHERE p.id = $project_id AND e.deleted_at IS NULL AND e.started_at >= $from AND e.started_at < $to
         ORDER BY e.started_at DESC, e.rowid DESC
         LIMIT $limit OFFSET $offset
+        """.query_as<EntryRow>()?
+}
+
+/// Live entries that started in `[from, to)`, newest first, at most `limit`; `project` and
+/// `client` (`""` = any) narrow them to one project or one client's projects (`/entries`).
+pub fn filtered_entries(from: i64, to: i64, project: str, client: str, limit: i64) -> Vec<EntryRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        ${sql.frag(ENTRY_SELECT)}
+        WHERE e.deleted_at IS NULL AND e.started_at >= $from AND e.started_at < $to
+          AND ($project = '' OR p.id = $project) AND ($client = '' OR p.client_id = $client)
+        ORDER BY e.started_at DESC, e.rowid DESC
+        LIMIT $limit
         """.query_as<EntryRow>()?
 }
 

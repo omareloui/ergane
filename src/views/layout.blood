@@ -13,7 +13,7 @@ pub struct NavUser {
     /// `system`, `dark` or `light` (the profile setting, already validated).
     pub theme: str = "system"
     /// Which shell item is current: `today`, `dashboard`, `projects`, `clients`, `categories`,
-    /// `settings`, or empty. The tab bar shows the last three as More.
+    /// `settings`, `entries`, or empty. The tab bar shows the last three as More.
     pub section: str = ""
     /// The wide content column on md+ (dashboard, projects, `/today`'s two columns).
     pub wide: bool = false
@@ -86,6 +86,7 @@ pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
             </div>
             ${tabbar(u.section)}
             <div id="toast" aria-live="polite"></div>
+            ${form_sheet()}
             </body>
             </html>
             """
@@ -104,6 +105,18 @@ pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
     html"$head$rest"
 }
 
+/// The sheet list links open forms in (Phase 15): `[data-sheet=form-sheet]` + `hx-get` into
+/// `#sheet-body` (the handler answers an htmx GET with the form alone). Without JS the same
+/// links open the full form page.
+priv fn form_sheet() -> html.Html {
+    html"""
+        <dialog class="sheet" id="form-sheet" aria-label="Form">
+        <form method="dialog" class="row jc-sb"><span></span><button class="btn ghost icon" aria-label="Close">${icon("close")}</button></form>
+        <div id="sheet-body"></div>
+        </dialog>
+        """
+}
+
 /// The dock (with its `#dock` refresh slot) when the page has one.
 priv fn dock_slot(u: NavUser) -> html.Html {
     match u.dock {
@@ -114,7 +127,7 @@ priv fn dock_slot(u: NavUser) -> html.Html {
 
 /// The content column: wide on md+ for the dashboard and projects (grids of cards) and `/today`.
 priv fn page_class(u: NavUser) -> str {
-    if u.wide || u.section == "dashboard" || u.section == "projects" { "page wide min-0" } else { "page min-0" }
+    if u.wide || u.section == "dashboard" || u.section == "projects" || u.section == "entries" { "page wide min-0" } else { "page min-0" }
 }
 
 /// `aria-current="page"` when `section` is `item`.
@@ -140,6 +153,7 @@ priv fn rail(u: NavUser) -> html.Html {
         <a href="/today" class="brand mb-3" title="Ergane" aria-label="Ergane, today">E</a>
         ${rail_link("/today", "Today", "today", s, "today")}
         ${rail_link("/dashboard", "Dashboard", "chart", s, "dashboard")}
+        ${rail_link("/entries", "Entries", "clock", s, "entries")}
         ${rail_link("/projects", "Projects", "folder", s, "projects")}
         ${rail_link("/clients", "Clients", "users", s, "clients")}
         ${rail_link("/categories", "Categories", "tag", s, "categories")}
@@ -152,7 +166,11 @@ priv fn rail(u: NavUser) -> html.Html {
 
 /// Phones: the bottom tab bar. More (`/settings`) also covers clients and categories.
 priv fn tabbar(section: str) -> html.Html {
-    let more = if section == "settings" || section == "clients" || section == "categories" { "more" } else { section.clone() }
+    let more = if section == "settings" || section == "clients" || section == "categories" {
+        "more"
+    } else if section == "entries" {
+        "dashboard"
+    } else { section.clone() }
     html"""
         <nav class="tabbar" aria-label="Main">
         <a href="/today" ${current(more, "today")}>${icon("today")}Today</a>

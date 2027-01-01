@@ -272,10 +272,49 @@ priv fn entry_items(rows: Vec<ergane.store.tenant.EntryRow>, tz: time.TimeZone, 
             note: r.note.clone(),
             overlaps: marks.get_cloned(i) ?? false,
             flagged: r.flagged != 0,
+            task_id: r.task_id.clone(),
+            category_name: r.category_name.clone(),
+            category_color: r.category_color.clone(),
         })
         i = i + 1
     }
     out
+}
+
+/// Entries (newest first) grouped by local day with each day's raw total.
+pub fn day_groups(rows: Vec<ergane.store.tenant.EntryRow>, tz: time.TimeZone, now: i64) -> Vec<ergane.views.DayGroup> {
+    let today = ergane.domain.local_date(tz, now)
+    let items = entry_items(rows, tz, now)
+    let out: Vec<ergane.views.DayGroup> = []
+    let cur: Option<std.time.Date> = .None
+    let bucket: Vec<ergane.views.EntryItem> = []
+    let total: i64 = 0
+    let i: u64 = 0
+    for r in rows {
+        let d = ergane.domain.local_date(tz, r.started_at)
+        if cur is .Some(c) {
+            if c != d {
+                out.push(day_group(c, today, total, bucket))
+                bucket = []
+                total = 0
+            }
+        }
+        cur = .Some(d)
+        if items.get_cloned(i) is .Some(it) { bucket.push(it) }
+        total = (try total.checked_add(ergane.domain.effective_end(span_of(r), now) - r.started_at)).ok() ?? total
+        i = i + 1
+    }
+    if cur is .Some(c) { out.push(day_group(c, today, total, bucket)) }
+    out
+}
+
+priv fn day_group(d: std.time.Date, today: std.time.Date, total: i64, items: Vec<ergane.views.EntryItem>) -> ergane.views.DayGroup {
+    ergane.views.DayGroup {
+        key: ergane.domain.format_date(d),
+        heading: ergane.domain.day_heading(d, today),
+        total: ergane.domain.format_duration(total),
+        items: items.clone(),
+    }
 }
 
 /// htmx: an empty 200 that refreshes the timer bar and lists. Plain forms: a redirect.
@@ -406,6 +445,14 @@ priv fn entry_new(req: http.Request, nav: ergane.views.NavUser, now: i64) -> htt
         start: "", end: "", duration: "", note: "",
         rate: .None, currency: "", running: false, error: .None,
     }
+    form_answer(req, view, nav)
+}
+
+/// The entry form: alone for the form sheet (htmx), else the page.
+priv fn form_answer(req: http.Request, view: ergane.views.EntryFormView, nav: ergane.views.NavUser) -> http.Response {
+    if is_htmx(req) {
+        return page_response(200, ergane.views.sheet_form(ergane.views.entry_form_title(view), ergane.views.entry_form(view, nav.csrf)))
+    }
     page_response(200, ergane.views.entry_form_page(view, nav))
 }
 
@@ -516,7 +563,7 @@ priv fn entry_edit(req: http.Request, nav: ergane.views.NavUser) -> http.Respons
         running: e.ended_at.is_none(),
         error: .None,
     }
-    page_response(200, ergane.views.entry_form_page(view, nav))
+    form_answer(req, view, nav)
 }
 
 priv fn entry_update(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
@@ -621,7 +668,7 @@ priv fn project_entries(req: http.Request, nav: ergane.views.NavUser, now: i64) 
         project_name: p.name.clone(),
         from: from_s.clone(),
         to: to_s.clone(),
-        items: entry_items(shown, ut.tz, now),
+        groups: day_groups(shown, ut.tz, now),
         total: ergane.domain.format_duration(totals.raw_ms),
         billable: ergane.domain.format_duration(totals.billable_ms),
         earnings,

@@ -241,7 +241,10 @@ test "archived projects, clients and categories" {
         assert body_text(r).contains("Unknown client")
 
         assert post_as("/projects/$p/archive", s, csrf, "").status == 303
-        assert !body_text(get_as("/projects", s)).contains("Site 2")
+        // Archived projects sit in a collapsed group under the active ones.
+        let listed = body_text(get_as("/projects", s))
+        assert listed.contains("<summary>Archived (1)</summary>")
+        assert !(listed.split("<summary>Archived").get_cloned(0) ?? "").contains("Site 2")
         assert body_text(get_as("/projects?archived=1", s)).contains("Site 2")
         let add = post_as("/projects/$p/tasks", s, csrf, "title=X&rate_override=")
         assert add.status == 400
