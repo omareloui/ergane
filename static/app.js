@@ -311,7 +311,7 @@ const erganeSelect = (() => {
   }
   // Popovers of selects that left the page (htmx swapped their form out) go too.
   function prune() {
-    for (const pop of document.querySelectorAll(".csel-pop")) {
+    for (const pop of document.querySelectorAll(".csel-pop:not([data-menu])")) {
       const btn = document.querySelector('[aria-controls="' + pop.id + '"]');
       if (!btn) pop.remove();
     }
