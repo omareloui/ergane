@@ -32,6 +32,8 @@ pub struct AppState {
     /// VAPID public key (b64url) when push is configured; the private half stays with the
     /// scheduler.
     pub push_key: Option<str> = Option.None
+    /// Accounts allowed in total (`MAX_USERS`); `0` = no cap.
+    pub max_users: i64 = 0
 }
 
 /// Whether cookies get `Secure` and responses HSTS.
@@ -48,7 +50,12 @@ pub struct UserCtx {
 /// The Ergane HTTP application. Public routes answer directly; every other route resolves the
 /// session on the shared DB, then (for pages with user data) runs inside the user's tenant DB.
 pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { std.sys.IoError } {
-    let limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>> = new_limiter()?
+    /// Sign-in attempts per client address.
+    let limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>> = new_limiter(RATE_BURST, RATE_REFILL_MS)?
+    /// Signed-in writes per user.
+    let write_limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>> = new_limiter(WRITE_BURST, WRITE_REFILL_MS)?
+    /// Offline sync batches per user.
+    let sync_limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>> = new_limiter(SYNC_BURST, SYNC_REFILL_MS)?
     /// Tenant ids whose migrations ran in this process.
     let migrated: std.sync.Shared<std.sync.Mutex<std.Set<str>>> = new_migrated_set()
 
@@ -94,14 +101,14 @@ pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, http.Client
             ROUTE_OAUTH_REDIRECT => {
                 if !rate_ok(limiter, req, now) { too_many() } else { finish_login(state, migrated, req, now) }
             }
-            _ => user_route(state, migrated, req, now)
+            _ => user_route(state, migrated, write_limiter, sync_limiter, req, now)
         }
         with_security_headers(r, https)
     }
 }
 
-priv fn new_limiter() -> std.sync.Shared<std.sync.Mutex<RateLimiter>> needs { std.sys.Random } fails { std.sys.IoError } {
-    let r = RateLimiter.new()?
+priv fn new_limiter(burst: u64, refill_ms: i64) -> std.sync.Shared<std.sync.Mutex<RateLimiter>> needs { std.sys.Random } fails { std.sys.IoError } {
+    let r = RateLimiter.new(burst, refill_ms)?
     std.sync.Shared.new_mutex<RateLimiter>(move r)
 }
 
@@ -165,8 +172,22 @@ priv fn unauthenticated(req: http.Request) -> http.Response {
 // --- Sessions, CSRF, rate limit ---------------------------------------------------------------
 
 priv fn rate_ok(limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>>, req: http.Request, now: i64) -> bool {
-    let ip = client_ip(req)
-    std.sync.Shared.with_mutex(limiter, { mut r => r.take(ip, now) })
+    take_token(limiter, client_ip(req), now)
+}
+
+priv fn take_token(limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>>, key: str, now: i64) -> bool {
+    std.sync.Shared.with_mutex(limiter, { mut r => r.take(key, now) })
+}
+
+/// Takes a token for this write: `/api/sync` batches and other writes have separate buckets.
+priv fn write_ok(
+    writes: std.sync.Shared<std.sync.Mutex<RateLimiter>>,
+    sync: std.sync.Shared<std.sync.Mutex<RateLimiter>>,
+    route_id: u32,
+    user_id: str,
+    now: i64,
+) -> bool {
+    if route_id == ROUTE_SYNC { take_token(sync, user_id, now) } else { take_token(writes, user_id, now) }
 }
 
 /// The live session behind the request's cookie, if any.
@@ -284,11 +305,16 @@ priv fn finish_login(
             return server_error().with_added_header("Set-Cookie", clear)
         }
     }
-    let login = try { ergane.store.shared.upsert_user(user.sub, new_id, now)? } catch {
+    let found = try { ergane.store.shared.upsert_user(user.sub, new_id, now, state.max_users)? } catch {
         e => {
             std.Log.error("login: upsert user: $e")
             return server_error().with_added_header("Set-Cookie", clear)
         }
+    }
+    let .Some(login) = found else {
+        std.Log.warn("login: sign-up refused, MAX_USERS (${state.max_users}) reached")
+        return message(403, "Sign-ups are closed", "Ergane isn't taking new accounts right now. Try again later.")
+            .with_added_header("Set-Cookie", clear)
     }
     let profile = ergane.store.tenant.GoogleProfile {
         email: user.email.clone(),
@@ -366,6 +392,8 @@ priv fn ensure_migrated(migrated: std.sync.Shared<std.sync.Mutex<std.Set<str>>>,
 priv fn user_route(
     state: AppState,
     migrated: std.sync.Shared<std.sync.Mutex<std.Set<str>>>,
+    write_limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>>,
+    sync_limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>>,
     req: http.Request,
     now: i64,
 ) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
@@ -373,6 +401,10 @@ priv fn user_route(
     if writes && !same_origin(req, state.origin) { return forbidden() }
     let .Some(session) = current_session(req, now) else { return unauthenticated(req) }
     if writes && !csrf_ok(req, session.csrf_token) { return forbidden() }
+    if writes && !write_ok(write_limiter, sync_limiter, req.route_id, session.user_id, now) {
+        return refused(req, 429, "Slow down", "Too many changes in a short time. Wait a few seconds and try again.")
+            .with_header("Retry-After", "5")
+    }
     let user = UserCtx { user_id: session.user_id.clone(), csrf: session.csrf_token.clone() }
     if is_push_route(req.route_id) { return push_page(state, req, user, now) }
     match req.route_id {
@@ -399,7 +431,10 @@ priv fn in_tenant(
     let r = try {
         provide { sql.sqlite.Open(path, trusted: true, busy_ms: ergane.store.TENANT_BUSY_MS) } {
             ensure_migrated(migrated, user.user_id)?
-            let resp = tenant_page(req, user, error, push, now)?
+            let resp = match quota_refusal(req, now)? {
+                .Some(text) => refused(req, 409, "Limit reached", text)
+                .None => tenant_page(req, user, error, push, now)?
+            }
             let due: Option<Option<i64>> = if touches { .Some(ergane.store.tenant.next_due()?) } else { .None }
             (resp, due)
         }

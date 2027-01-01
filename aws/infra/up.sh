@@ -16,7 +16,7 @@
 # Change one later with `just secret NAME` (or `aws ssm put-parameter --overwrite`), then
 # `just restart`: ECS reads them at task start.
 #
-# Plain settings (VAPID_SUBJECT) go into the task definition when an image is given: from the
+# Plain settings (VAPID_SUBJECT, MAX_USERS) go into the task definition when an image is given: from the
 # environment when non-empty, else kept from the current revision.
 #
 # With an image the task definition is registered with it; without one the existing task
@@ -102,8 +102,10 @@ if [ -n "$IMAGE" ]; then
   log "Registering $FAMILY with $IMAGE"
   # Plain settings: a non-empty environment value wins, else the current revision's value, else empty.
   overrides='{}'
-  for name in VAPID_SUBJECT; do
+  for name in VAPID_SUBJECT MAX_USERS; do
     if [ -n "${!name:-}" ]; then value="${!name}"; else value=$(current_env "$name"); fi
+    # MAX_USERS keeps the template's value until one is set (empty would mean "default" anyway).
+    if [ "$name" = MAX_USERS ] && [ -z "$value" ]; then continue; fi
     overrides=$(jq --arg n "$name" --arg v "$value" '. + {($n): $v}' <<<"$overrides")
   done
   TASK_DEF_FILE=$(mktemp)

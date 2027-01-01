@@ -342,6 +342,8 @@ test "random sync bodies get a 4xx or a 200, never a crash" {
             let n = t.uint_span(0, 40)
             let body: str = ""
             for _ in 0..n { body.push(pieces.get_cloned(t.uint_span(0, pieces.len() - 1)) ?? "") }
+            // One batch per refill, so the per-user sync rate limit stays out of the way.
+            std.sys.Clock.TestControl.advance(std.time.millis(SYNC_REFILL_MS))
             let r = sync_raw(s, csrf, body)
             r.status == 200 || r.status == 400
         }

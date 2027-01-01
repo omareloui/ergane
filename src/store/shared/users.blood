@@ -10,15 +10,19 @@ pub struct LoginUser {
     pub created: bool
 }
 
-/// The user for `google_sub`, creating one with `new_id` on first login.
-pub fn upsert_user(google_sub: str, new_id: str, now: i64) -> LoginUser needs { sql.Db } fails { sql.Error } {
+/// The user for `google_sub`, creating one with `new_id` on first login. `None` when that
+/// would be a new user and `max_users` (> 0) accounts already exist: sign-ups are closed, but
+/// existing users still sign in.
+pub fn upsert_user(google_sub: str, new_id: str, now: i64, max_users: i64 = 0) -> Option<LoginUser> needs { sql.Db } fails { sql.Error } {
     sql.tx_write { mut tx: sql.Tx =>
         let existing = tx.scalar_opt<str>(sql"SELECT id FROM users WHERE google_sub = $google_sub")?
         if existing is .Some(id) {
-            LoginUser { id: id.clone(), created: false }
+            Option.Some(LoginUser { id: id.clone(), created: false })
+        } else if max_users > 0 && tx.scalar<i64>(sql"SELECT COUNT(*) FROM users")? >= max_users {
+            Option<LoginUser>.None
         } else {
             let _ = tx.exec(sql"INSERT INTO users(id, google_sub, created_at) VALUES($new_id, $google_sub, $now)")?
-            LoginUser { id: new_id.clone(), created: true }
+            Option.Some(LoginUser { id: new_id.clone(), created: true })
         }
     }?
 }

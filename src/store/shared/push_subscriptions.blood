@@ -6,7 +6,7 @@ namespace ergane.store.shared
 // scheduler's delete-by-endpoint after a 404/410.
 
 /// Subscriptions one user may have; the oldest go first past this.
-pub const MAX_SUBSCRIPTIONS: i64 = 20
+pub const MAX_SUBSCRIPTIONS: i64 = 10
 
 @derive(sql.Row, Eq, Show)
 pub struct Subscription {

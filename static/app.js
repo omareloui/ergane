@@ -66,6 +66,35 @@ function offerUpdate(worker) {
   document.body.append(bar);
 }
 
+// Refusals (a cap reached, too many changes at once) answer htmx with an empty error and the
+// reason in X-Ergane-Error; htmx doesn't swap error responses, so show the reason here.
+function showNotice(message) {
+  let bar = document.getElementById("notice-banner");
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "notice-banner";
+    bar.className = "update-banner";
+    bar.setAttribute("role", "alert");
+    const text = document.createElement("span");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "OK";
+    btn.addEventListener("click", () => bar.remove());
+    bar.append(text, btn);
+    document.body.append(bar);
+  }
+  bar.querySelector("span").textContent = message;
+}
+
+document.addEventListener("htmx:responseError", (ev) => {
+  const xhr = ev.detail && ev.detail.xhr;
+  if (!xhr) return;
+  const reason = xhr.getResponseHeader("X-Ergane-Error");
+  if (reason) showNotice(reason);
+  else if (xhr.status === 413) showNotice("That's too much to send at once.");
+  else if (xhr.status === 429) showNotice("Too many changes in a short time. Wait a few seconds and try again.");
+});
+
 function watchForUpdates(reg) {
   if (reg.waiting && navigator.serviceWorker.controller) offerUpdate(reg.waiting);
   reg.addEventListener("updatefound", () => {

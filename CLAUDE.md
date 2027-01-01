@@ -5,8 +5,8 @@ Plans live in `../.plans/` (outside the worktrees); `00-architecture.md` is the 
 
 ## Stack
 
-- **Blood 0.0.28** (pre-alpha, pinned via `toolchain:` in `package.blood`). Upgrade deliberately:
-  `blood rewrite --to X.Y.Z`, then `blood pkg update`.
+- **Blood 0.0.28** (pre-alpha, pinned in five places). Upgrade deliberately: see
+  [Upgrading Blood](#upgrading-blood).
 - SQLite through `sql` + `sql.sqlite` (bsqlite reimplementation: no `WITH RECURSIVE`, RIGHT/FULL
   joins, expression/partial indexes, correlated subqueries, `json_group_*`).
 - Server-rendered HTML (`html"..."` templates) + htmx + Alpine.js, vendored in `static/vendor/`.
@@ -34,7 +34,8 @@ scripts/blood test --release --tag spike --show-output src/spike/   # perf spike
 src/main.blood        config → logs → shared db open + migrate → housekeeping → serve until SIGINT/SIGTERM
 src/config.blood      Config (env + optional .env), ADDR parsing; empty/`unset` optional values = missing
 src/web/app.blood     App.Ergane router (route ids), auth wrapper, CSRF, security headers
-src/web/              auth.blood (OAuth state/PKCE cookie, rate limit), google.blood, one file per feature
+src/web/              auth.blood (OAuth state/PKCE cookie, rate limiter), google.blood, limits.blood
+                      (caps, body sizes, refusals), one file per feature
 src/views/            html components (layout + nav, pages)
 src/store/            migrations (shared + tenant sets), tenant.blood (ids, paths, delete, orphan sweep)
 src/store/shared/     shared-DB tables (users, sessions, …): fns take user_id
@@ -44,6 +45,8 @@ src/push/             VAPID/ES256, sender, scheduler (runs on the server's 5 s t
 src/spike/            spike tests (`net`- and `spike`-tagged, not run in CI)
 static/               app.css, app.js, sw.js, offline.js, offline-core.js, icons/, vendor/ (versioned)
 tests/                js/ (node tests for offline-core.js), fixtures/ (shared with Blood tests)
+scripts/              blood (Docker wrapper), vapid-keygen, loadtest.mjs (many-tenant load test)
+aws/                  README.md (runbooks), infra/ (up.sh, task definition), check-db.sh (integrity)
 ```
 
 Tests are `*_tests.blood` beside the code.
@@ -132,12 +135,52 @@ Tests are `*_tests.blood` beside the code.
   `(client_ts, index)`, start auto-stops (or ends at a later server start), earliest stop wins,
   edits/deletes last-write-wins with `updated_at = client_ts`, stops cut server sessions.
   Bad ops are rejected one by one; bad batches 400; another account's queue 409.
+  The client sends at most 200 ops per batch (`SYNC_BATCH`) and follows up at once; on 400/409
+  only that batch goes to the error list; on 429 it retries in 5 s.
 - Phase math exists twice: `src/domain/pomodoro.blood` and `static/offline-core.js`. Both run
   `tests/fixtures/pomodoro_vectors.json`; change them together. JS tests: `just test-js`.
 - `sw.js` is served with `__ERGANE_VERSION__` replaced by the commit, so each deploy installs a
   new worker that waits for the page's "Update available — Reload". Add new shell files to
   `PRECACHE`. DevTools "Offline" doesn't apply to SW fetches: stop the server to test offline.
 - Sign-out and account delete clear IndexedDB + caches before submitting (offline.js).
+
+## Limits (Phase 8)
+
+- Caps per user (`src/store/tenant/limits.blood`): 500 projects, 5,000 tasks/project, 200 entries
+  created in any 24 h (`created_at`, indexed), 100 MB in-use tenant pages. `quota_refusal`
+  (`src/web/limits.blood`) checks them inside the tenant scope before a write; deletes, stops,
+  archives and sign-out always pass. `/api/sync` checks the entry cap per op (rejected op).
+- Push devices: 10 per user, oldest dropped (`MAX_SUBSCRIPTIONS`). Accounts: `MAX_USERS`
+  (`upsert_user` refuses new users past it; existing ones still sign in).
+- Rate limits (`RateLimiter`, in-memory token buckets): sign-in per client IP, writes per user,
+  `/api/sync` per user in its own bucket. Route tests that fire many writes must advance the test
+  clock (see the sync fuzz test).
+- Body sizes: the server's `max_body` is `FORM_MAX_BODY` (16 KB, 413 before the handler runs);
+  `/api/sync` raises its own route to 256 KB via `RoutePolicy { max_body }`. A new route that
+  needs more must do the same.
+- Refusals go through `refused`: JSON for the offline API, an empty error + `X-Ergane-Error` for
+  htmx (`static/app.js` shows it), a message page otherwise. Keep that header text ASCII.
+- Logs carry user ids only: no emails, tokens, codes, endpoints or Google replies.
+- Measured locally (release, 50 tenants, 50 concurrent): RSS 10.5 → 12 MB, fds 16 → 71 → 16
+  when idle; `/track` ≈ 6.5 ms serial (tenant open + render), so ~150 req/s on the one reactor.
+
+## Upgrading Blood
+
+Releases break compatibility; never bump casually. On the `dev` branch:
+
+1. `blood update` (installs the new toolchain locally; on NixOS bump `BLOOD_VERSION` +
+   `BLOOD_SHA256_X86_64` in `scripts/dev.Dockerfile` instead — the wrapper rebuilds its image).
+2. `scripts/blood rewrite --to X.Y.Z` to preview, then `scripts/blood rewrite --to X.Y.Z --apply`.
+3. Bump `toolchain:` in `package.blood`, then `scripts/blood pkg update` (rewrites `package.lock`).
+4. `scripts/blood check`, `scripts/blood lint`, `just ci`, plus a property pass:
+   `scripts/blood test --skip-tag net --skip-tag spike --trials 5000 --guard`.
+5. Bump the other pins: `Dockerfile` (`BLOOD_VERSION`, both `BLOOD_SHA256_*` from the release's
+   checksums), `.github/workflows/test.yml` and `deploy.yml` (`setup-blood@<commit sha> # vX.Y.Z`;
+   pin the commit, not the tag).
+6. `just image` and `just image-run` (the release binary starts and `/health` answers), then
+   push to `dev` and let CI pass before `just release`.
+
+If the arm64 binary fails to start on the t4g host (CPU baseline), build with `BLOOD_CPU=generic`.
 
 ## Working rules
 

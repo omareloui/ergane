@@ -14,10 +14,21 @@ test "upsert_user creates once and then returns the same id" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let _ = ergane.store.migrate_shared()?
         let a = upsert_user("sub-1", U1, 0)?
-        assert a == LoginUser { id: U1, created: true }
+        assert a == .Some(LoginUser { id: U1, created: true })
         let b = upsert_user("sub-1", U2, 5)?
-        assert b == LoginUser { id: U1, created: false }
+        assert b == .Some(LoginUser { id: U1, created: false })
         assert sql"SELECT COUNT(*) FROM users".scalar<i64>()? == 1
+    }
+}
+
+test "past max_users new accounts are refused but existing ones still sign in" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = ergane.store.migrate_shared()?
+        assert upsert_user("sub-1", U1, 0, 1)?.is_some()
+        assert upsert_user("sub-2", U2, 0, 1)? == .None
+        assert upsert_user("sub-1", U2, 0, 1)? == .Some(LoginUser { id: U1, created: false })
+        assert upsert_user("sub-2", U2, 0, 2)?.is_some()
+        assert sql"SELECT COUNT(*) FROM users".scalar<i64>()? == 2
     }
 }
 

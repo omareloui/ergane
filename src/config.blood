@@ -19,13 +19,32 @@ pub struct Config {
     @config.Config(key: "VAPID_PRIVATE_KEY") pub vapid_private_key: Option<std.Redacted<str>>
     @config.Config(key: "VAPID_SUBJECT") pub vapid_subject: Option<str>
     @config.Config(key: "CONTACT_EMAIL") pub contact_email: Option<str>
+    /// Accounts allowed in total; sign-up is refused past it (existing users still sign in).
+    /// `0` = no cap. Bounds disk use: each tenant file is capped at 100 MB.
+    @config.Config(key: "MAX_USERS") pub max_users: Option<str>
+}
+
+/// `MAX_USERS` when unset or unreadable.
+pub const DEFAULT_MAX_USERS: i64 = 500
+
+/// The account cap: `MAX_USERS` as a non-negative integer (`0` = no cap); missing, empty or
+/// malformed falls back to `DEFAULT_MAX_USERS` (ECS passes empty values, and a bad value must not
+/// stop the server).
+pub fn Config.max_users_cap(c: Config) -> i64 {
+    max_users_of(c.max_users)
+}
+
+pub fn max_users_of(raw: Option<str>) -> i64 {
+    let .Some(v) = present(raw) else { return DEFAULT_MAX_USERS }
+    let n = std.num.parse_i64(v.trim()) ?? return DEFAULT_MAX_USERS
+    if n < 0 { DEFAULT_MAX_USERS } else { n }
 }
 
 /// Every environment key `Config` reads.
-pub const CONFIG_KEYS: [str; 15] = [
+pub const CONFIG_KEYS: [str; 16] = [
     "ADDR", "DB_PATH", "DATA_DIR", "STATIC_DIR", "ERGANE_ORIGIN", "GIT_SHA", "LOG", "LOG_FORMAT",
     "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "SESSION_SECRET",
-    "VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "VAPID_SUBJECT", "CONTACT_EMAIL",
+    "VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "VAPID_SUBJECT", "CONTACT_EMAIL", "MAX_USERS",
 ]
 
 /// Loads `.env` (if present) and then the environment; the environment wins. Optional settings
@@ -45,6 +64,7 @@ pub fn load_config() -> Config needs { std.sys.Fs, std.sys.Env } fails { config.
         vapid_private_key: present_secret(c.vapid_private_key),
         vapid_subject: present(c.vapid_subject),
         contact_email: present(c.contact_email),
+        max_users: present(c.max_users),
         ..c
     }
 }

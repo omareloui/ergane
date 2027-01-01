@@ -17,6 +17,8 @@
   const STORES = ["meta", "projects", "tasks", "entries", "ops"];
   const SYNC_EVERY_MS = 60000;
   const REFRESH_AFTER_MS = 60000;
+  // Ops per /api/sync batch (the server takes up to 500 and 256 KB); the rest follow at once.
+  const SYNC_BATCH = 200;
 
   // --- IndexedDB, as small promises --------------------------------------------------------
 
@@ -241,7 +243,8 @@
     net.syncing = true;
     try {
       const snap = await snapshot();
-      const ops = snap.ops.slice().sort((a, b) => a.seq - b.seq);
+      const queued = snap.ops.slice().sort((a, b) => a.seq - b.seq);
+      const ops = queued.slice(0, SYNC_BATCH);
       if (ops.length === 0) {
         const stale = Date.now() - (Number(snap.meta.fetched_at) || 0) > REFRESH_AFTER_MS;
         // The offline page always asks: it's how it learns the connection is back.
@@ -280,6 +283,11 @@
       }
       net.signedOut = false;
       const sentIds = new Set(sent.map((o) => o.op_id));
+      if (r.status === 429) {
+        // Rate limited: try again after the server's hint.
+        scheduleSync(5000);
+        return false;
+      }
       if (r.status === 409 || r.status === 400) {
         // Queued under another account, or a batch the server can't read: never retry blindly.
         const reason = r.status === 409 ? "queued while someone else was signed in" : "the server couldn't read it";
@@ -297,6 +305,7 @@
         await tx(["meta"], "readwrite", (s) => putMeta(s.meta, "errors", errors.slice(-50)));
       }
       await storeSnapshot(r.body.data, (o) => !sentIds.has(o.op_id));
+      if (queued.length > ops.length) scheduleSync(0);
       return true;
     } catch (_) {
       net.online = false;
@@ -311,7 +320,7 @@
     const errors = (state.meta.errors || []).slice();
     for (const o of ops) errors.push({ op_id: o.op_id, label: describe(o), reason });
     await tx(["ops", "meta"], "readwrite", async (s) => {
-      s.ops.clear();
+      for (const o of ops) s.ops.delete(o.seq);
       await putMeta(s.meta, "errors", errors.slice(-50));
     });
     await reload();

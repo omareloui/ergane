@@ -56,3 +56,13 @@ test "tenants live under DATA_DIR, defaulting to the DB_PATH directory" {
         assert load_config()?.tenants_dir() == "/srv/d/tenants"
     }
 }
+
+test "MAX_USERS: a non-negative integer, else the default" {
+    let base = provide { std.sys.Env.Test, std.sys.MemFs } { load_config()? }
+    assert base.max_users_cap() == DEFAULT_MAX_USERS
+    assert max_users_of(.None) == DEFAULT_MAX_USERS
+    let cases: Vec<(str, i64)> = [("0", 0), ("1200", 1200), (" 7 ", 7), ("", DEFAULT_MAX_USERS), ("unset", DEFAULT_MAX_USERS), ("-3", DEFAULT_MAX_USERS), ("lots", DEFAULT_MAX_USERS)]
+    for (v, want) in cases {
+        assert max_users_of(.Some(v.clone())) == want
+    }
+}

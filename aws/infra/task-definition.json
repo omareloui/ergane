@@ -20,6 +20,7 @@
         { "name": "ERGANE_ORIGIN", "value": "https://ergane.omareloui.com" },
         { "name": "VAPID_SUBJECT", "value": "" },
         { "name": "CONTACT_EMAIL", "value": "contact@omareloui.com" },
+        { "name": "MAX_USERS", "value": "500" },
         { "name": "LOG", "value": "info" }
       ],
       "secrets": [

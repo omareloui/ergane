@@ -108,6 +108,7 @@ priv fn app_state(cfg: Config, tenants_dir: str) -> ergane.web.AppState needs { 
         google,
         session_secret,
         contact_email: cfg.contact_email.clone(),
+        max_users: cfg.max_users_cap(),
     }
 }
 
@@ -134,7 +135,7 @@ priv fn vapid_of(cfg: Config) -> Option<ergane.push.Vapid> needs { std.Log } {
     }
 }
 
-priv fn run(cfg: Config, addr: ListenAddr) -> u8 needs { http.App, http.Client, sql.Db, std.sys.Host, std.Log } {
+priv fn run(cfg: Config, addr: ListenAddr) -> u8 needs { http.App, http.Client, sql.Db, sql.sqlite.Sqlite, std.sys.Host, std.Log } {
     let applied = try { ergane.store.migrate_shared()? } catch {
         e => {
             std.Log.error("migrations failed: $e")
@@ -180,13 +181,17 @@ priv fn housekeeping(tenants_dir: str) needs { sql.Db, std.sys.Host, std.Log } {
 }
 
 /// Serves until SIGINT/SIGTERM; every `TICK_MS` the scheduler moves due timers and pushes.
-priv fn serve(cfg: Config, addr: ListenAddr, mut sched: ergane.push.Scheduler) needs { http.App, http.Client, sql.Db, std.sys.Host, std.Log } fails { std.sys.IoError, http.RouteConflict } {
+priv fn serve(cfg: Config, addr: ListenAddr, mut sched: ergane.push.Scheduler) needs { http.App, http.Client, sql.Db, sql.sqlite.Sqlite, std.sys.Host, std.Log } fails { std.sys.IoError, http.RouteConflict } {
     let listener = http.listen_on(addr.ip, addr.port)?
     defer { std.sys.Net.close(move listener) ?? () }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
     std.Log.info("listening on ${cfg.addr} (commit ${cfg.git_sha})")
-    let options = http.ServeOptions { drain_ms: 5_000, tick_ms: .Some(ergane.push.TICK_MS) }
+    let options = http.ServeOptions {
+        drain_ms: 5_000,
+        tick_ms: .Some(ergane.push.TICK_MS),
+        config: http.Config { max_body: ergane.web.FORM_MAX_BODY },
+    }
     http.serve_on_signals(listener, signals, options, { _ =>
         let report = sched.tick(ergane.store.now_ms())
         if report.advanced > 0 || report.pushed > 0 || report.dropped > 0 {

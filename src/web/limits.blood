@@ -1,0 +1,72 @@
+namespace ergane.web
+
+// Abuse limits for open sign-ups. Per-user caps (`ergane.store.tenant` limits) are checked here,
+// inside the tenant scope, before a write runs; per-user write rate limits are in `user_route`;
+// request body sizes are capped by the server (`ergane.serve_options`). `/api/sync` checks the
+// daily entry cap per op instead (`ergane.store.tenant.apply_sync`).
+
+/// Largest request body for every route but `/api/sync` (the server's `max_body`; past it the
+/// server answers 413 before the handler runs). Forms and push subscriptions are a few KB.
+pub const FORM_MAX_BODY: u64 = 16 * 1024
+
+/// Header carrying a refusal's text to htmx requests (`static/app.js` shows it), since htmx
+/// doesn't swap error responses. Plain ASCII only.
+pub const ERROR_HEADER: str = "X-Ergane-Error"
+
+/// Routes that start a running entry or add one.
+pub fn starts_entry(id: u32) -> bool {
+    id == ROUTE_TIMER_START || id == ROUTE_TASK_START || id == ROUTE_ENTRY_CREATE
+        || id == ROUTE_TASK_POMODORO || id == ROUTE_TASK_COUNTDOWN
+}
+
+/// Writes that are allowed past the file-size cap: they remove or end things, so a user at the
+/// cap can still tidy up and stop a timer.
+pub fn frees_space(id: u32) -> bool {
+    id == ROUTE_TASK_DELETE || id == ROUTE_TASK_DELETE_POST || id == ROUTE_ENTRY_DELETE
+        || id == ROUTE_ENTRY_DELETE_POST || id == ROUTE_TIMER_STOP || id == ROUTE_SESSION_STOP
+        || id == ROUTE_SESSION_SKIP || id == ROUTE_PROJECT_ARCHIVE || id == ROUTE_CLIENT_ARCHIVE
+        || id == ROUTE_CATEGORY_ARCHIVE || id == ROUTE_ACCOUNT_DELETE || id == ROUTE_LOGOUT
+}
+
+/// Why this write can't run (a cap is reached), or `None`. Runs inside the tenant scope.
+pub fn quota_refusal(req: http.Request, now: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let id = req.route_id
+    if req.method() is .Get | .Head { return .None }
+    // Sync is bounded per op by the daily entry cap, and must keep delivering offline stops.
+    if id == ROUTE_SYNC || frees_space(id) { return .None }
+    if ergane.store.tenant.tenant_bytes()? > ergane.store.tenant.MAX_TENANT_BYTES {
+        return .Some("Your account has reached its 100 MB storage limit. Write to the address on the privacy page to raise it.")
+    }
+    if id == ROUTE_PROJECT_CREATE && ergane.store.tenant.count_projects()? >= ergane.store.tenant.MAX_PROJECTS {
+        return .Some("You have 500 projects, the most Ergane allows.")
+    }
+    if id == ROUTE_TASK_CREATE {
+        if req.param(0) is .Some(pid) {
+            if ergane.store.tenant.count_tasks(pid)? >= ergane.store.tenant.MAX_TASKS_PER_PROJECT {
+                return .Some("This project has 5,000 tasks, the most Ergane allows. Start a new project.")
+            }
+        }
+    }
+    if starts_entry(id) {
+        let since = now - ergane.store.tenant.ENTRY_WINDOW_MS
+        if ergane.store.tenant.entries_created_since(since)? >= ergane.store.tenant.MAX_ENTRIES_PER_DAY {
+            return .Some("You've added 200 entries in the last 24 hours, the most Ergane allows. Try again later.")
+        }
+    }
+    .None
+}
+
+/// A refused request: JSON for the offline API, an empty response with `X-Ergane-Error` for
+/// htmx, a message page otherwise.
+pub fn refused(req: http.Request, status: u16, title: str, text: str) -> http.Response {
+    if is_offline_api(req.route_id) {
+        let code = if status == 429 { "rate_limited" } else { "limit_reached" }
+        return http.Response.bytes(status, std.bytes.of_str("{\"error\":\"$code\"}"))
+            .with_content_type("application/json")
+            .with_header("Cache-Control", "no-store")
+    }
+    if req.header("HX-Request").is_some() {
+        return http.Response.empty(status).with_header(ERROR_HEADER, text).with_header("Cache-Control", "no-store")
+    }
+    message(status, title, text)
+}

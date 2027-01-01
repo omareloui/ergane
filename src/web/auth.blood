@@ -113,10 +113,12 @@ pub fn clear_cookie(name: str, secure: bool) -> str {
     http.Cookie.format(name, "", http.CookieOptions { secure, max_age: .Some(0) }) ?? "$name=; Path=/; Max-Age=0"
 }
 
-/// Per-key token buckets (in memory, per process). Capacity `RATE_BURST`, one token back every
-/// `RATE_REFILL_MS`. The table is cleared when it grows past `RATE_MAX_KEYS`.
+/// Per-key token buckets (in memory, per process). Capacity `burst`, one token back every
+/// `refill_ms`. The table is cleared when it grows past `RATE_MAX_KEYS`.
 pub struct RateLimiter {
     buckets: std.SecureMap<str, Bucket>
+    burst: u64
+    refill_ms: i64
 }
 
 @derive(Copy)
@@ -125,24 +127,32 @@ priv struct Bucket {
     last_ms: i64
 }
 
+/// Sign-in (`/auth/*`), per client address.
 pub const RATE_BURST: u64 = 20
 pub const RATE_REFILL_MS: i64 = 3_000
+/// Signed-in writes (forms, htmx posts), per user: a burst of clicks, then 2 a second.
+pub const WRITE_BURST: u64 = 60
+pub const WRITE_REFILL_MS: i64 = 500
+/// `POST /api/sync`, per user: the offline page flushes on load and on reconnect.
+pub const SYNC_BURST: u64 = 20
+pub const SYNC_REFILL_MS: i64 = 5_000
 const RATE_MAX_KEYS: u64 = 4_096
 
-pub fn RateLimiter.new() -> RateLimiter needs { std.sys.Random } fails { std.sys.IoError } {
-    RateLimiter { buckets: std.SecureMap.new<str, Bucket>()? }
+pub fn RateLimiter.new(burst: u64, refill_ms: i64) -> RateLimiter needs { std.sys.Random } fails { std.sys.IoError } {
+    RateLimiter { buckets: std.SecureMap.new<str, Bucket>()?, burst, refill_ms: std.num.max(refill_ms, 1) }
 }
 
 /// Takes one token for `key` at `now`; false when the bucket is empty.
 pub fn RateLimiter.take(mut r: RateLimiter, key: str, now: i64) -> bool {
+    let burst = r.burst
     if r.buckets.len() >= RATE_MAX_KEYS && !r.buckets.contains_str(key) { r.buckets.clear() }
-    let b = r.buckets.get_cloned_str(key) ?? Bucket { tokens: RATE_BURST, last_ms: now }
+    let b = r.buckets.get_cloned_str(key) ?? Bucket { tokens: burst, last_ms: now }
     let elapsed = if now > b.last_ms { now - b.last_ms } else { 0 }
-    let refill = (elapsed / RATE_REFILL_MS).to_u64()
-    let tokens = std.num.min(RATE_BURST, b.tokens + std.num.min(refill, RATE_BURST))
-    let last_ms = if refill > 0 { b.last_ms + refill.to_i64() * RATE_REFILL_MS } else { b.last_ms }
+    let refill = (elapsed / r.refill_ms).to_u64()
+    let tokens = std.num.min(burst, b.tokens + std.num.min(refill, burst))
+    let last_ms = if refill > 0 { b.last_ms + refill.to_i64() * r.refill_ms } else { b.last_ms }
     let ok = tokens > 0
     let left = if ok { tokens - 1 } else { 0 }
-    r.buckets.insert(key.clone(), Bucket { tokens: left, last_ms: if tokens >= RATE_BURST { now } else { last_ms } })
+    r.buckets.insert(key.clone(), Bucket { tokens: left, last_ms: if tokens >= burst { now } else { last_ms } })
     ok
 }

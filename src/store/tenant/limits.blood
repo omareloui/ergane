@@ -1,0 +1,45 @@
+namespace ergane.store.tenant
+
+// Per-user caps (open sign-ups: one account must not fill the shared disk). The web layer
+// checks them before a write (`ergane.web.quota_refusal`); sync checks entries per op. Counts
+// include archived and deleted rows: they still take space.
+
+/// Projects per user.
+pub const MAX_PROJECTS: i64 = 500
+/// Tasks per project.
+pub const MAX_TASKS_PER_PROJECT: i64 = 5_000
+/// Entries created in any 24 hours (timer starts, pomodoro/countdown starts, manual entries,
+/// synced offline ones). Phase entries the scheduler adds don't count.
+pub const MAX_ENTRIES_PER_DAY: i64 = 200
+/// Tenant file size past which writes that add data are refused.
+pub const MAX_TENANT_BYTES: i64 = 100 * 1024 * 1024
+/// The window `MAX_ENTRIES_PER_DAY` counts over.
+pub const ENTRY_WINDOW_MS: i64 = 24 * 60 * 60 * 1000
+
+pub fn count_projects() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM projects".scalar<i64>()?
+}
+
+pub fn count_tasks(project_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM tasks WHERE project_id = $project_id".scalar<i64>()?
+}
+
+/// Entries created at or after `since`, deleted ones included (indexed on `created_at`).
+pub fn entries_created_since(since: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM time_entries WHERE created_at >= $since".scalar<i64>()?
+}
+
+/// The same count inside a write transaction (sync applies a batch in one).
+pub fn entries_created_since_in(tx: sql.Tx, since: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT COUNT(*) FROM time_entries WHERE created_at >= $since")?
+}
+
+/// Bytes the tenant file holds in use: `(page_count - freelist_count) * page_size` (free pages
+/// left by deletes don't count; the WAL isn't counted, the daily checkpoint folds it in).
+pub fn tenant_bytes() -> i64 needs { sql.Db } fails { sql.Error } {
+    let pages = sql"PRAGMA page_count".scalar<i64>()?
+    let free = sql"PRAGMA freelist_count".scalar<i64>()?
+    let size = sql"PRAGMA page_size".scalar<i64>()?
+    let used = if pages > free { pages - free } else { 0 }
+    (try used.checked_mul(size)).ok() ?? std.i64.MAX
+}

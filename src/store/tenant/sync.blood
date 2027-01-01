@@ -155,6 +155,11 @@ priv fn apply_one(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64, cap: i64) -> O
     }
 }
 
+/// Whether another entry fits under `MAX_ENTRIES_PER_DAY` (entries are created at `now`).
+priv fn room_for_entry(tx: sql.Tx, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    entries_created_since_in(tx, now - ENTRY_WINDOW_MS)? < MAX_ENTRIES_PER_DAY
+}
+
 /// The task's rate info when time can be tracked on it, else why not.
 priv fn trackable_task(tx: sql.Tx, task_id: str) -> Result<TaskRateInfo, str> needs { sql.Db } fails { sql.Error } {
     let .Some(info) = tx.query_opt<TaskRateInfo>(sql"${sql.frag(TASK_RATE_SELECT)} WHERE t.id = $task_id")? else {
@@ -166,6 +171,7 @@ priv fn trackable_task(tx: sql.Tx, task_id: str) -> Result<TaskRateInfo, str> ne
 
 priv fn apply_start(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64, cap: i64) -> OpResult needs { sql.Db } fails { sql.Error } {
     if entry_state(tx, op.entry_id)?.is_some() { return result(op.op_id, "ignored", "entry exists") }
+    if !room_for_entry(tx, now)? { return result(op.op_id, "rejected", "daily entry limit reached") }
     let info = match trackable_task(tx, op.task_id)? {
         .Ok(i) => i
         .Err(why) => return result(op.op_id, "rejected", why)
@@ -231,6 +237,7 @@ priv fn apply_stop(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64, cap: i64) -> 
 
 priv fn apply_create(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64) -> OpResult needs { sql.Db } fails { sql.Error } {
     if entry_state(tx, op.entry_id)?.is_some() { return result(op.op_id, "ignored", "entry exists") }
+    if !room_for_entry(tx, now)? { return result(op.op_id, "rejected", "daily entry limit reached") }
     let info = match trackable_task(tx, op.task_id)? {
         .Ok(i) => i
         .Err(why) => return result(op.op_id, "rejected", why)

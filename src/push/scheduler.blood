@@ -75,7 +75,7 @@ priv struct Visit {
 
 /// One scheduler pass at wall-clock `now` (unix ms). Failures are logged, never raised: the
 /// server keeps serving.
-pub fn Scheduler.tick(mut s: Scheduler, now: i64) -> TickReport needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.Log } {
+pub fn Scheduler.tick(mut s: Scheduler, now: i64) -> TickReport needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.Log } {
     let report = TickReport { users: 0, advanced: 0, pushed: 0, dropped: 0 }
     s.resend(mut report, now)
     let due = try { ergane.store.shared.due_users(now, USERS_PER_TICK)? } catch {
@@ -227,7 +227,7 @@ priv fn tenant_next_due(dir: str, user_id: str) -> Option<Option<i64>> needs { s
 
 /// Daily: expired sessions (shared), week-old notifications, month-old sync op ids and a WAL checkpoint per tenant, and
 /// a checkpoint of the shared DB.
-pub fn housekeeping(dir: str, now: i64) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+pub fn housekeeping(dir: str, now: i64) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     try {
         let n = ergane.store.shared.purge_expired_sessions(now)?
         std.Log.info("housekeeping: expired sessions purged: $n")
@@ -245,6 +245,10 @@ pub fn housekeeping(dir: str, now: i64) needs { sql.Db, std.sys.Fs, std.sys.Cloc
         purged = purged + tenant_housekeeping(dir, id, now)
     }
     std.Log.info("housekeeping: old notifications purged: $purged")
+    // bsqlite refuses commits past ~1 GiB of WAL: fold the shared WAL back daily too.
+    try { let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)? } catch {
+        e => std.Log.error("housekeeping: shared checkpoint failed: $e")
+    }
 }
 
 priv fn tenant_housekeeping(dir: str, user_id: str, now: i64) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {

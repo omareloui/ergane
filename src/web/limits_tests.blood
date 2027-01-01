@@ -1,0 +1,138 @@
+namespace ergane.web
+
+// Route-level tests for the Phase 8 abuse limits: sign-up cap, per-user caps, write rate limits.
+// Helpers live in app_tests, domain_tests, tracking_tests, sessions_tests and offline_tests.
+
+/// Fills `user`'s tenant with `n` finished entries on `task` created at `now`.
+priv fn seed_entries(s: str, task: str, n: i64) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.NotFound, ergane.store.BadTenantId } {
+    let path = ergane.store.tenant_path(TENANTS, user_of(s)?)?
+    let now = ergane.store.now_ms()
+    let start = now - 3_600_000
+    provide { sql.sqlite.Open(path, trusted: true, busy_ms: 100) } {
+        for i in 0..n {
+            let id = "seed-$i"
+            let _ = sql"""
+                INSERT INTO time_entries(id, task_id, started_at, ended_at, source, rate, note, flagged, created_at, updated_at)
+                VALUES($id, $task, $start, $start, 'manual', NULL, NULL, 0, $now, $now)
+                """.exec()?
+        }
+    }
+}
+
+/// Copies `project` until the tenant holds `n` projects.
+priv fn seed_projects(s: str, project: str, n: i64) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.NotFound, ergane.store.BadTenantId } {
+    let path = ergane.store.tenant_path(TENANTS, user_of(s)?)?
+    provide { sql.sqlite.Open(path, trusted: true, busy_ms: 100) } {
+        let have = ergane.store.tenant.count_projects()?
+        for i in have..n {
+            let id = "seed-project-$i"
+            let _ = sql"""
+                INSERT INTO projects(id, client_id, category_id, name, notes, billing, currency, hourly_rate, fixed_price, rounding_min, archived_at, created_at)
+                SELECT $id, client_id, category_id, name, notes, billing, currency, hourly_rate, fixed_price, rounding_min, archived_at, created_at
+                FROM projects WHERE id = $project
+                """.exec()?
+        }
+    }
+}
+
+test "past MAX_USERS new accounts are refused, existing ones still sign in" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(AppState { max_users: 1, ..test_state() }) } {
+        let _ = ergane.store.migrate_shared()?
+        let _ = sign_in("sub-a", "a@x.com")?
+        google_says("sub-b", "b@x.com", true)
+        let (state, cookie) = begin_login()?
+        let r = http.call(.Get, "/oauth/google/redirect?state=$state&code=c0de", "Cookie: $OAUTH_COOKIE=$cookie")
+        assert r.status == 403
+        assert body_text(r).contains("Sign-ups are closed")
+        assert cookie_from(r, SESSION_COOKIE).is_none()
+        assert count(sql"SELECT COUNT(*) FROM users")? == 1
+        assert tenant_files()? == 1
+        // The existing user isn't affected.
+        let _ = sign_in("sub-a", "a@x.com")?
+    }
+}
+
+test "200 entries a day: starts and manual entries are refused past it, stops still work" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, _) = website(s, csrf)?
+        assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
+        seed_entries(s, design, ergane.store.tenant.MAX_ENTRIES_PER_DAY - 1)?
+        // At the cap now: htmx gets an empty 409 carrying the reason, forms a message page.
+        let r = htmx_post("/timer/start", s, csrf, "task_id=$design")
+        assert r.status == 409
+        assert (r.header(ERROR_HEADER) ?? "").contains("200 entries")
+        assert htmx_post("/tasks/$design/pomodoro", s, csrf, "").status == 409
+        let m = post_as("/entries/new", s, csrf, "task_id=$design&date=2026-03-30&start=08:00&end=08:30&duration=&note=")
+        assert m.status == 409
+        assert body_text(m).contains("200 entries")
+        // Offline ops hit the same cap, one by one.
+        let acct = snapshot_of(s)?.account
+        let t0 = ergane.store.now_ms()
+        let rs = sync_ok(s, csrf, acct, [J { op: OP1, kind: "start", ts: t0, entry: .Some(E1), task: .Some(design.clone()), start: .Some(t0) }])?
+        assert statuses(rs) == ["rejected"]
+        // Stopping is never capped.
+        assert htmx_post("/timer/stop", s, csrf, "").status == 200
+        // A day later there's room again.
+        advance_min(24 * 60 + 1)
+        assert htmx_post("/timer/start", s, csrf, "task_id=$design").status == 200
+    }
+}
+
+test "500 projects per user" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (p, _, _) = website(s, csrf)?
+        seed_projects(s, p, ergane.store.tenant.MAX_PROJECTS)?
+        let body = "name=More&client_id=&category_id=&billing=hourly&currency=USD&hourly_rate=25&fixed_price=&rounding_min=0&notes="
+        let r = post_as("/projects", s, csrf, body)
+        assert r.status == 409
+        assert body_text(r).contains("500 projects")
+        // Another user has their own count.
+        let b = sign_in("sub-b", "b@x.com")?
+        assert post_as("/projects", b, csrf_of(b)?, body).status == 303
+    }
+}
+
+test "writes are rate limited per user; sync has its own bucket" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let a = sign_in("sub-a", "a@x.com")?
+        let ca = csrf_of(a)?
+        let b = sign_in("sub-b", "b@x.com")?
+        let cb = csrf_of(b)?
+        for _ in 0..WRITE_BURST {
+            assert htmx_post("/timer/stop", a, ca, "").status == 200
+        }
+        let r = htmx_post("/timer/stop", a, ca, "")
+        assert r.status == 429
+        assert r.header("Retry-After") == .Some("5")
+        assert r.header(ERROR_HEADER).is_some()
+        // Reads and other users aren't affected; sync still has tokens.
+        assert get_as("/track", a).status == 200
+        assert htmx_post("/timer/stop", b, cb, "").status == 200
+        let acct = snapshot_of(a)?.account
+        let none: Vec<J> = []
+        let _ = sync_ok(a, ca, acct, none)?
+        // Tokens come back.
+        std.sys.Clock.TestControl.advance(std.time.millis(WRITE_REFILL_MS))
+        assert htmx_post("/timer/stop", a, ca, "").status == 200
+    }
+}
+
+test "rate limiter: burst, refill, separate keys" {
+    provide { std.sys.Random.Live } {
+        let r = RateLimiter.new(2, 1_000)?
+        assert r.take("a", 0) && r.take("a", 0) && !r.take("a", 999)
+        assert r.take("b", 999)
+        assert r.take("a", 1_000) && !r.take("a", 1_000)
+        assert r.take("a", 5_000) && r.take("a", 5_000) && !r.take("a", 5_000)
+    }
+}

@@ -14,7 +14,8 @@ const OFFLINE_DAYS: i64 = 7
 
 pub fn offline_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/api/offline-data", ROUTE_OFFLINE_DATA)?
-    b.add(.Post, "/api/sync", ROUTE_SYNC)?
+    // The one route allowed past `FORM_MAX_BODY`.
+    b.add(.Post, "/api/sync", ROUTE_SYNC, http.RoutePolicy { max_body: .Some(ergane.domain.MAX_SYNC_BYTES) })?
     b.add(.Get, "/offline", ROUTE_OFFLINE)?
 }
 
