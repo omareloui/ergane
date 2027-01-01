@@ -517,6 +517,63 @@ function motion(scope) {
   for (const el of all("details[data-open-key]")) {
     if (openBlocks.has(el.dataset.openKey)) el.open = true;
   }
+  if (tilesOn && all(".tiles .card").length) {
+    tileWatch();
+    for (const el of all(".tiles .card")) tileObserver.observe(el);
+  }
+}
+// Dashboard tiles where CSS can't drive them from scroll (no animation-timeline: view(), e.g.
+// Firefox, older Safari): [data-tile] is "below" (hidden, reveals when scrolled to), "in", or
+// "above" (stacked away). A tile already on screen at first sight starts "in" and never flashes.
+// The observed area excludes what the sticky topbar and the fixed tab bar/dock cover, so the
+// reveal plays where it can be seen; it's rebuilt when that changes (dock shown/hidden, resize).
+const tilesOn =
+  "IntersectionObserver" in window &&
+  !(window.CSS && CSS.supports && CSS.supports("animation-timeline", "view()")) &&
+  !matchMedia("(prefers-reduced-motion: reduce)").matches;
+let tileObserver = null;
+let tileMargin = "";
+function tileInsets() {
+  let top = 0;
+  const bar = document.querySelector(".topbar");
+  if (bar && getComputedStyle(bar).position === "sticky") top = Math.max(0, bar.getBoundingClientRect().bottom);
+  let edge = window.innerHeight;
+  for (const el of document.querySelectorAll(".tabbar, .dock")) {
+    const r = el.getBoundingClientRect();
+    if (r.height && getComputedStyle(el).position === "fixed") edge = Math.min(edge, r.top);
+  }
+  return `-${Math.round(top)}px 0px -${Math.round(window.innerHeight - edge)}px 0px`;
+}
+function tileWatch() {
+  const m = tileInsets();
+  if (tileObserver && m === tileMargin) return;
+  const old = tileObserver;
+  tileMargin = m;
+  tileObserver = new IntersectionObserver(
+    (entries) => {
+      for (const e of entries) {
+        if (!e.target.isConnected) {
+          tileObserver.unobserve(e.target);
+          continue;
+        }
+        const root = e.rootBounds;
+        const above = root ? e.boundingClientRect.top < root.top : e.boundingClientRect.top < 0;
+        e.target.dataset.tile = e.isIntersecting ? "in" : above ? "above" : "below";
+      }
+    },
+    { rootMargin: m, threshold: 0.1 },
+  );
+  if (old) {
+    old.disconnect();
+    for (const el of document.querySelectorAll(".tiles .card")) tileObserver.observe(el);
+  }
+}
+if (tilesOn) {
+  let t = 0;
+  window.addEventListener("resize", () => {
+    clearTimeout(t);
+    t = setTimeout(() => document.querySelector(".tiles") && tileWatch(), 150);
+  });
 }
 const justDone = new Set();
 const openBlocks = new Set();

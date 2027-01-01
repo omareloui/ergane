@@ -381,9 +381,21 @@
   @keyframes fade { from { opacity: 0; } }
   @media (hover: hover) and (pointer: fine) { a.card:hover { translate: 0 -2px; } }
   @supports (animation-timeline: view()) {
-    .stack-scroll > .card { animation: stack linear both; animation-timeline: view(); animation-range: exit 0% exit 100%; }
+    .tiles { --tile-in: calc(64px + env(safe-area-inset-top)) calc(var(--tab-h) + var(--dock-h) + env(safe-area-inset-bottom) + var(--s-2)); }
+    @media (min-width: 48rem) { .tiles { --tile-in: 0px calc(var(--dock-h) + var(--s-4)); } }
+    .tiles .card { animation: tile linear both; animation-timeline: view(block var(--tile-in)); }
   }
-  @keyframes stack { to { scale: 0.94; filter: blur(3px); } }
+  /* No view timelines: app.js sets [data-tile]. */
+  @supports not (animation-timeline: view()) {
+    .tiles .card[data-tile] { transition: all var(--d-3) var(--ease-out); }
+    .tiles .card[data-tile="below"] { opacity: 0; scale: 0.96; filter: blur(6px); }
+    .tiles .card[data-tile="above"] { scale: 0.94; filter: blur(3px); }
+  }
+  /* Dashboard cards: reveal in, stack out. No translate (hover owns it). */
+  @keyframes tile {
+    entry 0% { opacity: 0; scale: 0.96; filter: blur(6px); } entry 100%, exit 0% { opacity: 1; scale: 1; filter: none; }
+    exit 100% { scale: 0.94; filter: blur(3px); }
+  }
   /* No View Transitions: swapped content fades and rises, deletes (swap:150ms) fade out. */
   @supports not (view-transition-name: none) {
     [id] { transition: opacity var(--d-3) var(--ease-out), translate var(--d-3) var(--ease-out); }
@@ -423,7 +435,7 @@
     *, *::before, *::after { transition-duration: 1ms !important; }
     .btn:active, a.card:hover { transform: none; translate: none; }
     [data-stagger] > *, .toast, dialog.sheet[open], .csel-pop:popover-open { animation: fade var(--d-1) both !important; }
-    .stack-scroll > .card, [data-done] *, .card.glow::before, .card.glow::after { animation: none !important; }
+    .tiles .card, [data-done] *, .card.glow::before, .card.glow::after { animation: none !important; }
     ::view-transition-group(*) { animation: none; }
   }
 }

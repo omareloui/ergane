@@ -294,7 +294,7 @@ priv fn bento(v: DashboardView) -> html.Html {
     cards.push(stat("Estimates", ergane.domain.accuracy_text(v.accuracy), "accuracy", acc_sub, false))
     let n = d.tally.entries
     cards.push(stat("Entries", "$n", "entries", html.Html.empty(), false))
-    html"<div class=\"g-2 md:g-3 gap-3\" data-stagger>$cards</div>"
+    html"<div class=\"g-2 md:g-3 gap-3\">$cards</div>"
 }
 
 /// A neighbour's tracked-vs-planned percentage beside the ring.
@@ -380,25 +380,26 @@ priv fn project_rows(d: ergane.domain.Dashboard, r: ergane.domain.Range) -> html
     html"""
         <section class="span-all">
         <h2 class="mb-2">By project</h2>
-        <ul class="grid md:g-2 gap-3" data-stagger>$rows</ul>
+        <ul class="grid md:g-2 gap-3">$rows</ul>
         </section>
         """
 }
 
 /// `/dashboard`: range control, LED hero with neighbours, bento, tracked-vs-planned ring, hours
-/// chart, breakdowns. Cards stack as they scroll away (`.stack-scroll`, progressive).
+/// chart, breakdowns. Every card reveals as it scrolls in and stacks as it scrolls away
+/// (`.tiles`, progressive).
 pub fn dashboard_page(v: DashboardView, nav: NavUser) -> html.Html {
     let d = v.dashboard
     let content = if d.tally.entries == 0 {
         html"""
-            <div class="col gap-4 stack-scroll">
+            <div class="col gap-4">
             ${plan_ring(v)}
             </div>
             """
     } else {
         html"""
             ${bento(v)}
-            <div class="col gap-4 stack-scroll">
+            <div class="col gap-4">
             ${plan_ring(v)}
             <section class="card min-0"><h2 class="mb-2">Hours</h2>${hours_chart(v.chart)}</section>
             ${group_list("By category", d.categories, true)}
@@ -411,7 +412,7 @@ pub fn dashboard_page(v: DashboardView, nav: NavUser) -> html.Html {
     let body = html"""
         <main>
         ${topbar("Dashboard", html"<a class=\"btn\" href=\"/entries?$q\">${icon("clock")}Entries</a>")}
-        <div id="report" class="col gap-4">
+        <div id="report" class="col gap-4 tiles">
         ${range_seg("/dashboard", v.range, html.Html.empty())}
         ${dashboard_hero(v)}
         $content
