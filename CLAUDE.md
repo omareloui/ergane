@@ -27,6 +27,8 @@ scripts/blood test --release --tag spike --show-output src/spike/   # perf spike
 `justfile` wraps these plus image and prod ops (`just` lists them; needs casey/just, not justbuild).
 
 `scripts/blood run` serves on `127.0.0.1:3300` (host networking). Copy `.env.example` to `.env`.
+`just watch` (`scripts/blood watch`) = `run`, restarted by entr when `src/`, `package.*` or `.env`
+change (`static/` is served from disk: reload the page).
 
 ## Layout
 
