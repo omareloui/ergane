@@ -465,11 +465,11 @@ priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>, push: 
         .None => ("", "", "UTC", "system")
     }
     let avatar: Option<str> = if ergane.store.tenant.has_avatar()? { .Some(AVATAR_PATH) } else { .None }
-    // `/track` shows the running timer itself; `/timer/bar` is the bar alone.
-    let bar = req.route_id != ROUTE_TRACK
-    let timer: Option<ergane.views.TimerBarView> = if bar || req.route_id == ROUTE_SESSION_CURRENT { running_bar(now)? } else { .None }
+    // Every page carries the timer dock; htmx writes answer without a page, so skip its queries.
+    let page_read = (req.method() is .Get | .Head) || !is_htmx(req)
+    let dock: Option<ergane.views.DockView> = if page_read { .Some(dock_view(now)?) } else { .None }
     let nav = ergane.views.NavUser {
-        name: name.clone(), avatar_url: avatar, csrf: user.csrf.clone(), timer, bar, push, theme,
+        name: name.clone(), avatar_url: avatar, csrf: user.csrf.clone(), dock, push, theme,
         section: nav_section(req.route_id),
     }
     if is_domain_route(req.route_id) { return domain_page(req, nav, now)? }

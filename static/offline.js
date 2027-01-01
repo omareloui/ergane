@@ -19,6 +19,8 @@
   const REFRESH_AFTER_MS = 60000;
   // Ops per /api/sync batch (the server takes up to 500 and 256 KB); the rest follow at once.
   const SYNC_BATCH = 200;
+  // How long after a stop the dock offers to resume it (the server's RESUME_WINDOW_MS).
+  const RESUME_MS = 12 * 3600 * 1000;
 
   // --- IndexedDB, as small promises --------------------------------------------------------
 
@@ -675,7 +677,17 @@
       },
       get runningCaption() {
         const s = this.session;
-        if (!s) return "Running";
+        const r = this.resumable;
+        if (r) {
+          const zone = tz();
+          const day = C.localDate(zone, this.t);
+          let ms = 0;
+          for (const e of state.entries) {
+            if (e.task_id === r.task_id && C.localDate(zone, e.started_at) === day) ms += Math.max(0, e.ended_at - e.started_at);
+          }
+          return `${taskInfo(r.task_id).project} · today ${C.formatDuration(ms)}`;
+        }
+        if (!s) return this.runningProject;
         const st = this.sessionState;
         const label = C.phaseLabel(s.kind, st.phase);
         return s.kind === "pomodoro" && st.phase === "work" ? `${label} · cycle ${st.cycle}` : label;
@@ -689,6 +701,37 @@
       get clockClass() {
         const r = this.running;
         return { warn: !this.session && !!r && this.t - r.started_at > capMs() };
+      },
+      get canPause() {
+        return !!this.running && !this.session;
+      },
+      /** The entry stopped last today (≤ 12 h ago) while nothing runs: the dock's Resume row. */
+      get resumable() {
+        if (this.tick < 0 || this.hasRunning) return null;
+        const zone = tz();
+        const t = this.t;
+        const day = C.localDate(zone, t);
+        let last = null;
+        for (const e of state.entries) {
+          if (e.ended_at == null || e.ended_at < t - RESUME_MS || C.localDate(zone, e.started_at) !== day) continue;
+          if (!last || e.ended_at > last.ended_at) last = e;
+        }
+        return last && state.tasks.some((x) => x.id === last.task_id && x.startable) ? last : null;
+      },
+      get hasResume() {
+        return !!this.resumable;
+      },
+      get hasDock() {
+        return this.hasRunning || this.hasResume;
+      },
+      get dockTitle() {
+        const r = this.resumable;
+        return r ? taskInfo(r.task_id).title : this.runningTitle;
+      },
+      async resume() {
+        const r = this.resumable;
+        if (!r) return;
+        await queue([{ kind: "start", entry_id: C.newId(), task_id: r.task_id, started_at: now(), source: "timer" }], { local_session: null, session: null });
       },
       get canSkip() {
         const s = this.session;

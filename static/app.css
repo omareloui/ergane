@@ -14,7 +14,8 @@
 }
 
 @layer tokens {
-  :root {
+  /* .dock stays dark: light overrides match :root only. */
+  :root, .dock {
     color-scheme: dark;
     --bg: #0b0b0f; --surface-1: #141419; --surface-2: #1c1c23; --surface-3: #26262f;
     --line: rgb(255 255 255 / 0.08);
@@ -233,14 +234,18 @@
   .banner { z-index: 60; }
   @media (min-width: 48rem) { #toast, .banner { bottom: calc(var(--dock-h) + var(--s-6)); left: calc(var(--rail-w) + var(--s-6)); } }
 
-  /* The running timer: always dark (the dock look, Phase 11): dark tokens scoped to it. */
-  .timer-bar {
-    --surface-2: #1c1c23; --surface-3: #26262f; --line: rgb(255 255 255 / 0.08); --fg: #f4f4f6; --fg-2: #a1a1ad;
-    --accent: #8b7cf6; --accent-2: #b4a8ff; --accent-fg: #0b0b0f;
-    display: flex; align-items: center; gap: var(--s-3); margin: var(--s-3) 0; padding: var(--s-2) var(--s-2) var(--s-2) var(--s-4);
-    border-radius: var(--r-xl); background: #141419; color: var(--fg); border: 1px solid rgb(139 124 246 / 0.5); box-shadow: var(--sh-dock);
+  /* Timer dock: above the tab bar (phone), at the column foot (md). */
+  .dock {
+    position: fixed; z-index: 30; left: var(--s-3); right: var(--s-3); bottom: calc(var(--tab-h) + env(safe-area-inset-bottom) + var(--s-2));
+    max-width: var(--content); margin-inline: auto; padding: var(--s-2) var(--s-2) var(--s-2) var(--s-4); overflow: hidden;
+    border-radius: var(--r-xl); background: var(--surface-1); color: var(--fg); border: 1px solid var(--line); box-shadow: var(--sh-dock);
   }
-  .timer-bar a { color: inherit; text-decoration: none; }
+  body:has(.dock) { --dock-h: 76px; }
+  .dock .warn { color: var(--danger); }
+  .dock .est { position: absolute; top: 0; left: 0; height: 3px; width: calc(var(--p, 0) * 100%); background: var(--accent); }
+  .dock .ring { position: absolute; inset: -6px; width: 56px; height: 56px; pointer-events: none; }
+  .ring .tk { stroke: var(--surface-3); stroke-width: 2.5; stroke-linecap: round; } .ring .tk.on { stroke: var(--accent); }
+  @media (min-width: 48rem) { .dock { left: calc(var(--rail-w) + var(--s-6)); right: var(--s-6); bottom: var(--s-4); max-width: 37rem; } }
 
   .prose { max-width: 40rem; }
   .prose > * + * { margin-top: var(--s-4); }

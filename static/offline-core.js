@@ -8,6 +8,8 @@
 //   until the next sync replaces it with the server's answer.
 // - Local session stepping: an offline pomodoro turns into ordinary start/stop/create ops.
 // - Time zone math for the entry form and "today" (Intl, the user's saved zone).
+// - Live earnings for the timer dock: a port of `billable_ms` / `entry_earnings` / `format_money`
+//   (tests/fixtures/earnings_vectors.json runs on both sides).
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) module.exports = api;
@@ -375,6 +377,39 @@
     return h > 0 ? `${h}h ${pad(mins % 60)}m` : `${mins}m`;
   }
 
+  // --- Earnings (the dock's live ticker) -------------------------------------------------------
+
+  /** Raw ms rounded up to `roundingMin` minutes (src/domain/entries.blood `billable_ms`). */
+  function billableMs(rawMs, roundingMin) {
+    if (rawMs <= 0) return 0;
+    if (roundingMin <= 0) return rawMs;
+    const step = roundingMin * MS_PER_MIN;
+    const rem = rawMs % step;
+    return rem === 0 ? rawMs : rawMs + step - rem;
+  }
+
+  /**
+   * Minor units earned by `billable` ms at `rate` minor units per hour, rounded half-up
+   * (`entry_earnings`). Split by whole hours so every product stays below 2^53 for rates up to
+   * 10^9; the shared vectors check it against Blood.
+   */
+  function earnings(rate, billable) {
+    if (rate < 0 || billable < 0) return null;
+    const whole = Math.floor(billable / MS_PER_HOUR);
+    const rest = billable % MS_PER_HOUR;
+    return rate * whole + Math.floor((rate * rest + MS_PER_HOUR / 2) / MS_PER_HOUR);
+  }
+
+  /** `1,500.00 USD`, exactly as the server's `format_money` writes it (integers only, no float). */
+  function formatMoney(minor, exponent, code) {
+    const e = Math.min(Math.max(exponent | 0, 0), 3);
+    const scale = 10 ** e;
+    const mag = Math.abs(minor);
+    const whole = new Intl.NumberFormat("en-US").format(Math.floor(mag / scale));
+    const frac = e > 0 ? "." + String(mag % scale).padStart(e, "0") : "";
+    return (minor < 0 ? "-" : "") + whole + frac + " " + code;
+  }
+
   // --- Theme ------------------------------------------------------------------------------------
 
   /** The saved theme (`settings.theme` from the snapshot): `dark`, `light`, else `system`. */
@@ -398,6 +433,7 @@
     startSession, stepSession, skipBreak,
     offsetAt, localDate, localClock, wallToUtc, addDay, formTimes,
     formatElapsed, formatLeft, formatDuration,
+    billableMs, earnings, formatMoney,
     themeOf, applyTheme,
   };
 });

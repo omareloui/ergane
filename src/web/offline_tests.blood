@@ -126,6 +126,9 @@ test "the offline page is public, cacheable and holds no user data" {
         let page = body_text(r)
         assert page.contains("x-data=\"offline\"") && page.contains("/static/offline.js") && page.contains("/static/offline-core.js")
         assert page.contains("/static/flow.js") && page.contains("x-flow=\"clock\"") && page.contains("x-flow.text=\"runningCaption\"")
+        // The same dock as online: Pause queues a stop, Resume a start.
+        assert page.contains("class=\"dock rel inset-0 vt-dock\"") && page.contains("x-show=\"hasDock\"")
+        assert page.contains("x-on:click=\"resume\"") && page.contains("x-show=\"canPause\"")
         assert !page.contains("hx-headers") && !page.contains("_csrf")
         // Signed in, it's the same bytes: nothing personal is ever cached.
         let s = sign_in("sub-a", "a@x.com")?

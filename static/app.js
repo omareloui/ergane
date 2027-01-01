@@ -258,20 +258,19 @@ document.addEventListener("alpine:init", () => {
     },
   }));
 
-  // Running timer. Elapsed time comes from the start timestamp, so it stays right after sleep or
-  // a background tab; the server clock sent with the page corrects this device's clock.
-  window.Alpine.data("timer", () => ({
+  // A clock from a start timestamp (data-started), corrected by the server clock sent with the
+  // page (data-now), so it stays right after sleep or in a background tab.
+  const clock = {
     started: 0,
     cap: 0,
     skew: 0,
     now: Date.now(),
     handle: null,
-    init() {
+    startClock() {
       const d = this.$el.dataset;
       this.started = Number(d.started) || 0;
       this.cap = Number(d.cap) || 0;
-      const serverNow = Number(d.now) || Date.now();
-      this.skew = serverNow - Date.now();
+      this.skew = (Number(d.now) || Date.now()) - Date.now();
       this.tick();
       this.handle = setInterval(() => this.tick(), 1000);
     },
@@ -280,6 +279,14 @@ document.addEventListener("alpine:init", () => {
     },
     tick() {
       this.now = Date.now() + this.skew;
+    },
+  };
+
+  // Running timer: elapsed time, a warning past the cap.
+  window.Alpine.data("timer", () => ({
+    ...clock,
+    init() {
+      this.startClock();
     },
     get ms() {
       return Math.max(0, this.now - this.started);
@@ -295,6 +302,99 @@ document.addEventListener("alpine:init", () => {
     },
     get cls() {
       return { warn: this.over };
+    },
+  }));
+
+  // Dock earnings (hourly): billable = elapsed rounded up, times the entry's rate, integer math
+  // shared with the server (ErganeCore.earnings). The next dock refresh brings the server's value.
+  window.Alpine.data("earn", () => ({
+    ...clock,
+    rate: 0,
+    round: 0,
+    minor: 2,
+    currency: "",
+    init() {
+      const d = this.$el.dataset;
+      this.rate = Number(d.rate) || 0;
+      this.round = Number(d.round) || 0;
+      this.minor = Number(d.minor) || 0;
+      this.currency = d.currency || "";
+      this.startClock();
+    },
+    get label() {
+      const C = window.ErganeCore;
+      if (!C) return this.$el.textContent;
+      const m = C.earnings(this.rate, C.billableMs(Math.max(0, this.now - this.started), this.round));
+      return m == null ? "" : C.formatMoney(m, this.minor, this.currency);
+    },
+  }));
+
+  // The timer dock: expand/collapse the recent tasks (tap the body or the handle, swipe up/down,
+  // outside tap or Escape closes; remembered per device), the estimate bar (--p) and the session
+  // ring's lit ticks. Content padding comes from CSS (body:has(.dock)).
+  const DOCK_OPEN = "ergane.dock.open";
+  window.Alpine.data("dock", () => ({
+    open: false,
+    skew: 0,
+    handle: null,
+    init() {
+      try {
+        this.open = localStorage.getItem(DOCK_OPEN) === "1";
+      } catch (_) {}
+      const root = this.$el;
+      const n = root.querySelector("[data-now]");
+      if (n) this.skew = Number(n.dataset.now) - Date.now() || 0;
+      let y0 = null;
+      root.addEventListener("touchstart", (e) => (y0 = e.touches[0].clientY), { passive: true });
+      root.addEventListener("touchend", (e) => {
+        if (y0 == null) return;
+        const dy = e.changedTouches[0].clientY - y0;
+        y0 = null;
+        if (dy < -30) this.set(true);
+        else if (dy > 30) this.set(false);
+      }, { passive: true });
+      this.paint();
+      if (root.querySelector(".est, [data-ring-start]")) this.handle = setInterval(() => this.paint(), 1000);
+    },
+    destroy() {
+      clearInterval(this.handle);
+    },
+    set(v) {
+      if (!this.$root.querySelector(".expand")) v = false;
+      this.open = v;
+      try {
+        localStorage.setItem(DOCK_OPEN, v ? "1" : "0");
+      } catch (_) {}
+    },
+    toggle() {
+      this.set(!this.open);
+    },
+    close() {
+      if (this.open) this.set(false);
+    },
+    get expanded() {
+      return this.open ? "true" : "false";
+    },
+    get openCls() {
+      return { open: this.open };
+    },
+    paint() {
+      const root = this.$root;
+      const now = Date.now() + this.skew;
+      const est = root.querySelector(".est");
+      if (est) {
+        const d = est.dataset;
+        const p = (Number(d.spent) + now - Number(d.started)) / Number(d.est);
+        est.style.setProperty("--p", String(Math.max(0, Math.min(1, p || 0))));
+      }
+      const ring = root.querySelector("[data-ring-start]");
+      if (ring) {
+        const start = Number(ring.dataset.ringStart);
+        const span = Number(ring.dataset.ringEnds) - start;
+        const ticks = ring.querySelectorAll(".tk");
+        const lit = span > 0 ? Math.floor(Math.max(0, Math.min(1, (now - start) / span)) * ticks.length) : 0;
+        ticks.forEach((t, i) => t.classList.toggle("on", i < lit));
+      }
     },
   }));
 

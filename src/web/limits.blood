@@ -23,7 +23,7 @@ pub fn starts_entry(id: u32) -> bool {
 /// cap can still tidy up and stop a timer.
 pub fn frees_space(id: u32) -> bool {
     id == ROUTE_TASK_DELETE || id == ROUTE_TASK_DELETE_POST || id == ROUTE_ENTRY_DELETE
-        || id == ROUTE_ENTRY_DELETE_POST || id == ROUTE_TIMER_STOP || id == ROUTE_SESSION_STOP
+        || id == ROUTE_ENTRY_DELETE_POST || id == ROUTE_TIMER_STOP || id == ROUTE_TIMER_PAUSE || id == ROUTE_SESSION_STOP
         || id == ROUTE_SESSION_SKIP || id == ROUTE_PROJECT_ARCHIVE || id == ROUTE_CLIENT_ARCHIVE
         || id == ROUTE_CATEGORY_ARCHIVE || id == ROUTE_ACCOUNT_DELETE || id == ROUTE_LOGOUT
 }

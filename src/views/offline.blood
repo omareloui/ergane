@@ -3,7 +3,7 @@ namespace ergane.views
 // `/offline`: the page the service worker serves when a navigation fails. It holds no user data
 // (so it can sit in the cache): the Alpine `offline` component (static/offline.js) renders the
 // timer, today's entries and the entry form from IndexedDB, and queues every change for
-// `/api/sync`. No interpolation anywhere: the markup is static.
+// `/api/sync`. No interpolation of data anywhere: the markup is static (icons are constants).
 
 pub fn offline_page() -> html.Html {
     let body = html"""
@@ -39,13 +39,15 @@ pub fn offline_page() -> html.Html {
         </ul>
         </section>
 
-        <section class="card glow hero live vt-hero col ai-c gap-2 tc" x-show="hasRunning">
-        <p class="chip on"><span x-flow.text="runningCaption"></span></p>
-        <p><strong x-text="runningTitle"></strong> <span class="fg-2" x-text="runningProject"></span></p>
-        <span class="flow led t-3xl" role="timer" x-flow="clock" x-bind:class="clockClass"></span>
-        <div class="row wrap jc-c gap-2 w-full">
-        <button type="button" class="btn" x-show="canSkip" x-on:click="skipBreak">Skip break</button>
-        <button type="button" class="btn primary grow" x-on:click="stop">Stop</button>
+        <section class="dock rel inset-0 vt-dock" aria-label="Timer" x-show="hasDock">
+        <div class="row gap-2">
+        <div class="row gap-3 grow min-0"><span class="size-3 pill shrink-0 c-none" aria-hidden="true"></span>
+        <span class="col grow min-0"><strong class="trunc" x-text="dockTitle"></strong><small class="fg-2 trunc" x-flow.text="runningCaption"></small></span>
+        <span class="flow tnum fw-6" role="timer" x-show="hasRunning" x-flow="clock" x-bind:class="clockClass"></span></div>
+        <button type="button" class="btn icon round bg-3" aria-label="Skip break" x-show="canSkip" x-on:click="skipBreak">${icon("chevron-right")}</button>
+        <button type="button" class="btn icon round bg-3" aria-label="Pause" x-show="canPause" x-on:click="stop">${icon("pause")}</button>
+        <button type="button" class="btn icon round danger" aria-label="Stop" x-show="hasRunning" x-on:click="stop">${icon("stop")}</button>
+        <button type="button" class="btn icon round primary" aria-label="Resume" x-show="hasResume" x-on:click="resume">${icon("play")}</button>
         </div>
         </section>
 

@@ -53,7 +53,7 @@ pub fn session_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> h
                 if is_htmx(req) { changed(req, "/track") } else { see_other("/track") }
             }
         }
-        ROUTE_SESSION_CURRENT => page_response(200, ergane.views.timer_bar(nav.timer, nav.csrf))
+        ROUTE_SESSION_CURRENT => page_response(200, dock_fragment(nav))
         ROUTE_PUSH_PENDING => pending_notices(now)?
         ROUTE_PUSH_TEST => push_test(req, now)?
         _ => not_found()

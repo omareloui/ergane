@@ -350,3 +350,37 @@ pub fn apply_task_rate(task_id: str, retro: Retro, now: i64) -> i64 needs { sql.
 priv struct IdRow {
     id: str
 }
+
+/// The category color of a task's project (`None`: no category).
+pub fn task_color(task_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+        SELECT g.color AS color FROM tasks t JOIN projects p ON p.id = t.project_id
+        LEFT JOIN categories g ON g.id = p.category_id
+        WHERE t.id = $task_id
+        """.query_opt<ColorRow>()?
+    match row {
+        .Some(r) => r.color.clone()
+        .None => .None
+    }
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct ColorRow {
+    color: Option<str>
+}
+
+/// The entry that ended last among those started since `day_start` (the user's local midnight),
+/// if it ended at most `RESUME_WINDOW_MS` before `now` and its task can still be tracked: what
+/// the dock offers to resume. Callers check that nothing runs.
+pub fn last_stopped_today(day_start: i64, now: i64) -> Option<EntryRow> needs { sql.Db } fails { sql.Error } {
+    let since = now - RESUME_WINDOW_MS
+    sql"""
+        ${sql.frag(ENTRY_SELECT)}
+        WHERE e.deleted_at IS NULL AND e.ended_at IS NOT NULL AND e.started_at >= $day_start
+          AND e.ended_at >= $since AND t.status != 'archived' AND p.archived_at IS NULL
+        ORDER BY e.ended_at DESC, e.rowid DESC LIMIT 1
+        """.query_opt<EntryRow>()?
+}
+
+/// How long after a stop the dock still offers to resume it (12 h).
+pub const RESUME_WINDOW_MS: i64 = 43_200_000

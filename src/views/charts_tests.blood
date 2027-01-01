@@ -44,3 +44,15 @@ test "hbar and short hours" {
     assert hbar(5, 5, .Some("accent")).as_str().contains("class=\"f-accent\"")
     assert short_hours(0) == "0h" && short_hours(5_400_000) == "1.5h" && short_hours(3_600_000) == "1h"
 }
+
+test "ring: ticks, lit ones, clamps" {
+    let r = ring(3, 10).into_str()
+    assert r.contains("class=\"ring\"") && r.contains("aria-hidden=\"true\"")
+    assert r.split("class=\"tk on\"").len() == 4 && r.split("<line").len() == 11
+    assert r.contains("rotate(36.0 28 28)")
+    assert ring(99, 500).into_str().split("<line").len() == 61
+    assert ring(-1, 0).into_str().split("<line").len() == 2
+    assert ring_total(25 * 60_000) == 25 && ring_total(90 * 60_000) == 60 && ring_total(0) == 1
+    assert ring_ticks(5 * 60_000, 25 * 60_000, 25) == 5 && ring_ticks(99 * 60_000, 25 * 60_000, 25) == 25
+    assert ring_ticks(-5, 10, 10) == 0 && ring_ticks(5, 0, 10) == 0
+}

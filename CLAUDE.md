@@ -199,6 +199,25 @@ Tests are `*_tests.blood` beside the code.
   `transition:true` on swaps of visible content; names `.vt-dock`, `.vt-hero`, `.vt-title` must
   stay unique per page.
 
+## Timer dock (Phase 11)
+
+- `ergane.views.dock(DockView)` = `#dock` on every signed-in page (after the footer, `/track`
+  too), re-fetched from `/timer/bar` (and `/sessions/current`) on `timer-changed`. Built by
+  `dock_view(now)` in `src/web/tracking.blood` for GETs and plain-form writes (htmx writes skip it).
+  States: running timer (money for hourly, Pause/Stop), session (tick ring around Stop, Skip on
+  breaks), Resume row (`last_stopped_today`: started today, ended ≤ 12 h ago, nothing running),
+  else an empty `#dock` (no chrome).
+- `POST /timer/pause` = a normal stop of the plain timer (204 when nothing runs, 409 during a
+  session). Resume is `POST /tasks/{id}/start`. No pause state in the schema.
+- Live money: Alpine `earn` + `ErganeCore.earnings/billableMs/formatMoney` (offline-core.js), same
+  integer math and text as `entry_earnings`/`format_money`; `tests/fixtures/earnings_vectors.json`
+  runs in Blood and node. Change both sides together.
+- Alpine `dock`: expand (localStorage `ergane.dock.open`), Escape/outside tap/swipe, estimate bar
+  `--p`, ring ticks. Content padding is CSS (`body:has(.dock)` sets `--dock-h`), not a class.
+- The dock is dark in both themes because `.dock` shares the `:root` dark token block.
+- `led_hero(HeroView)` (`.card.glow.hero`, LED elapsed or today's total) renders the plain timer on
+  `/track`; `/today` (Phase 13) reuses it. `ring(on, total)` is in `src/views/charts.blood`.
+
 ## Upgrading Blood
 
 Releases break compatibility; never bump casually. On the `dev` branch:

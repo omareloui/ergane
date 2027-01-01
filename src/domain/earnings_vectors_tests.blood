@@ -1,0 +1,50 @@
+namespace ergane.domain
+
+// The live-earnings vectors shared with the dock's ticker (`earnings` / `formatMoney` in
+// static/offline-core.js): the same file runs under `node --test tests/js/*.test.js`.
+
+priv const EARNINGS_VECTORS: str = "tests/fixtures/earnings_vectors.json"
+
+@derive(std.Json, Eq, Show)
+priv struct VEarning {
+    name: str
+    rate: i64
+    raw_ms: i64
+    rounding_min: i64
+    billable_ms: i64
+    minor: i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct VFormat {
+    minor: i64
+    currency: str
+    exponent: i64
+    text: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct EarningsVectors {
+    earnings: Vec<VEarning>
+    formats: Vec<VFormat>
+}
+
+priv fn load_earnings() -> EarningsVectors needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<EarningsVectors>(std.sys.Fs.read_text(EARNINGS_VECTORS)?)?
+}
+
+test "earnings vectors shared with the dock ticker" {
+    provide { std.sys.Host } {
+        let v = load_earnings()?
+        assert v.earnings.len() >= 15
+        for c in v.earnings {
+            let b = billable_ms(c.raw_ms, c.rounding_min)
+            std.test.assert_eq(c.name, b, c.billable_ms)
+            std.test.assert_eq(c.name, entry_earnings(c.rate, b) ?? -1, c.minor)
+        }
+        for f in v.formats {
+            std.test.assert_eq(f.currency, (currency_exponent(f.currency) ?? 2).to_i64(), f.exponent)
+            std.test.assert_eq(f.currency, format_money(f.minor, f.currency), f.text)
+        }
+    }
+}

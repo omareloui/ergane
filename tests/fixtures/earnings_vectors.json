@@ -1,0 +1,194 @@
+{
+ "earnings": [
+  {
+   "name": "zero time",
+   "rate": 2500,
+   "raw_ms": 0,
+   "rounding_min": 15,
+   "billable_ms": 0,
+   "minor": 0
+  },
+  {
+   "name": "negative time",
+   "rate": 2500,
+   "raw_ms": -5000,
+   "rounding_min": 15,
+   "billable_ms": 0,
+   "minor": 0
+  },
+  {
+   "name": "no rounding, 10 min",
+   "rate": 2500,
+   "raw_ms": 600000,
+   "rounding_min": 0,
+   "billable_ms": 600000,
+   "minor": 417
+  },
+  {
+   "name": "15-min rounding, 10 min",
+   "rate": 2500,
+   "raw_ms": 600000,
+   "rounding_min": 15,
+   "billable_ms": 900000,
+   "minor": 625
+  },
+  {
+   "name": "15-min rounding, exactly 15 min",
+   "rate": 2500,
+   "raw_ms": 900000,
+   "rounding_min": 15,
+   "billable_ms": 900000,
+   "minor": 625
+  },
+  {
+   "name": "15-min rounding, 15 min 1 ms",
+   "rate": 2500,
+   "raw_ms": 900001,
+   "rounding_min": 15,
+   "billable_ms": 1800000,
+   "minor": 1250
+  },
+  {
+   "name": "1-min rounding, 61 s",
+   "rate": 6000,
+   "raw_ms": 61000,
+   "rounding_min": 1,
+   "billable_ms": 120000,
+   "minor": 200
+  },
+  {
+   "name": "6-min rounding, 7 min",
+   "rate": 1000,
+   "raw_ms": 420000,
+   "rounding_min": 6,
+   "billable_ms": 720000,
+   "minor": 200
+  },
+  {
+   "name": "30-min rounding, 1 s",
+   "rate": 9000,
+   "raw_ms": 1000,
+   "rounding_min": 30,
+   "billable_ms": 1800000,
+   "minor": 4500
+  },
+  {
+   "name": "half a minor unit rounds up",
+   "rate": 1,
+   "raw_ms": 1800000,
+   "rounding_min": 0,
+   "billable_ms": 1800000,
+   "minor": 1
+  },
+  {
+   "name": "just under half rounds down",
+   "rate": 1,
+   "raw_ms": 1799999,
+   "rounding_min": 0,
+   "billable_ms": 1799999,
+   "minor": 0
+  },
+  {
+   "name": "odd rate, 20 min",
+   "rate": 333,
+   "raw_ms": 1200000,
+   "rounding_min": 0,
+   "billable_ms": 1200000,
+   "minor": 111
+  },
+  {
+   "name": "zero-decimal currency rate, 45 min",
+   "rate": 5000,
+   "raw_ms": 2700000,
+   "rounding_min": 0,
+   "billable_ms": 2700000,
+   "minor": 3750
+  },
+  {
+   "name": "3-decimal rate, 1 h 1 s",
+   "rate": 12345,
+   "raw_ms": 3601000,
+   "rounding_min": 0,
+   "billable_ms": 3601000,
+   "minor": 12348
+  },
+  {
+   "name": "largest rate, 7 days",
+   "rate": 1000000000,
+   "raw_ms": 604800000,
+   "rounding_min": 15,
+   "billable_ms": 604800000,
+   "minor": 168000000000
+  },
+  {
+   "name": "largest rate, 7 days minus 1 ms",
+   "rate": 1000000000,
+   "raw_ms": 604799999,
+   "rounding_min": 0,
+   "billable_ms": 604799999,
+   "minor": 167999999722
+  },
+  {
+   "name": "zero rate",
+   "rate": 0,
+   "raw_ms": 18000000,
+   "rounding_min": 1,
+   "billable_ms": 18000000,
+   "minor": 0
+  },
+  {
+   "name": "seconds tick, 59 s",
+   "rate": 2500,
+   "raw_ms": 59000,
+   "rounding_min": 0,
+   "billable_ms": 59000,
+   "minor": 41
+  },
+  {
+   "name": "seconds tick, 1 h 59 min 59 s",
+   "rate": 2500,
+   "raw_ms": 7199000,
+   "rounding_min": 0,
+   "billable_ms": 7199000,
+   "minor": 4999
+  }
+ ],
+ "formats": [
+  {
+   "minor": 625,
+   "currency": "USD",
+   "exponent": 2,
+   "text": "6.25 USD"
+  },
+  {
+   "minor": 0,
+   "currency": "USD",
+   "exponent": 2,
+   "text": "0.00 USD"
+  },
+  {
+   "minor": 150000005,
+   "currency": "USD",
+   "exponent": 2,
+   "text": "1,500,000.05 USD"
+  },
+  {
+   "minor": 5000,
+   "currency": "VND",
+   "exponent": 0,
+   "text": "5,000 VND"
+  },
+  {
+   "minor": 1234567,
+   "currency": "TND",
+   "exponent": 3,
+   "text": "1,234.567 TND"
+  },
+  {
+   "minor": 168000000000,
+   "currency": "USD",
+   "exponent": 2,
+   "text": "1,680,000,000.00 USD"
+  }
+ ]
+}

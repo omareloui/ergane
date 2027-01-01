@@ -21,11 +21,14 @@ const ROUTE_ENTRY_DELETE: u32 = 49
 const ROUTE_ENTRY_DELETE_POST: u32 = 50
 const ROUTE_ENTRY_RESTORE: u32 = 51
 const ROUTE_ENTRY_REVIEW: u32 = 52
+const ROUTE_TIMER_PAUSE: u32 = 53
 
 /// Entries per page on a project's entries list.
 const ENTRIES_PAGE: i64 = 50
 /// Quick-start list length on /track.
 const RECENT_TASKS: i64 = 5
+/// Recent tasks in the expanded dock.
+const DOCK_RECENT: u64 = 3
 /// Far enough in the future for "no upper bound" ranges (year ~2286).
 const END_OF_TIME: i64 = 9_999_999_999_999
 
@@ -43,23 +46,25 @@ pub fn tracking_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/entries/{id}/delete", ROUTE_ENTRY_DELETE_POST)?
     b.add(.Post, "/entries/{id}/restore", ROUTE_ENTRY_RESTORE)?
     b.add(.Post, "/entries/{id}/review", ROUTE_ENTRY_REVIEW)?
+    b.add(.Post, "/timer/pause", ROUTE_TIMER_PAUSE)?
 }
 
 /// Routes that start or stop the plain timer (and so end any session).
 pub fn is_timer_route(id: u32) -> bool {
-    id == ROUTE_TIMER_STOP || id == ROUTE_TIMER_START || id == ROUTE_TASK_START
+    id == ROUTE_TIMER_STOP || id == ROUTE_TIMER_START || id == ROUTE_TASK_START || id == ROUTE_TIMER_PAUSE
 }
 
 pub fn is_tracking_route(id: u32) -> bool {
-    id == ROUTE_TRACK || (id >= ROUTE_TIMER_BAR && id <= ROUTE_ENTRY_REVIEW)
+    id == ROUTE_TRACK || (id >= ROUTE_TIMER_BAR && id <= ROUTE_TIMER_PAUSE)
 }
 
 /// Answers a tracking route inside the tenant scope.
 pub fn tracking_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error } {
     match req.route_id {
         ROUTE_TRACK => track(nav, now)?
-        ROUTE_TIMER_BAR => page_response(200, ergane.views.timer_bar(nav.timer, nav.csrf))
+        ROUTE_TIMER_BAR => page_response(200, dock_fragment(nav))
         ROUTE_TIMER_STOP => timer_stop(req, now)?
+        ROUTE_TIMER_PAUSE => timer_pause(req, now)?
         ROUTE_TIMER_START => {
             let f = form_pairs(req)
             let id = opt_field(f, "task_id") ?? ""
@@ -129,11 +134,82 @@ pub fn bar_view(r: ergane.store.tenant.EntryRow, now: i64, cap: i64) -> ergane.v
     }
 }
 
-/// The active pomodoro/countdown or else the running timer, for the bar.
-pub fn running_bar(now: i64) -> Option<ergane.views.TimerBarView> needs { sql.Db } fails { sql.Error } {
-    if ergane.store.tenant.active_session()? is .Some(s) { return .Some(session_bar_view(s, now, user_cap()?)) }
-    let .Some(r) = ergane.store.tenant.running_entry()? else { return .None }
-    .Some(bar_view(r, now, user_cap()?))
+/// `#dock` alone (`/timer/bar`, `/sessions/current`).
+pub fn dock_fragment(nav: ergane.views.NavUser) -> html.Html {
+    ergane.views.dock(nav.dock ?? ergane.views.empty_dock(), nav.csrf)
+}
+
+/// Live earnings for a running hourly entry with a rate.
+priv fn earnings_of(r: ergane.store.tenant.EntryRow) -> Option<ergane.views.EarningsView> {
+    if r.billing != "hourly" { return .None }
+    let .Some(rate) = r.rate else { return .None }
+    .Some(ergane.views.EarningsView {
+        rate,
+        currency: r.currency.clone(),
+        minor: ergane.domain.currency_exponent(r.currency) ?? 2,
+        rounding_min: r.rounding_min,
+    })
+}
+
+/// Up to `DOCK_RECENT` recent tasks other than `skip`.
+priv fn dock_picks(all: Vec<ergane.store.tenant.TaskChoice>, skip: str) -> Vec<ergane.views.TaskPick> {
+    let out: Vec<ergane.views.TaskPick> = []
+    for t in all {
+        if t.id == skip || out.len() >= DOCK_RECENT { continue }
+        out.push(ergane.views.TaskPick { id: t.id.clone(), title: t.title.clone(), project_name: t.project_name.clone() })
+    }
+    out
+}
+
+/// What the dock shows: the running session or timer; else the task stopped last today (within
+/// 12 h) to resume; else nothing (hidden).
+pub fn dock_view(now: i64) -> ergane.views.DockView needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let ut = user_time()?
+    let session = ergane.store.tenant.active_session()?
+    let running = ergane.store.tenant.running_entry()?
+    let timer: Option<ergane.views.TimerBarView> = match session {
+        .Some(s) => .Some(session_bar_view(s, now, ut.cap_ms))
+        .None => match running {
+            .Some(r) => .Some(bar_view(r, now, ut.cap_ms))
+            .None => .None
+        }
+    }
+    let recent = ergane.store.tenant.recent_tasks(DOCK_RECENT.to_i64() + 1)?
+    if timer is .Some(t) {
+        let earnings: Option<ergane.views.EarningsView> = match (session, running) {
+            (.None, .Some(r)) => earnings_of(r)
+            _ => .None
+        }
+        return ergane.views.DockView {
+            timer: .Some(t.clone()),
+            category_color: ergane.store.tenant.task_color(t.task_id)?,
+            earnings,
+            // Task estimates arrive in Phase 12.
+            estimate_min: .None,
+            recent: dock_picks(recent, t.task_id),
+            resume: .None,
+        }
+    }
+    let (from, to) = ergane.domain.day_range(ut.tz, ergane.domain.local_date(ut.tz, now))
+    let .Some(last) = ergane.store.tenant.last_stopped_today(from, now)? else { return ergane.views.empty_dock() }
+    let mine: Vec<ergane.domain.Span> = []
+    for r in ergane.store.tenant.entries_between(from, to)? {
+        if r.task_id == last.task_id { mine.push(span_of(r)) }
+    }
+    ergane.views.DockView {
+        timer: .None,
+        category_color: .None,
+        earnings: .None,
+        estimate_min: .None,
+        recent: dock_picks(recent, last.task_id),
+        resume: .Some(ergane.views.ResumeView {
+            task_id: last.task_id.clone(),
+            task_title: last.task_title.clone(),
+            project_name: last.project_name.clone(),
+            category_color: ergane.store.tenant.task_color(last.task_id)?,
+            today_ms: ergane.domain.raw_total(mine, now),
+        }),
+    }
 }
 
 priv fn span_of(r: ergane.store.tenant.EntryRow) -> ergane.domain.Span {
@@ -240,6 +316,19 @@ priv fn timer_stop(req: http.Request, now: i64) -> http.Response needs { sql.Db 
     }
     if stopped.is_none() && !is_htmx(req) { return see_other("/track") }
     changed(req, "/track")
+}
+
+/// `POST /timer/pause`: stops the running plain-timer entry (a normal stop; Resume starts a new
+/// one). A pomodoro or countdown can't pause (409: use Stop). Nothing running is a no-op (204).
+priv fn timer_pause(req: http.Request, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if ergane.store.tenant.active_session()?.is_some() {
+        return refused(req, 409, "Can't pause", "A pomodoro or countdown can't pause. Stop it instead.")
+    }
+    if ergane.store.tenant.running_entry()?.is_none() {
+        if !is_htmx(req) { return see_other("/track") }
+        return http.Response.status(204).with_header("Cache-Control", "no-store")
+    }
+    timer_stop(req, now)?
 }
 
 // --- /track -----------------------------------------------------------------------------------

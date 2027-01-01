@@ -48,7 +48,7 @@ priv fn r_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fa
 }
 
 priv fn r_nav() -> ergane.views.NavUser {
-    ergane.views.NavUser { name: "A", avatar_url: .None, csrf: "x", timer: .None, bar: true }
+    ergane.views.NavUser { name: "A", avatar_url: .None, csrf: "x" }
 }
 
 /// One dashboard request for `preset`; returns the page size (so nothing is optimised away).

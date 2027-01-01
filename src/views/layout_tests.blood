@@ -10,7 +10,7 @@ test "page loads htmx, flow.js, app.js and the Alpine CSP build" {
 }
 
 test "signed-in pages carry the CSRF token for htmx and forms" {
-    let u = NavUser { name: "Ada <L>", avatar_url: .Some("/avatar"), csrf: "tok\"en", timer: .None, bar: false }
+    let u = NavUser { name: "Ada <L>", avatar_url: .Some("/avatar"), csrf: "tok\"en" }
     let out = page("T", html.Html.empty(), .Some(u)).into_str()
     assert out.contains("hx-headers=\"{&quot;X-CSRF-Token&quot;:&quot;tok\\&quot;en&quot;}\"")
     assert csrf_input("tok\"en").into_str().contains("name=\"_csrf\" value=\"tok&quot;en\"")
@@ -18,7 +18,7 @@ test "signed-in pages carry the CSRF token for htmx and forms" {
 }
 
 priv fn nav_user(theme: str, section: str) -> NavUser {
-    NavUser { name: "Ada", avatar_url: .None, csrf: "tok", timer: .None, bar: false, theme: theme.clone(), section: section.clone() }
+    NavUser { name: "Ada", avatar_url: .None, csrf: "tok", theme: theme.clone(), section: section.clone() }
 }
 
 test "data-theme comes from the profile; public pages follow the device" {

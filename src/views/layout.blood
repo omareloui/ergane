@@ -6,10 +6,8 @@ pub struct NavUser {
     pub avatar_url: Option<str>
     /// Per-session CSRF token: sent by htmx (`hx-headers` on `<body>`) and by plain forms.
     pub csrf: str
-    /// The running entry, for the timer bar.
-    pub timer: Option<TimerBarView>
-    /// Whether the page shows the timer bar (`/track` shows the timer itself).
-    pub bar: bool
+    /// The timer dock (`None`: the page has no dock slot at all).
+    pub dock: Option<DockView> = .None
     /// The server can send push notifications (VAPID keys configured).
     pub push: bool = false
     /// `system`, `dark` or `light` (the profile setting, already validated).
@@ -79,9 +77,9 @@ pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
             <div class="app">
             ${rail(u)}
             <div class="${page_class(u.section)}">
-            ${if u.bar { timer_bar(u.timer, u.csrf) } else { html.Html.empty() }}
             $body
             ${footer()}
+            ${dock_slot(u)}
             </div>
             </div>
             ${tabbar(u.section)}
@@ -102,6 +100,14 @@ pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
             """
     }
     html"$head$rest"
+}
+
+/// The dock (with its `#dock` refresh slot) when the page has one.
+priv fn dock_slot(u: NavUser) -> html.Html {
+    match u.dock {
+        .Some(d) => dock(d, u.csrf)
+        .None => html.Html.empty()
+    }
 }
 
 /// The content column: wide on md+ for the dashboard and projects (grids of cards).

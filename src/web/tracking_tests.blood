@@ -75,11 +75,11 @@ test "track a day: start, switch, stop, manual entry, totals" {
         assert r.header("HX-Trigger") == .Some("timer-changed")
         let bar = body_text(get_as("/timer/bar", s))
         assert bar.contains("Design") && bar.contains("x-data=\"timer\"") && bar.contains("/timer/stop")
-        // The clock rolls through flow.js (x-flow), the bar keeps its place across pages (vt-dock).
-        assert bar.contains("x-flow=\"label\"") && !bar.contains("x-text") && bar.contains("timer-bar vt-dock")
+        // The clock rolls through flow.js (x-flow), the dock keeps its place across pages (vt-dock).
+        assert bar.contains("x-flow=\"label\"") && !bar.contains("x-text") && bar.contains("class=\"dock vt-dock\"")
         assert bar.contains("hx-swap=\"outerHTML transition:true\"")
         // Every other page carries the bar.
-        assert body_text(get_as("/projects", s)).contains("id=\"timer-bar\"")
+        assert body_text(get_as("/projects", s)).contains("id=\"dock\"")
 
         // Switch to Build an hour later (plain form: back where we came from).
         advance_min(60)
@@ -349,5 +349,117 @@ test "tracking routes need a session and CSRF" {
         assert r.status == 403
         assert get_as("/entries/xyz/edit", s).status == 404
         assert get_as("/projects/xyz/entries", s).status == 404
+    }
+}
+
+test "dock: pause stops, resume row, resume starts a new entry, pause rules" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, build) = website(s, csrf)?
+
+        // Idle without history: an empty slot, no dock chrome.
+        let idle = body_text(get_as("/timer/bar", s))
+        assert idle.contains("id=\"dock\"") && !idle.contains("class=\"dock")
+        // Pause with nothing running: a no-op.
+        assert htmx_post("/timer/pause", s, csrf, "").status == 204
+
+        // Running 10 min on an hourly task (25 USD/h, 15-min rounding): money under the clock.
+        assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
+        advance_min(10)
+        let run = body_text(get_as("/timer/bar", s))
+        assert run.contains("x-data=\"dock\"") && run.contains("/timer/pause") && run.contains("/timer/stop")
+        assert run.contains("x-data=\"earn\"") && run.contains("data-rate=\"2500\"") && run.contains("data-round=\"15\"")
+        assert run.contains("6.25 USD")
+        // No estimates yet (Phase 12): no progress bar.
+        assert !run.contains("class=\"est\"")
+        // The running task isn't offered again; Build has no time yet, so nothing to expand.
+        assert !run.contains("/tasks/$design/start") && !run.contains("dock-recent")
+
+        // Pause = stop: HX-Trigger, nothing runs, the dock offers Resume with today's total.
+        let p = htmx_post("/timer/pause", s, csrf, "")
+        assert p.status == 200 && p.header("HX-Trigger") == .Some("timer-changed")
+        assert tenant_running_of(s)? == 0
+        let paused = body_text(get_as("/timer/bar", s))
+        assert paused.contains("Resume Design") && paused.contains("/tasks/$design/start") && paused.contains("today <span class=\"tnum\">10m</span>")
+        assert !paused.contains("x-data=\"timer\"")
+
+        // Resume: a new entry from 0; the task's total today keeps counting.
+        advance_min(5)
+        assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
+        advance_min(5)
+        assert entry_ids(body_text(get_as("/track", s))).len() == 2
+        assert htmx_post("/timer/pause", s, csrf, "").status == 200
+        assert body_text(get_as("/timer/bar", s)).contains("today <span class=\"tnum\">15m</span>")
+
+        // Another task with time: it shows in the expandable list, with Play and a pomodoro.
+        assert htmx_post("/tasks/$build/start", s, csrf, "").status == 200
+        advance_min(1)
+        let two = body_text(get_as("/timer/bar", s))
+        assert two.contains("id=\"dock-recent\"") && two.contains("/tasks/$design/start") && two.contains("/tasks/$design/pomodoro")
+        assert htmx_post("/timer/stop", s, csrf, "").status == 200
+
+        // A pomodoro can't pause (409); its dock has the tick ring and no Pause.
+        assert htmx_post("/tasks/$design/pomodoro", s, csrf, "").status == 200
+        let pomo = body_text(get_as("/timer/bar", s))
+        assert pomo.contains("class=\"ring\"") && pomo.contains("Focus · cycle 1") && !pomo.contains("/timer/pause")
+        let refused = htmx_post("/timer/pause", s, csrf, "")
+        assert refused.status == 409 && refused.header("X-Ergane-Error").is_some()
+        assert tenant_running_of(s)? == 1
+        assert htmx_post("/sessions/stop", s, csrf, "").status == 200
+
+        // Every page carries the dock, /track included.
+        assert body_text(get_as("/track", s)).contains("class=\"dock vt-dock\"")
+        assert body_text(get_as("/settings", s)).contains("class=\"dock vt-dock\"")
+    }
+}
+
+test "dock: resume only for an entry stopped today, at most 12 h ago" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, _) = website(s, csrf)?
+        // 09:00–09:30 UTC (the user's zone).
+        assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
+        advance_min(30)
+        assert htmx_post("/timer/pause", s, csrf, "").status == 200
+        // 12 h later (21:30): still offered; a minute more: gone.
+        advance_min(12 * 60)
+        assert body_text(get_as("/timer/bar", s)).contains("Resume Design")
+        advance_min(1)
+        assert !body_text(get_as("/timer/bar", s)).contains("class=\"dock")
+
+        // 23:49–23:54, then 00:04 the next day: within 12 h but not today.
+        advance_min(138)
+        assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
+        advance_min(5)
+        assert htmx_post("/timer/pause", s, csrf, "").status == 200
+        assert body_text(get_as("/timer/bar", s)).contains("Resume Design")
+        advance_min(10)
+        assert !body_text(get_as("/timer/bar", s)).contains("class=\"dock")
+    }
+}
+
+test "dock: another user's pause doesn't touch my running timer" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let a = sign_in("sub-a", "a@x.com")?
+        let ca = csrf_of(a)?
+        let (_, design_a, _) = website(a, ca)?
+        assert htmx_post("/tasks/$design_a/start", a, ca, "").status == 200
+        let b = sign_in("sub-b", "b@x.com")?
+        let cb = csrf_of(b)?
+        assert htmx_post("/timer/pause", b, cb, "").status == 204
+        assert tenant_running_of(a)? == 1
+        assert body_text(get_as("/timer/bar", a)).contains("x-data=\"timer\"")
+        assert !body_text(get_as("/timer/bar", b)).contains("Design")
+        // Pause needs CSRF like any write.
+        assert post_as("/timer/pause", a, "wrong", "").status == 403
+        assert tenant_running_of(a)? == 1
     }
 }

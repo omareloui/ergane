@@ -179,3 +179,41 @@ pub fn hbar(part: i64, max: i64, color: Option<str>) -> html.Html {
     }
     buf.finish()
 }
+
+/// Most ticks a ring draws (one per minute of a phase, capped).
+pub const RING_MAX_TICKS: i64 = 60
+
+/// A segmented tick ring (decorative): `total` ticks (1..=60) around a 56-unit circle, the first
+/// `on` lit (`.tk.on`). Each tick is the same short line rotated about the centre, so no trig.
+/// `--i` for the fill stagger comes from the tick's index in `static/app.js`.
+pub fn ring(on: i64, total: i64) -> html.Html {
+    let n = std.num.clamp(total, 1, RING_MAX_TICKS)
+    let lit = std.num.clamp(on, 0, n)
+    let buf = html.Buffer.new()
+    buf.element_with("svg", { t =>
+        t.attr("viewBox", "0 0 56 56")
+        t.attr("class", "ring")
+        t.attr("aria-hidden", "true")
+    }) { s =>
+        for i in 0..n {
+            // Tenths of a degree: 3600 / n per tick.
+            let rot = tenths(i * 3600 / n)
+            let cls = if i < lit { "tk on" } else { "tk" }
+            s.element("line", [("x1", "28"), ("y1", "2"), ("x2", "28"), ("y2", "7"), ("transform", "rotate($rot 28 28)"), ("class", cls)], "")
+        }
+    }
+    buf.finish()
+}
+
+/// Lit ticks for a phase `elapsed_ms` into `phase_ms`, out of `total` ticks.
+pub fn ring_ticks(elapsed_ms: i64, phase_ms: i64, total: i64) -> i64 {
+    if phase_ms <= 0 || elapsed_ms <= 0 { return 0 }
+    if elapsed_ms >= phase_ms { return total }
+    // elapsed < phase ≤ a day: the product stays tiny.
+    elapsed_ms * total / phase_ms
+}
+
+/// Ticks for a phase of `phase_ms`: one per minute, 1..=60.
+pub fn ring_total(phase_ms: i64) -> i64 {
+    std.num.clamp(phase_ms / ergane.domain.MS_PER_MIN, 1, RING_MAX_TICKS)
+}

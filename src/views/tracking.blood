@@ -1,6 +1,6 @@
 namespace ergane.views
 
-// Time tracking: the running-timer bar (every signed-in page), /track, entry lists, the entry
+// Time tracking: the timer dock (every signed-in page), the LED hero, /track, entry lists, the entry
 // form, a project's entries, and the undo toast. The timer counts on the client from
 // `started_at` (Alpine `timer` in static/app.js), corrected by the server clock it was sent.
 
@@ -49,39 +49,218 @@ priv fn timer_clock(t: TimerBarView, class: str) -> html.Html {
         """
 }
 
-priv fn stop_form(csrf: str, class: str) -> html.Html {
+// --- Timer dock -------------------------------------------------------------------------------
+
+/// Live earnings of the running hourly entry: the client ticks them (Alpine `earn`) with the same
+/// integer math as `ergane.domain.entry_earnings` over `billable_ms`.
+pub struct EarningsView {
+    /// Minor units per hour (the entry's snapshot).
+    pub rate: i64
+    pub currency: str
+    /// Decimals of `currency`.
+    pub minor: u8
+    pub rounding_min: i64
+}
+
+/// The last task stopped today, offered for a one-tap resume (a new entry).
+pub struct ResumeView {
+    pub task_id: str
+    pub task_title: str
+    pub project_name: str
+    pub category_color: Option<str>
+    /// Time on that task today, ms.
+    pub today_ms: i64
+}
+
+/// What the dock shows: the running timer or session (`timer`), else a resume row, else nothing.
+pub struct DockView {
+    pub timer: Option<TimerBarView>
+    /// The running task's category color.
+    pub category_color: Option<str>
+    /// Hourly plain timers only.
+    pub earnings: Option<EarningsView>
+    /// The running task's estimate (Phase 12); no progress bar while `None`.
+    pub estimate_min: Option<i64>
+    /// Time on the running task before this entry, ms (for the estimate bar).
+    pub spent_ms: i64 = 0
+    /// Up to 3 recent tasks (not the running or resumable one) for the expanded dock.
+    pub recent: Vec<TaskPick>
+    pub resume: Option<ResumeView>
+}
+
+/// A dock with nothing in it (hidden).
+pub fn empty_dock() -> DockView {
+    DockView { timer: .None, category_color: .None, earnings: .None, estimate_min: .None, recent: [], resume: .None }
+}
+
+/// The category dot (muted without a category).
+priv fn dock_dot(color: Option<str>) -> html.Html {
+    let c = match color {
+        .Some(k) => if ergane.domain.is_category_color(k) { k.clone() } else { "none" }
+        .None => "none"
+    }
+    html"<span class=\"size-3 pill shrink-0 c-$c\" aria-hidden=\"true\"></span>"
+}
+
+/// Money earned so far by the running entry, ticking on the client.
+priv fn dock_money(t: TimerBarView, e: EarningsView) -> html.Html {
+    let billable = ergane.domain.billable_ms(t.now - t.started_at, e.rounding_min)
+    let now_text = match ergane.domain.entry_earnings(e.rate, billable) {
+        .Some(m) => ergane.domain.format_money(m, e.currency)
+        .None => ""
+    }
     html"""
-        <form method="post" action="/timer/stop" hx-post="/timer/stop" hx-swap="none" class="inline">
-        ${csrf_input(csrf)}<button type="submit" class="$class">${icon("stop")}Stop</button>
+        <small class="flow tnum fg-2" x-data="earn" data-started="${t.started_at}" data-now="${t.now}" data-rate="${e.rate}" data-currency="${e.currency}" data-minor="${e.minor}" data-round="${e.rounding_min}" x-flow="label">$now_text</small>
+        """
+}
+
+/// The thin estimate bar along the top edge (width from `--p`, set by the dock component).
+priv fn dock_estimate(v: DockView, t: TimerBarView) -> html.Html {
+    let .Some(est) = v.estimate_min else { return html.Html.empty() }
+    if est <= 0 { return html.Html.empty() }
+    html"<i class=\"est\" data-est=\"${est * ergane.domain.MS_PER_MIN}\" data-spent=\"${v.spent_ms}\" data-started=\"${t.started_at}\" data-now=\"${t.now}\" aria-hidden=\"true\"></i>"
+}
+
+/// Round icon button in a form posting to `action` (htmx, no swap: `timer-changed` refreshes).
+priv fn dock_button(action: str, label: str, name: str, class: str, csrf: str) -> html.Html {
+    html"""
+        <form method="post" action="$action" hx-post="$action" hx-swap="none" class="inline">
+        ${csrf_input(csrf)}<button type="submit" class="btn icon round $class" aria-label="$label">${icon(name)}</button>
         </form>
         """
 }
 
-/// `#timer-bar`: the running entry with a stop button, or an empty slot. Re-fetched from
-/// `/timer/bar` whenever a response says `timer-changed`.
-pub fn timer_bar(t: Option<TimerBarView>, csrf: str) -> html.Html {
-    let inner = match t {
-        .Some(r) => match r.session {
-            .Some(s) => html"""
-                <div class="timer-bar vt-dock">
-                <a class="grow min-0 trunc" href="/projects/${r.project_id}"><strong>${r.task_title}</strong> <small class="fg-2">${session_caption(s)}</small></a>
-                ${session_clock(s, r.task_title, r.now, "tnum fw-6")}
-                ${session_actions(s, csrf, "btn primary sm")}
+/// Stop inside the session's tick ring (one tick per minute of the phase, lit as it passes).
+priv fn ring_stop(t: TimerBarView, s: SessionBar, csrf: str) -> html.Html {
+    let phase = s.ends_at - t.started_at
+    let total = ring_total(phase)
+    html"""
+        <span class="rel flex" data-ring-start="${t.started_at}" data-ring-ends="${s.ends_at}" data-now="${t.now}">
+        ${ring(ring_ticks(t.now - t.started_at, phase, total), total)}
+        ${dock_button("/sessions/stop", "Stop", "stop", "danger", csrf)}
+        </span>
+        """
+}
+
+/// `title` over `sub`, both truncated.
+priv fn dock_label(title: str, sub: html.Html) -> html.Html {
+    html"<span class=\"col grow min-0\"><strong class=\"trunc\">$title</strong><small class=\"fg-2 trunc\">$sub</small></span>"
+}
+
+/// The expand handle and the recent tasks it reveals. Expanding needs JS, so the rows are plain
+/// htmx buttons (CSRF from `<body hx-headers>`), no forms: the fragment stays small.
+priv fn dock_recent(recent: Vec<TaskPick>) -> (html.Html, html.Html) {
+    if recent.is_empty() { return (html.Html.empty(), html.Html.empty()) }
+    let rows: Vec<html.Html> = []
+    for t in recent {
+        rows.push(html"""
+            <li class="row gap-2 py-2"><button type="button" class="btn icon round accent" hx-post="/tasks/${t.id}/start" aria-label="Start ${t.title}">${icon("play")}</button><button type="button" class="btn ghost icon" hx-post="/tasks/${t.id}/pomodoro" aria-label="Pomodoro on ${t.title}">${icon("tomato")}</button><span class="col grow min-0"><span class="trunc">${t.title}</span><small class="fg-2 trunc">${t.project_name}</small></span></li>
+            """)
+    }
+    let handle = html"""
+        <button type="button" class="btn ghost icon sm" x-on:click="toggle" x-bind:aria-expanded="expanded" aria-controls="dock-recent" aria-label="Recent tasks">${icon("chevron-up")}</button>
+        """
+    let list = html"""
+        <div class="expand" id="dock-recent" x-bind:class="openCls"><div><ul class="divide mt-2 b-t" hx-swap="none">$rows</ul></div></div>
+        """
+    (handle, list)
+}
+
+/// `#dock`: the floating timer dock on every signed-in page (always dark). Running timer: dot,
+/// task and project, elapsed, earnings (hourly), estimate bar, Pause and Stop. Pomodoro or
+/// countdown: phase caption, time left, tick ring around Stop, Skip on breaks. Nothing running:
+/// a Resume row for the task stopped last today (≤ 12 h ago), else no dock at all. Tapping the
+/// body or the handle expands recent tasks. Re-fetched from `/timer/bar` on `timer-changed`.
+pub fn dock(v: DockView, csrf: str) -> html.Html {
+    let (handle, list) = dock_recent(v.recent)
+    let inner = match v.timer {
+        .Some(t) => {
+            let (label, clock, actions) = match t.session {
+                .Some(s) => {
+                    let skip = if s.on_break { dock_button("/sessions/skip", "Skip break", "chevron-right", "bg-3", csrf) } else { html.Html.empty() }
+                    (
+                        dock_label(t.task_title, html"${icon("tomato")} ${session_caption(s)}"),
+                        session_clock(s, t.task_title, t.now, "tnum fw-6"),
+                        html"$skip${ring_stop(t, s, csrf)}",
+                    )
+                }
+                .None => {
+                    let money = match v.earnings {
+                        .Some(e) => dock_money(t, e)
+                        .None => html.Html.empty()
+                    }
+                    (
+                        dock_label(t.task_title, html"${t.project_name}"),
+                        html"<span class=\"col ai-e\">${timer_clock(t, "tnum fw-6")}$money</span>",
+                        html"${dock_button("/timer/pause", "Pause", "pause", "bg-3", csrf)}${dock_button("/timer/stop", "Stop", "stop", "danger", csrf)}",
+                    )
+                }
+            }
+            html"""
+                <section class="dock vt-dock" aria-label="Timer" x-data="dock" x-on:click.outside="close" x-on:keydown.escape.window="close">
+                ${dock_estimate(v, t)}
+                <div class="row gap-2">
+                <div class="row gap-3 grow min-0" x-on:click="toggle">${dock_dot(v.category_color)}$label$clock</div>
+                $handle$actions
                 </div>
-                """
-            .None => html"""
-                <div class="timer-bar vt-dock">
-                <a class="grow min-0 trunc" href="/projects/${r.project_id}"><strong>${r.task_title}</strong> <small class="fg-2">${r.project_name}</small></a>
-                ${timer_clock(r, "tnum fw-6")}
-                ${stop_form(csrf, "btn primary sm")}
-                </div>
+                $list
+                </section>
                 """
         }
-        .None => html.Html.empty()
+        .None => match v.resume {
+            .Some(r) => html"""
+                <section class="dock vt-dock" aria-label="Timer" x-data="dock" x-on:click.outside="close" x-on:keydown.escape.window="close">
+                <div class="row gap-2">
+                <div class="row gap-3 grow min-0" x-on:click="toggle">${dock_dot(r.category_color)}${dock_label(r.task_title, html"${r.project_name} · today <span class=\"tnum\">${ergane.domain.format_duration(r.today_ms)}</span>")}</div>
+                $handle
+                <form method="post" action="/tasks/${r.task_id}/start" hx-post="/tasks/${r.task_id}/start" hx-swap="none" class="inline">
+                ${csrf_input(csrf)}<button type="submit" class="btn icon round primary" aria-label="Resume ${r.task_title}">${icon("play")}</button>
+                </form>
+                </div>
+                $list
+                </section>
+                """
+            .None => html.Html.empty()
+        }
     }
     html"""
-        <div id="timer-bar" hx-get="/timer/bar" hx-trigger="timer-changed from:body" hx-swap="outerHTML transition:true">$inner</div>
+        <div id="dock" hx-get="/timer/bar" hx-trigger="timer-changed from:body" hx-swap="outerHTML transition:true">$inner</div>
         """
+}
+
+// --- LED hero ---------------------------------------------------------------------------------
+
+/// What the LED hero shows (`/today`, Phase 13).
+pub struct HeroView {
+    /// The running timer: its elapsed rolls and the glow breathes. `None`: `total_ms`.
+    pub timer: Option<TimerBarView>
+    /// Today's total, shown while idle.
+    pub total_ms: i64
+    /// The task, or `Today`.
+    pub caption: str
+    /// The project, or `3 tasks planned`; empty hides the chip.
+    pub chip: str
+}
+
+/// The LED hero card: big rolling elapsed (or today's total when idle), caption and chip.
+pub fn led_hero(v: HeroView) -> html.Html {
+    let chip = if v.chip.is_empty() { html.Html.empty() } else { html"<p class=\"chip\">${v.chip}</p>" }
+    match v.timer {
+        .Some(t) => html"""
+            <section class="card glow hero live vt-hero col ai-c gap-2 tc">
+            ${timer_clock(t, "led t-3xl")}
+            <p class="fw-6">${v.caption}</p>
+            $chip
+            </section>
+            """
+        .None => html"""
+            <section class="card glow hero vt-hero col ai-c gap-2 tc">
+            <span class="flow led t-3xl">${ergane.domain.format_duration(v.total_ms)}</span>
+            <p class="fw-6">${v.caption}</p>
+            $chip
+            </section>
+            """
+    }
 }
 
 /// `Focus · cycle 2`, `Short break`, `Countdown`.
@@ -286,14 +465,8 @@ pub fn track_page(v: TrackView, nav: NavUser) -> html.Html {
                 <div class="row wrap jc-c gap-2 w-full">${session_actions(s, csrf, "btn primary grow")}</div>
                 </section>
                 """
-            .None => html"""
-                <section class="card glow hero live vt-hero col ai-c gap-2 tc mb-4">
-                <p class="chip on">Running</p>
-                <p><strong>${r.task_title}</strong> <a class="fg-2" href="/projects/${r.project_id}">${r.project_name}</a></p>
-                ${timer_clock(r, "led t-3xl")}
-                ${stop_form(csrf, "btn primary w-full")}
-                </section>
-                """
+            // Pause and Stop live in the dock below.
+            .None => html"<div class=\"mb-4\">${led_hero(HeroView { timer: .Some(r.clone()), total_ms: 0, caption: r.task_title.clone(), chip: r.project_name.clone() })}</div>"
         }
         .None => html.Html.empty()
     }
