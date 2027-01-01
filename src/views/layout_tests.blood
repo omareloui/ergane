@@ -49,9 +49,14 @@ test "signed-in pages get the tab bar and rail; public pages don't" {
 }
 
 test "aria-current marks the page's section in the tab bar and rail" {
+    let e = page("T", html.Html.empty(), .Some(nav_user("system", "entries"))).into_str()
+    assert e.contains("<a href=\"/entries\" aria-current=\"page\">")
+    assert !e.contains("<a href=\"/dashboard\" aria-current=\"page\">")
+    // Projects: its own rail item; More in the tab bar, plus the sheet's row.
     let p = page("T", html.Html.empty(), .Some(nav_user("system", "projects"))).into_str()
-    assert p.split("aria-current=\"page\"").len() == 3
-    assert p.contains("<a href=\"/projects\" aria-current=\"page\">")
+    assert p.split("aria-current=\"page\"").len() == 4
+    assert p.contains("<a href=\"/settings\" data-sheet=\"more-sheet\" aria-haspopup=\"dialog\" aria-current=\"page\">")
+    assert p.contains("<a class=\"row gap-3 py-3 fg\" href=\"/projects\" aria-current=\"page\">")
     assert p.contains("title=\"Projects\" aria-label=\"Projects\" aria-current=\"page\"")
     // Clients: its own rail item; More in the tab bar.
     let c = page("T", html.Html.empty(), .Some(nav_user("system", "clients"))).into_str()
@@ -71,7 +76,7 @@ test "More opens a sheet with the places the tab bar leaves out" {
     // A link to /settings without JS; app.js opens the sheet instead.
     assert out.contains("<a href=\"/settings\" data-sheet=\"more-sheet\" aria-haspopup=\"dialog\"")
     assert out.contains("<dialog class=\"sheet\" id=\"more-sheet\"")
-    for href in ["/entries", "/clients", "/categories", "/settings", "/settings/account"] {
+    for href in ["/projects", "/clients", "/categories", "/settings", "/settings/account"] {
         assert out.contains("<a class=\"row gap-3 py-3 fg\" href=\"$href\"")
     }
     let public = page("T", html.Html.empty(), .None).into_str()

@@ -78,11 +78,11 @@ test "the shell marks the current section and keeps the sync chip and toast" {
         let _ = ergane.store.migrate_shared()?
         let s = sign_in("sub-a", "a@x.com")?
         let sections: Vec<(str, str)> = [
-            ("/today", "/today"), ("/dashboard", "/dashboard"), ("/projects", "/projects"),
-            ("/projects/new", "/projects"), ("/clients", "/settings"), ("/categories", "/settings"),
+            ("/today", "/today"), ("/dashboard", "/dashboard"), ("/projects", "/settings"),
+            ("/projects/new", "/settings"), ("/clients", "/settings"), ("/categories", "/settings"),
             ("/clients/new", "/settings"), ("/categories/new", "/settings"),
             ("/settings", "/settings"), ("/settings/account", "/settings"), ("/entries/new", "/today"),
-            ("/entries", "/dashboard"),
+            ("/entries", "/entries"),
         ]
         for (path, tab) in sections {
             let page = body_text(get_as(path, s))
@@ -94,7 +94,7 @@ test "the shell marks the current section and keeps the sync chip and toast" {
         }
         // The More sheet lists the places the tab bar leaves out.
         let today = body_text(get_as("/today", s))
-        assert today.contains("id=\"more-sheet\"") && today.contains("href=\"/clients\"") && today.contains("href=\"/categories\"")
+        assert today.contains("id=\"more-sheet\"") && today.contains("href=\"/projects\"") && today.contains("href=\"/clients\"") && today.contains("href=\"/categories\"")
     }
 }
 

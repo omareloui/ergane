@@ -13,7 +13,8 @@ pub struct NavUser {
     /// `system`, `dark` or `light` (the profile setting, already validated).
     pub theme: str = "system"
     /// Which shell item is current: `today`, `dashboard`, `projects`, `clients`, `categories`,
-    /// `settings`, `entries`, or empty. The tab bar shows the last three as More.
+    /// `settings`, `entries`, or empty. The tab bar shows projects, clients, categories and
+    /// settings as More.
     pub section: str = ""
     /// The wide content column on md+ (dashboard, projects, `/today`'s two columns).
     pub wide: bool = false
@@ -172,16 +173,14 @@ priv fn rail(u: NavUser) -> html.Html {
 /// Phones: the bottom tab bar. More opens `#more-sheet` (app.js); without JS it goes to
 /// `/settings`.
 priv fn tabbar(section: str) -> html.Html {
-    let more = if section == "settings" || section == "clients" || section == "categories" {
+    let more = if section == "settings" || section == "clients" || section == "categories" || section == "projects" {
         "more"
-    } else if section == "entries" {
-        "dashboard"
     } else { section.clone() }
     html"""
         <nav class="tabbar" aria-label="Main">
         <a href="/today" ${current(more, "today")}>${icon("today")}Today</a>
         <a href="/dashboard" ${current(more, "dashboard")}>${icon("chart")}Dashboard</a>
-        <a href="/projects" ${current(more, "projects")}>${icon("folder")}Projects</a>
+        <a href="/entries" ${current(more, "entries")}>${icon("clock")}Entries</a>
         <a href="/settings" data-sheet="more-sheet" aria-haspopup="dialog" ${current(more, "more")}>${icon("more")}More</a>
         </nav>
         """
@@ -201,7 +200,7 @@ priv fn more_sheet(u: NavUser) -> html.Html {
         <div class="row gap-2 mb-3"><h2 class="grow" id="more-sheet-title">More</h2>
         <form method="dialog" class="inline"><button type="submit" class="btn ghost icon" aria-label="Close">${icon("close")}</button></form></div>
         <ul class="divide">
-        ${more_row("/entries", "Entries", "clock", s, "entries")}
+        ${more_row("/projects", "Projects", "folder", s, "projects")}
         ${more_row("/clients", "Clients", "users", s, "clients")}
         ${more_row("/categories", "Categories", "tag", s, "categories")}
         ${more_row("/settings", "Settings", "settings", s, "settings")}
