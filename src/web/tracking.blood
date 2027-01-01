@@ -65,7 +65,7 @@ pub fn tracking_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> 
         ROUTE_TIMER_START => {
             let f = form_pairs(req)
             let id = opt_field(f, "task_id") ?? ""
-            start_mode(req, id, field(f, "mode"), now)?
+            if id.is_empty() && opt_field(f, "title").is_some() { start_new(req, now)? } else { start_mode(req, id, field(f, "mode"), now)? }
         }
         ROUTE_TASK_START => {
             let .Some(id) = path_id(req) else { return not_found() }
@@ -356,6 +356,35 @@ priv fn start(req: http.Request, task_id: str, now: i64) -> http.Response needs 
         .Archived => message(409, "Archived", "This task or its project is archived. Restore it to track time on it.")
         .Started => changed(req, safe_back(field(form_pairs(req), "back")))
     }
+}
+
+/// `POST /timer/start` with `title` + `project_id` (the entries page's starter): starts the
+/// project's open task with that title (any case), creating it first when there's none.
+priv fn start_new(req: http.Request, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let f = form_pairs(req)
+    let title = match ergane.domain.clean_name(field(f, "title"), "task title") {
+        .Ok(t) => t
+        .Err(e) => return refused(req, 422, "Can't do that", e)
+    }
+    let project_id = opt_field(f, "project_id") ?? ""
+    if project_id.is_empty() { return refused(req, 422, "Can't do that", "Pick a project.") }
+    if !ergane.store.valid_id(project_id) { return not_found() }
+    let .Some(p) = ergane.store.tenant.get_project(project_id)? else { return not_found() }
+    if p.archived_at.is_some() {
+        return refused(req, 409, "Archived", "This project is archived. Restore it to track time on it.")
+    }
+    let task_id = match ergane.store.tenant.find_open_task(project_id, title)? {
+        .Some(id) => id
+        .None => {
+            if ergane.store.tenant.count_tasks(project_id)? >= ergane.store.tenant.MAX_TASKS_PER_PROJECT {
+                return refused(req, 409, "Limit reached", "This project has 5,000 tasks, the most Ergane allows. Start a new project.")
+            }
+            let .Some(id) = fresh_id() else { return server_error() }
+            ergane.store.tenant.create_task(id, project_id, title, .None, now)?
+            id
+        }
+    }
+    start(req, task_id, now)?
 }
 
 /// `POST /timer/stop`. Nothing running is fine (200, idempotent). A timer past the cap is

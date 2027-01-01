@@ -32,6 +32,14 @@ pub fn get_task(id: str) -> Option<Task> needs { sql.Db } fails { sql.Error } {
     sql"SELECT ${sql.frag(TASK_COLS)} FROM tasks WHERE id = $id".query_opt<Task>()?
 }
 
+/// The oldest open task of the project with this title (case-insensitive), if any.
+pub fn find_open_task(project_id: str, title: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id FROM tasks WHERE project_id = $project_id AND status = 'open' AND title = $title COLLATE NOCASE
+        ORDER BY created_at, rowid LIMIT 1
+        """.scalar_opt<str>()?
+}
+
 pub fn create_task(id: str, project_id: str, title: str, rate_override: Option<i64>, now: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"""
         INSERT INTO tasks(id, project_id, title, status, rate_override, created_at, updated_at)

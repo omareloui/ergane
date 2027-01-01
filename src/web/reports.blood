@@ -149,14 +149,16 @@ priv fn entries_show(req: http.Request, nav: ergane.views.NavUser, now: i64) -> 
         return page_response(200, ergane.views.entry_days(groups, more, nav.csrf, true))
     }
     let projects: Vec<(str, str, bool)> = [("", "All projects", project.is_empty())]
+    let start_projects: Vec<(str, str, bool)> = [("", "Project", project.is_empty())]
     for p in ergane.store.tenant.list_projects(false)? {
         projects.push((p.id.clone(), p.name.clone(), p.id == project))
+        start_projects.push((p.id.clone(), p.name.clone(), p.id == project))
     }
     let clients: Vec<(str, str, bool)> = [("", "All clients", client.is_empty())]
     for c in ergane.store.tenant.list_clients(false)? {
         clients.push((c.id.clone(), c.name.clone(), c.id == client))
     }
-    let view = ergane.views.EntriesView { range, projects, clients, groups, more }
+    let view = ergane.views.EntriesView { range, projects, clients, groups, more, self_url: base, start_projects }
     page_response(200, ergane.views.entries_page(view, nav))
 }
 

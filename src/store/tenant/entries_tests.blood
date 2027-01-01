@@ -179,6 +179,12 @@ test "recent and startable tasks, totals per project" {
         assert project_entries("p1", 0, 10 * HOUR, 2, 0)?.len() == 2
         assert project_entries("p1", 0, 10 * HOUR, 2, 2)?.len() == 1
         assert project_entries("p2", 0, 10 * HOUR, 50, 0)?.is_empty()
+        // A running entry stays out of the list and its totals until it stops.
+        assert start_timer("d", "t1", 4 * HOUR, CAP)? == .Started
+        assert project_entries("p1", 0, 10 * HOUR, 50, 0)?.len() == 3
+        assert ergane.domain.sum_spans(project_spans("p1", 0, 10 * HOUR)?, 0, 10 * HOUR).raw_ms == 3 * HOUR
+        let _ = stop_timer(5 * HOUR, CAP)?
+        assert project_entries("p1", 0, 10 * HOUR, 50, 0)?.len() == 4
     }
 }
 

@@ -217,3 +217,48 @@ test "projects: cards show this month, fixed-price progress and estimates on tas
         assert page.contains("name=\"estimate_min\" value=\"90\"")
     }
 }
+
+test "entries: the starter starts a task by title, reusing an open one, and shows it running" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (website, _, _) = website(s, csrf)?
+        let idle = body_text(get_as("/entries", s))
+        assert idle.contains("id=\"starter\"") && idle.contains("placeholder=\"What are you working on?\"")
+        assert idle.contains("hx-trigger=\"timer-changed from:body\"")
+        // An open task of that title (any case) is reused.
+        assert htmx_post("/timer/start", s, csrf, "title=design&project_id=$website").status == 200
+        let running = body_text(get_as("/entries", s))
+        assert running.contains("<section id=\"starter\"") && running.contains("<strong class=\"trunc\">Design</strong><a class=\"accent t-sm trunc\" href=\"/projects/$website\">Website</a>")
+        assert !running.contains("What are you working on?")
+        assert !body_text(get_as("/projects/$website", s)).contains(">design<")
+        // The running entry stays out of the list until it stops.
+        assert rows_in(running) == 0
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        // A new title creates the task in the project and starts it (stopping the last one).
+        assert htmx_post("/timer/start", s, csrf, "title=Copywriting&project_id=$website").status == 200
+        assert body_text(get_as("/entries", s)).contains("<strong class=\"trunc\">Copywriting</strong><a class=\"accent t-sm trunc\"")
+        assert body_text(get_as("/projects/$website", s)).contains("Copywriting")
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        // Stopped, the first entry is listed; its overflow menu is a popover with labelled items.
+        let listed = body_text(get_as("/entries", s))
+        assert rows_in(listed) == 1 && listed.contains("<strong>Design</strong>") && !listed.contains("<strong>Copywriting</strong>")
+        assert listed.contains("popovertarget=\"menu-") && listed.contains("role=\"menuitem\"")
+        // Bad input.
+        assert htmx_post("/timer/start", s, csrf, "title=X&project_id=").status == 422
+        assert htmx_post("/timer/start", s, csrf, "title=X&project_id=0123456789abcdef0123456789abcdef").status == 404
+        assert htmx_post("/timer/start", s, csrf, "title=X&project_id=../x").status == 404
+        // A plain form goes back to the entries page.
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let plain = post_as("/timer/start", s, csrf, "title=Design&project_id=$website&back=/entries")
+        assert plain.status == 303 && plain.header("Location") == .Some("/entries")
+
+        // Another user can't start a task in this project.
+        let b = sign_in("sub-b", "b@x.com")?
+        let cb = csrf_of(b)?
+        assert htmx_post("/timer/start", b, cb, "title=Design&project_id=$website").status == 404
+        assert !body_text(get_as("/entries", b)).contains("id=\"starter\"")
+    }
+}

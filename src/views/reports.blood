@@ -138,13 +138,13 @@ pub fn range_seg(action: str, r: ergane.domain.Range, extra: html.Html) -> html.
 }
 
 /// The Custom range sheet (outside `#report`, so a swap never closes it). It sends the other
-/// filters of the page along (`hx-include` of `#report`'s selects).
+/// filters of the page along (`hx-include` of the range form's selects).
 pub fn range_sheet(action: str, r: ergane.domain.Range) -> html.Html {
     let from = match r.first { .Some(d) => ergane.domain.format_date(d), .None => "" }
     let to = match r.last { .Some(d) => ergane.domain.format_date(d), .None => "" }
     html"""
         <dialog class="sheet" id="range-sheet" data-autoclose aria-label="Custom range">
-        <form method="get" action="$action" class="col gap-3" hx-get="$action" hx-include="#report select" hx-target="#report" hx-select="#report" hx-swap="outerHTML transition:true" hx-push-url="true">
+        <form method="get" action="$action" class="col gap-3" hx-get="$action" hx-include="[data-range-filter] select" hx-target="#report" hx-select="#report" hx-swap="outerHTML transition:true" hx-push-url="true">
         <h2>Custom range</h2>
         <input type="hidden" name="range" value="custom">
         <div class="g-2 gap-3">

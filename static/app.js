@@ -322,6 +322,41 @@ document.addEventListener("DOMContentLoaded", () => erganeSelect.scan(document.b
 document.addEventListener("htmx:load", (ev) => erganeSelect.scan(ev.target));
 document.addEventListener("htmx:afterSettle", () => erganeSelect.prune());
 
+// Overflow menus ([data-menu] popovers, opened by their popovertarget button): under the button,
+// right-aligned (above it near the bottom of the screen); a pick or a scroll closes them.
+document.addEventListener(
+  "beforetoggle",
+  (ev) => {
+    const pop = ev.target;
+    if (ev.newState !== "open" || !pop.matches || !pop.matches("[data-menu]")) return;
+    const btn = document.querySelector('[popovertarget="' + pop.id + '"]');
+    if (!btn) return;
+    const r = btn.getBoundingClientRect();
+    const vh = window.innerHeight;
+    const vw = document.documentElement.clientWidth;
+    const up = vh - r.bottom < 140 && r.top > vh - r.bottom;
+    const st = pop.style;
+    st.minWidth = "10rem";
+    st.left = "auto";
+    st.right = Math.max(8, vw - r.right) + "px";
+    st.top = up ? "auto" : r.bottom + 4 + "px";
+    st.bottom = up ? vh - r.top + 4 + "px" : "auto";
+    pop.classList.toggle("up", up);
+  },
+  true,
+);
+document.addEventListener("click", (ev) => {
+  const item = ev.target.closest && ev.target.closest("[data-menu] .csel-opt");
+  if (item) item.closest("[data-menu]").hidePopover();
+});
+window.addEventListener(
+  "scroll",
+  () => {
+    for (const m of document.querySelectorAll("[data-menu]:popover-open")) m.hidePopover();
+  },
+  { passive: true, capture: true },
+);
+
 // Settings: "Detect" fills the time zone select with the browser's zone (adding it if missing).
 document.addEventListener("click", (ev) => {
   const btn = ev.target.closest("button[data-detect-tz]");

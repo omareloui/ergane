@@ -352,8 +352,8 @@ priv fn entry_meta(e: EntryItem) -> html.Html {
 }
 
 /// One entry row: task (bold) and project (accent link), category chip, times, money (hourly),
-/// badges; duration; Play (a new entry on the task); an overflow menu with Edit (a sheet from a
-/// list) and Delete (answers with the undo toast). Two lines on phones, one on md. Put rows in
+/// badges; duration; Play (a new entry on the task); an overflow menu (a popover placed by
+/// app.js) with Edit (a sheet from a list) and Delete (answers with the undo toast). Two lines on phones, one on md. Put rows in
 /// `entry_list` or `entry_days`: they carry the delete's htmx target and swap for every row.
 pub fn entry_row(e: EntryItem, csrf: str, show_project: bool) -> html.Html {
     let project = if show_project {
@@ -370,14 +370,13 @@ pub fn entry_row(e: EntryItem, csrf: str, show_project: bool) -> html.Html {
         ${entry_meta(e)}</div>
         <span class="tnum fw-6 nowrap">${e.duration}</span>
         $play
-        <details><summary class="btn ghost icon sm" aria-label="More actions">${icon("more")}</summary>
-        <span class="col gap-1">
-        <a href="/entries/${e.id}/edit" hx-get="/entries/${e.id}/edit" hx-target="#sheet-body" hx-swap="innerHTML" data-sheet="form-sheet" class="btn ghost icon sm" aria-label="Edit">${icon("edit")}</a>
+        <button type="button" class="btn ghost icon sm" popovertarget="menu-${e.id}" aria-haspopup="menu" aria-label="More actions">${icon("more")}</button>
+        <div popover id="menu-${e.id}" class="csel-pop" role="menu" data-menu>
+        <a href="/entries/${e.id}/edit" hx-get="/entries/${e.id}/edit" hx-target="#sheet-body" hx-swap="innerHTML" data-sheet="form-sheet" class="csel-opt" role="menuitem">${icon("edit")}Edit</a>
         <form method="post" action="/entries/${e.id}/delete" hx-delete="/entries/${e.id}" class="inline">
-        ${csrf_input(csrf)}<button type="submit" class="btn ghost icon sm" aria-label="Delete">${icon("trash")}</button>
+        ${csrf_input(csrf)}<button type="submit" class="csel-opt bad" role="menuitem">${icon("trash")}Delete</button>
         </form>
-        </span>
-        </details>
+        </div>
         </li>
         """
 }
@@ -424,6 +423,49 @@ pub struct EntriesView {
     pub clients: Vec<(str, str, bool)>
     pub groups: Vec<DayGroup>
     pub more: Option<str>
+    /// This page's URL (`#report` re-fetches it on `timer-changed`).
+    pub self_url: str
+    /// The starter's project options (open projects, the filtered one picked).
+    pub start_projects: Vec<(str, str, bool)>
+}
+
+/// The entries page's timer bar. Running: task, project, the ticking clock and Stop. Idle:
+/// "What are you working on?", a project and Start (`POST /timer/start` with `title` +
+/// `project_id` starts that project's open task of that title, creating it when there's none).
+pub fn starter(dock: Option<DockView>, projects: Vec<(str, str, bool)>, csrf: str) -> html.Html {
+    let timer: Option<TimerBarView> = match dock {
+        .Some(d) => d.timer
+        .None => .None
+    }
+    match timer {
+        .Some(t) => {
+            let clock = match t.session {
+                .Some(s) => session_clock(s, t.task_title, t.now, "led t-xl")
+                .None => timer_clock(t, "led t-xl")
+            }
+            html"""
+                <section id="starter" class="card row gap-3" aria-label="Timer">
+                <span class="col grow min-0"><strong class="trunc">${t.task_title}</strong><a class="accent t-sm trunc" href="/projects/${t.project_id}">${t.project_name}</a></span>
+                $clock
+                ${dock_button("/timer/stop", "Stop", "stop", "danger", csrf)}
+                </section>
+                """
+        }
+        .None => {
+            if projects.len() <= 1 { return html.Html.empty() }
+            html"""
+                <form id="starter" method="post" action="/timer/start" hx-post="/timer/start" hx-swap="none" class="card col md:row gap-3" aria-label="Start a timer">
+                ${csrf_input(csrf)}<input type="hidden" name="back" value="/entries">
+                <input name="title" class="grow" maxlength="120" required autocomplete="off" placeholder="What are you working on?" aria-label="What are you working on?">
+                <span class="row gap-3 grow">
+                <span class="grow min-0"><select name="project_id" required aria-label="Project">${Options { items: projects.clone() }}</select></span>
+                <span class="led t-xl fg-3" aria-hidden="true">${ergane.domain.format_elapsed(0)}</span>
+                <button type="submit" class="btn primary">${icon("play")}Start</button>
+                </span>
+                </form>
+                """
+        }
+    }
 }
 
 /// `/entries`: every entry, same range control as the dashboard plus project/client filters,
@@ -443,7 +485,8 @@ pub fn entries_page(v: EntriesView, nav: NavUser) -> html.Html {
     let body = html"""
         <main>
         ${topbar("Entries", sheet_button("/entries/new", "Entry", "btn primary"))}
-        <div id="report" class="col gap-4">
+        <div id="report" class="col gap-4" hx-get="${v.self_url}" hx-select="#report" hx-target="this" hx-swap="outerHTML transition:true" hx-trigger="timer-changed from:body" hx-disinherit="*">
+        ${starter(nav.dock.clone(), v.start_projects.clone(), nav.csrf)}
         ${range_seg("/entries", v.range, filters)}
         <h2 class="t-xs fw-6 upper fg-2">${ergane.domain.range_label(v.range)}</h2>
         <div class="col gap-3">$list</div>

@@ -323,7 +323,16 @@ Tests are `*_tests.blood` beside the code.
   before local day D; an htmx GET with `before` answers just the next groups + button.
   `entry_days(groups, more, csrf, show_project)` (also on the project entries page);
   `day_groups(rows, tz, now)` in `src/web/tracking.blood`; collapsed days in localStorage
-  (`ergane.days.closed`). `EntryRow` carries the category.
+  (`ergane.days.closed`). `EntryRow` carries the category. Only finished entries are listed
+  (`filtered_entries`, and `project_entries`/`project_spans` on a project's entries page:
+  `ended_at IS NOT NULL`); the running one shows in the starter / dock. `#report` re-fetches its own URL on
+  `timer-changed` (`hx-disinherit="*"` so its `hx-select` doesn't leak into row deletes / Load
+  more). On top, `starter(nav.dock, ..)`: running = task, clock, Stop; idle = "What are you
+  working on?" + project → `POST /timer/start` with `title` + `project_id` (no `task_id`), which
+  reuses the project's open task of that title (NOCASE) or creates it.
+- Overflow menus: a `popovertarget` button + `<div popover class="csel-pop" data-menu>` of
+  `.csel-opt` items (icon + label; `.bad` = danger). app.js places it under the button and
+  closes it on a pick or scroll. `.btn` is `user-select: none`.
 - Form sheet: every signed-in page has `#form-sheet` (`#sheet-body`). List links carry
   `hx-get=<form url> hx-target="#sheet-body" data-sheet="form-sheet"`; the GET handlers of
   project new/edit, task edit, entry new/edit, client/category new/edit answer htmx with

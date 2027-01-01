@@ -239,22 +239,24 @@ pub fn entries_between(from: i64, to: i64) -> Vec<EntryRow> needs { sql.Db } fai
         """.query_as<EntryRow>()?
 }
 
-/// A project's live entries that started in `[from, to)`, newest first, `limit` from `offset`.
+/// A project's live, finished entries that started in `[from, to)`, newest first, `limit` from
+/// `offset`. A running entry stays out until it stops (like `/entries`).
 pub fn project_entries(project_id: str, from: i64, to: i64, limit: i64, offset: i64) -> Vec<EntryRow> needs { sql.Db } fails { sql.Error } {
     sql"""
         ${sql.frag(ENTRY_SELECT)}
-        WHERE p.id = $project_id AND e.deleted_at IS NULL AND e.started_at >= $from AND e.started_at < $to
+        WHERE p.id = $project_id AND e.deleted_at IS NULL AND e.ended_at IS NOT NULL AND e.started_at >= $from AND e.started_at < $to
         ORDER BY e.started_at DESC, e.rowid DESC
         LIMIT $limit OFFSET $offset
         """.query_as<EntryRow>()?
 }
 
-/// Live entries that started in `[from, to)`, newest first, at most `limit`; `project` and
-/// `client` (`""` = any) narrow them to one project or one client's projects (`/entries`).
+/// Live, finished entries that started in `[from, to)`, newest first, at most `limit`;
+/// `project` and `client` (`""` = any) narrow them to one project or one client's projects
+/// (`/entries`). A running entry stays out until it stops (the starter on top shows it).
 pub fn filtered_entries(from: i64, to: i64, project: str, client: str, limit: i64) -> Vec<EntryRow> needs { sql.Db } fails { sql.Error } {
     sql"""
         ${sql.frag(ENTRY_SELECT)}
-        WHERE e.deleted_at IS NULL AND e.started_at >= $from AND e.started_at < $to
+        WHERE e.deleted_at IS NULL AND e.ended_at IS NOT NULL AND e.started_at >= $from AND e.started_at < $to
           AND ($project = '' OR p.id = $project) AND ($client = '' OR p.client_id = $client)
         ORDER BY e.started_at DESC, e.rowid DESC
         LIMIT $limit
@@ -269,11 +271,12 @@ pub struct SpanRow {
     pub rate: Option<i64>
 }
 
+/// Totals of the project's entries page: the same finished entries it lists.
 pub fn project_spans(project_id: str, from: i64, to: i64) -> Vec<ergane.domain.Span> needs { sql.Db } fails { sql.Error } {
     let rows = sql"""
         SELECT e.started_at AS started_at, e.ended_at AS ended_at, e.rate AS rate
         FROM time_entries e JOIN tasks t ON t.id = e.task_id
-        WHERE t.project_id = $project_id AND e.deleted_at IS NULL AND e.started_at >= $from AND e.started_at < $to
+        WHERE t.project_id = $project_id AND e.deleted_at IS NULL AND e.ended_at IS NOT NULL AND e.started_at >= $from AND e.started_at < $to
         """.query_as<SpanRow>()?
     let out: Vec<ergane.domain.Span> = []
     for r in rows {
