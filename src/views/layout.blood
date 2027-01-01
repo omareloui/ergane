@@ -66,6 +66,7 @@ pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
         <meta name="apple-mobile-web-app-capable" content="yes">
         <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
         <script src="/static/vendor/htmx-2.0.11.min.js" defer></script>
+        <script src="/static/flow.js" defer></script>
         <script src="/static/app.js" defer></script>
         <script src="/static/offline-core.js" defer></script>
         <script src="/static/offline.js" defer></script>
@@ -159,7 +160,7 @@ priv fn tabbar(section: str) -> html.Html {
 pub fn topbar(title: str, actions: html.Html) -> html.Html {
     html"""
         <header class="topbar">
-        <h1>$title</h1>
+        <h1 class="vt-title">$title</h1>
         ${sync_chip()}
         $actions
         </header>

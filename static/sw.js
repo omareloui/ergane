@@ -24,6 +24,7 @@ const PRECACHE = [
   "/offline",
   "/manifest.webmanifest",
   "/static/app.css",
+  "/static/flow.js",
   "/static/app.js",
   "/static/offline-core.js",
   "/static/offline.js",

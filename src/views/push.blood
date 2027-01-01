@@ -33,7 +33,7 @@ pub fn notifications_card(csrf: str, enabled: bool) -> html.Html {
         <button type="button" class="btn primary" x-on:click="enable" x-show="canEnable" x-cloak>Enable on this device</button>
         <button type="button" class="btn" x-on:click="disable" x-show="subscribed" x-cloak>Turn off on this device</button>
         </div>
-        <div id="push-devices" hx-get="/push/devices" hx-trigger="load, push-changed from:body" hx-swap="innerHTML"></div>
+        <div id="push-devices" hx-get="/push/devices" hx-trigger="load, push-changed from:body" hx-swap="innerHTML transition:true"></div>
         <form method="post" action="/push/test" hx-post="/push/test" hx-target="#toast" hx-swap="innerHTML" class="inline">
         ${csrf_input(csrf)}<button type="submit" class="btn">Send a test notification</button>
         </form>
@@ -51,7 +51,7 @@ pub fn device_list(items: Vec<DeviceItem>, csrf: str) -> html.Html {
         rows.push(html"""
             <li class="row gap-2 py-2">
             <span class="grow min-0">${d.name} <small class="fg-2">added ${d.added}</small></span>
-            <form method="post" action="/push/devices/${d.id}/delete" hx-post="/push/devices/${d.id}/delete" hx-target="#push-devices" hx-swap="innerHTML" class="inline">
+            <form method="post" action="/push/devices/${d.id}/delete" hx-post="/push/devices/${d.id}/delete" hx-target="#push-devices" hx-swap="innerHTML transition:true" class="inline">
             ${csrf_input(csrf)}<button type="submit" class="btn ghost sm">Remove</button>
             </form>
             </li>

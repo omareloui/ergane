@@ -10,7 +10,7 @@ pub fn offline_page() -> html.Html {
         <main class="offline" x-data="offline" x-cloak>
         <header class="topbar">
         <span class="brand">E</span>
-        <h1>Ergane</h1>
+        <h1 class="vt-title">Ergane</h1>
         <span class="chip" x-bind:class="netClass" x-text="netLabel">Offline</span>
         </header>
 
@@ -39,10 +39,10 @@ pub fn offline_page() -> html.Html {
         </ul>
         </section>
 
-        <section class="card glow hero col ai-c gap-2 tc" x-show="hasRunning">
-        <p class="chip on" x-text="runningCaption"></p>
+        <section class="card glow hero live vt-hero col ai-c gap-2 tc" x-show="hasRunning">
+        <p class="chip on"><span x-flow.text="runningCaption"></span></p>
         <p><strong x-text="runningTitle"></strong> <span class="fg-2" x-text="runningProject"></span></p>
-        <span class="led t-3xl" role="timer" x-text="clock" x-bind:class="clockClass"></span>
+        <span class="flow led t-3xl" role="timer" x-flow="clock" x-bind:class="clockClass"></span>
         <div class="row wrap jc-c gap-2 w-full">
         <button type="button" class="btn" x-show="canSkip" x-on:click="skipBreak">Skip break</button>
         <button type="button" class="btn primary grow" x-on:click="stop">Stop</button>

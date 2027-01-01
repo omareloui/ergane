@@ -45,7 +45,7 @@ priv fn timer_clock(t: TimerBarView, class: str) -> html.Html {
     let over = ergane.domain.over_cap(t.started_at, t.now, t.cap_ms)
     let warn = if over { " warn" } else { "" }
     html"""
-        <span class="$class$warn" x-data="timer" data-started="${t.started_at}" data-now="${t.now}" data-cap="${t.cap_ms}" x-bind:class="cls" x-text="label" role="timer">${timer_label(t)}</span>
+        <span class="flow $class$warn" x-data="timer" data-started="${t.started_at}" data-now="${t.now}" data-cap="${t.cap_ms}" x-bind:class="cls" x-flow="label" role="timer">${timer_label(t)}</span>
         """
 }
 
@@ -63,14 +63,14 @@ pub fn timer_bar(t: Option<TimerBarView>, csrf: str) -> html.Html {
     let inner = match t {
         .Some(r) => match r.session {
             .Some(s) => html"""
-                <div class="timer-bar">
+                <div class="timer-bar vt-dock">
                 <a class="grow min-0 trunc" href="/projects/${r.project_id}"><strong>${r.task_title}</strong> <small class="fg-2">${session_caption(s)}</small></a>
                 ${session_clock(s, r.task_title, r.now, "tnum fw-6")}
                 ${session_actions(s, csrf, "btn primary sm")}
                 </div>
                 """
             .None => html"""
-                <div class="timer-bar">
+                <div class="timer-bar vt-dock">
                 <a class="grow min-0 trunc" href="/projects/${r.project_id}"><strong>${r.task_title}</strong> <small class="fg-2">${r.project_name}</small></a>
                 ${timer_clock(r, "tnum fw-6")}
                 ${stop_form(csrf, "btn primary sm")}
@@ -80,7 +80,7 @@ pub fn timer_bar(t: Option<TimerBarView>, csrf: str) -> html.Html {
         .None => html.Html.empty()
     }
     html"""
-        <div id="timer-bar" hx-get="/timer/bar" hx-trigger="timer-changed from:body" hx-swap="outerHTML">$inner</div>
+        <div id="timer-bar" hx-get="/timer/bar" hx-trigger="timer-changed from:body" hx-swap="outerHTML transition:true">$inner</div>
         """
 }
 
@@ -94,7 +94,7 @@ priv fn session_caption(s: SessionBar) -> str {
 priv fn session_clock(s: SessionBar, task: str, now: i64, class: str) -> html.Html {
     let left = std.num.max(0i64, s.ends_at - now)
     html"""
-        <span class="$class" x-data="countdown" data-ends="${s.ends_at}" data-now="$now" data-session="${s.id}" data-title="${s.next_title}" data-body="$task" x-text="label" role="timer">${ergane.domain.format_elapsed(left)}</span>
+        <span class="flow $class" x-data="countdown" data-ends="${s.ends_at}" data-now="$now" data-session="${s.id}" data-title="${s.next_title}" data-body="$task" x-flow="label" role="timer">${ergane.domain.format_elapsed(left)}</span>
         """
 }
 
@@ -279,7 +279,7 @@ pub fn track_page(v: TrackView, nav: NavUser) -> html.Html {
     let running = match v.running {
         .Some(r) => match r.session {
             .Some(s) => html"""
-                <section class="card glow hero col ai-c gap-2 tc mb-4">
+                <section class="card glow hero live vt-hero col ai-c gap-2 tc mb-4">
                 <p class="chip">${icon("tomato")}${session_caption(s)}</p>
                 <p><strong>${r.task_title}</strong> <a class="fg-2" href="/projects/${r.project_id}">${r.project_name}</a></p>
                 ${session_clock(s, r.task_title, r.now, "led t-3xl")}
@@ -287,7 +287,7 @@ pub fn track_page(v: TrackView, nav: NavUser) -> html.Html {
                 </section>
                 """
             .None => html"""
-                <section class="card glow hero col ai-c gap-2 tc mb-4">
+                <section class="card glow hero live vt-hero col ai-c gap-2 tc mb-4">
                 <p class="chip on">Running</p>
                 <p><strong>${r.task_title}</strong> <a class="fg-2" href="/projects/${r.project_id}">${r.project_name}</a></p>
                 ${timer_clock(r, "led t-3xl")}
@@ -349,7 +349,7 @@ pub fn track_page(v: TrackView, nav: NavUser) -> html.Html {
     let body = html"""
         <main>
         ${topbar("Today", html"<a class=\"btn\" href=\"/entries/new?date=${v.today_date}\">${icon("plus")}Entry</a>")}
-        <div id="track" hx-get="/track" hx-select="#track" hx-target="this" hx-swap="outerHTML" hx-trigger="timer-changed from:body">
+        <div id="track" hx-get="/track" hx-select="#track" hx-target="this" hx-swap="outerHTML transition:true" hx-trigger="timer-changed from:body">
         ${flagged_section(v.flagged, v.cap_label, csrf)}
         $running
         $start_any
@@ -474,7 +474,7 @@ pub fn project_entries_page(v: ProjectEntriesView, nav: NavUser) -> html.Html {
         <label class="field"><span>To</span><input type="date" name="to" value="${v.to}"></label>
         <button type="submit" class="btn span-all">Show</button>
         </form>
-        <div id="entries" hx-get="${v.self_url}" hx-select="#entries" hx-target="this" hx-swap="outerHTML" hx-trigger="timer-changed from:body">
+        <div id="entries" hx-get="${v.self_url}" hx-select="#entries" hx-target="this" hx-swap="outerHTML transition:true" hx-trigger="timer-changed from:body">
         <p class="row wrap gap-2 mb-2"><span class="chip">Tracked <strong>${v.total}</strong></span><span class="chip">Billable <strong>${v.billable}</strong></span>$earnings</p>
         $list
         <div class="row gap-2 jc-sb mt-4">$prev$next</div>

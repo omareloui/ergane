@@ -175,8 +175,47 @@ function chime() {
   } catch (_) {}
 }
 
+// Motion (Phase 10). Children of [data-stagger] enter one after another: --i from data-i, else
+// their index (CSS caps the delay at 10). [data-vt] gets a per-item view-transition-name so a
+// reorder morphs each item to its new slot. [data-flow-from] (a swapped-in number) rolls from
+// the old value to its text. CSSOM writes only: CSP blocks style attributes, not this.
+function motion(scope) {
+  if (!scope || !scope.querySelectorAll) return;
+  const all = (sel) => (scope.matches && scope.matches(sel) ? [scope] : []).concat(Array.from(scope.querySelectorAll(sel)));
+  for (const list of all("[data-stagger]")) {
+    Array.from(list.children).forEach((c, i) => c.style.setProperty("--i", String(Math.min(Number(c.dataset.i) || i, 10))));
+  }
+  for (const el of all("[data-vt]")) {
+    el.style.viewTransitionName = "b-" + el.dataset.vt.replace(/[^A-Za-z0-9_-]/g, "");
+  }
+  if (window.erganeFlow) {
+    for (const el of all("[data-flow-from]")) {
+      window.erganeFlow.rollFrom(el, el.dataset.flowFrom);
+      delete el.dataset.flowFrom;
+    }
+  }
+}
+document.addEventListener("DOMContentLoaded", () => motion(document.body));
+document.addEventListener("htmx:load", (ev) => {
+  if (ev.target !== document.body) motion(ev.target);
+});
+
 // Alpine components (CSP build: no inline expressions beyond property access and method names).
 document.addEventListener("alpine:init", () => {
+  // x-flow="prop": the element shows prop through erganeFlow (digits roll); x-flow.text="prop"
+  // crossfades labels. Replaces x-text on clocks.
+  window.Alpine.directive("flow", (el, { expression, modifiers }, { evaluateLater, effect }) => {
+    const get = evaluateLater(expression);
+    const words = modifiers.includes("text");
+    effect(() =>
+      get((v) => {
+        if (!window.erganeFlow) el.textContent = v;
+        else if (words) window.erganeFlow.text(el, v);
+        else window.erganeFlow.set(el, v);
+      }),
+    );
+  });
+
   // Typing a rate different from the saved one reveals "apply to which entries" (retro rates).
   const rateTracking = {
     rateBefore: "",

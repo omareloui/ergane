@@ -90,7 +90,7 @@ pub fn projects_page(
         <button type="submit" class="btn">Filter</button>
         </form>
         $empty
-        <div class="grid md:g-2 gap-3">$cards</div>
+        <div class="grid md:g-2 gap-3" data-stagger>$cards</div>
         </main>
         """
     page(title, body, .Some(nav.clone()))
@@ -257,7 +257,7 @@ pub fn tasks_section(p: ergane.store.tenant.Project, tasks: Vec<ergane.store.ten
         html"<p class=\"fg-2\">This project is archived; restore it to add tasks.</p>"
     } else {
         html"""
-            <form method="post" action="/projects/${p.id}/tasks" hx-post="/projects/${p.id}/tasks" hx-target="#tasks" hx-swap="outerHTML" class="g-2 gap-2 mb-2">
+            <form method="post" action="/projects/${p.id}/tasks" hx-post="/projects/${p.id}/tasks" hx-target="#tasks" hx-swap="outerHTML transition:true" class="g-2 gap-2 mb-2">
             ${csrf_input(csrf)}
             <input name="title" maxlength="120" required autocomplete="off" placeholder="New task" aria-label="New task" class="span-all">
             $rate_field
@@ -292,7 +292,7 @@ pub fn tasks_section(p: ergane.store.tenant.Project, tasks: Vec<ergane.store.ten
 /// `name` is the icon; `title` labels the button.
 priv fn status_button(task_id: str, status: str, name: str, title: str, csrf: str) -> html.Html {
     html"""
-        <form method="post" action="/tasks/$task_id/status" hx-post="/tasks/$task_id/status" hx-target="#tasks" hx-swap="outerHTML" class="inline">
+        <form method="post" action="/tasks/$task_id/status" hx-post="/tasks/$task_id/status" hx-target="#tasks" hx-swap="outerHTML transition:true" class="inline">
         ${csrf_input(csrf)}<input type="hidden" name="status" value="$status">
         <button type="submit" class="btn ghost icon sm" title="$title" aria-label="$title">${icon(name)}</button>
         </form>
@@ -301,7 +301,7 @@ priv fn status_button(task_id: str, status: str, name: str, title: str, csrf: st
 
 priv fn delete_button(task_id: str, csrf: str) -> html.Html {
     html"""
-        <form method="post" action="/tasks/$task_id/delete" hx-delete="/tasks/$task_id" hx-target="#tasks" hx-swap="outerHTML" hx-confirm="Delete this task? Tasks with time entries are kept archived instead." class="inline">
+        <form method="post" action="/tasks/$task_id/delete" hx-delete="/tasks/$task_id" hx-target="#tasks" hx-swap="outerHTML transition:true" hx-confirm="Delete this task? Tasks with time entries are kept archived instead." class="inline">
         ${csrf_input(csrf)}<button type="submit" class="btn ghost icon sm" title="Delete" aria-label="Delete">${icon("trash")}</button>
         </form>
         """

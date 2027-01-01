@@ -1,0 +1,256 @@
+// Ergane flow: digit roll and text morph for changing numbers and labels (Phase 10). No deps.
+//
+//   erganeFlow.mount(el)           el.flow, initial text from data-flow (else its text)
+//   erganeFlow.set(el, "12:04:10") each changed digit rolls to the new value, width morphs
+//   erganeFlow.text(el, "Break")   crossfade + rise (labels)
+//
+// Markup after mount: `<span class="sr">value</span><span aria-hidden="true">chars</span>`; screen
+// readers get the value once from the .sr span, never the rolling columns. A digit is
+// `<span class="fd"><span class="fd-s">0…9 0…9</span></span>`, the column translated by --v
+// (0–9); the second run of digits lets a roll wrap (9 → 0 going up) without jumping back.
+// Animations are WAAPI on transform/opacity (compositor); width is only measured and animated
+// when the length changes. Reduced motion or a hidden tab: plain swaps.
+// The pure part (`plan`, `direction`, `textLike`) is what tests/js/flow.test.js runs in node.
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === "object" && module.exports) module.exports = api;
+  else root.erganeFlow = api;
+})(typeof self !== "undefined" ? self : this, function () {
+  "use strict";
+
+  const isDigit = (c) => c >= "0" && c <= "9";
+
+  /**
+   * Aligns `a` and `b` from the right (numbers grow on the left) and returns one op per
+   * position, left to right: keep (same char), roll (digit → digit), swap (any other change),
+   * add (only in `b`), del (only in `a`).
+   */
+  function plan(a, b) {
+    const x = Array.from(a || "");
+    const y = Array.from(b || "");
+    const ops = [];
+    for (let i = 1; i <= Math.max(x.length, y.length); i++) {
+      const from = x[x.length - i];
+      const to = y[y.length - i];
+      if (from === undefined) ops.push({ op: "add", to });
+      else if (to === undefined) ops.push({ op: "del", from });
+      else if (from === to) ops.push({ op: "keep", to });
+      else if (isDigit(from) && isDigit(to)) ops.push({ op: "roll", from, to });
+      else ops.push({ op: "swap", from, to });
+    }
+    return ops.reverse();
+  }
+
+  /** 1 when `b` is larger than `a` (roll up), -1 when smaller, 0 when equal; up unless both have digits. */
+  function direction(a, b) {
+    const da = String(a || "").replace(/\D/g, "");
+    const db = String(b || "").replace(/\D/g, "");
+    if (!da || !db) return 1;
+    const na = Number(da);
+    const nb = Number(db);
+    return nb > na ? 1 : nb < na ? -1 : 0;
+  }
+
+  /** Words instead of a number (e.g. "Running 3h — forgot to stop?"): crossfade, don't roll. */
+  function textLike(a, b) {
+    const shape = (s) => String(s || "").replace(/\d+/g, "#");
+    const words = /[A-Za-z]{2,}/;
+    return shape(a) !== shape(b) && (words.test(a || "") || words.test(b || ""));
+  }
+
+  // --- DOM ------------------------------------------------------------------------------------
+
+  const LINE = 1.15; // em per column cell; matches .fd / .fd-s in app.css
+  const COLUMN = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n0\n1\n2\n3\n4\n5\n6\n7\n8\n9";
+  let tokens = null;
+
+  function timing() {
+    if (tokens) return tokens;
+    const cs = getComputedStyle(document.documentElement);
+    const ms = (name, dflt) => parseFloat(cs.getPropertyValue(name)) || dflt;
+    tokens = {
+      roll: ms("--d-4", 520),
+      fade: ms("--d-3", 320),
+      spring: cs.getPropertyValue("--ease-spring").trim() || "ease-out",
+      out: cs.getPropertyValue("--ease-out").trim() || "ease-out",
+    };
+    return tokens;
+  }
+
+  function still() {
+    if (typeof document === "undefined" || document.hidden) return true;
+    try {
+      return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  const shift = (v) => `translateY(${(-v * LINE).toFixed(3)}em)`;
+
+  function charNode(c) {
+    const span = document.createElement("span");
+    if (isDigit(c)) {
+      span.className = "fd";
+      const col = document.createElement("span");
+      col.className = "fd-s";
+      col.textContent = COLUMN;
+      col.style.setProperty("--v", c);
+      span.append(col);
+    } else {
+      span.textContent = c;
+    }
+    return span;
+  }
+
+  function mount(el) {
+    if (!el || el._flow) return el && el._flow;
+    const initial = el.dataset.flow != null ? el.dataset.flow : (el.textContent || "").trim();
+    const sr = document.createElement("span");
+    sr.className = "sr";
+    const wrap = document.createElement("span");
+    wrap.setAttribute("aria-hidden", "true");
+    el.classList.add("flow");
+    el.replaceChildren(sr, wrap);
+    el._flow = { sr, wrap, value: "", words: false };
+    render(el, initial, false);
+    return el._flow;
+  }
+
+  // Plain swap: rebuild the chars (or the label) without animating.
+  function render(el, value, words) {
+    const f = el._flow;
+    for (const a of f.wrap.getAnimations ? f.wrap.getAnimations({ subtree: true }) : []) a.cancel();
+    if (words) {
+      const s = document.createElement("span");
+      s.textContent = value;
+      f.wrap.replaceChildren(s);
+    } else {
+      f.wrap.replaceChildren(...Array.from(value).map(charNode));
+    }
+    f.sr.textContent = value;
+    f.value = value;
+    f.words = words;
+  }
+
+  // Takes `nodes` out of the flow where they stand and fades them away.
+  function leave(wrap, nodes, dy, t) {
+    const at = nodes.map((n) => n.offsetLeft);
+    nodes.forEach((n, i) => {
+      n.classList.add("fd-out");
+      n.style.left = at[i] + "px";
+      const a = n.animate(
+        [{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateY(${-dy * 0.6}em)` }],
+        { duration: t.fade, easing: t.out },
+      );
+      a.onfinish = a.oncancel = () => n.remove();
+    });
+  }
+
+  function enter(n, dy, t) {
+    n.animate([{ opacity: 0, transform: `translateY(${dy * 0.6}em)` }, { opacity: 1, transform: "none" }], {
+      duration: t.fade,
+      easing: t.out,
+    });
+  }
+
+  function morphWidth(wrap, before, t) {
+    const after = wrap.getBoundingClientRect().width;
+    if (Math.abs(after - before) < 0.5) return;
+    wrap.animate([{ width: before + "px" }, { width: after + "px" }], { duration: t.roll, easing: t.out });
+  }
+
+  /** Crossfade + rise to a new label (`chars`: into digit columns, for set()). */
+  function text(el, value, chars) {
+    value = String(value == null ? "" : value);
+    const words = !chars;
+    const f = mount(el);
+    if (f.value === value) return f.words === words ? undefined : render(el, value, words);
+    if (still() || !el.animate) return render(el, value, words);
+    const t = timing();
+    const before = f.wrap.getBoundingClientRect().width;
+    const old = Array.from(f.wrap.children).filter((n) => !n.classList.contains("fd-out"));
+    leave(f.wrap, old, -0.4, t);
+    let born = [];
+    if (words) {
+      born = [document.createElement("span")];
+      born[0].textContent = value;
+    } else {
+      born = Array.from(value).map(charNode);
+    }
+    f.wrap.prepend(...born);
+    for (const n of born) enter(n, 0.4, t);
+    f.sr.textContent = value;
+    f.value = value;
+    f.words = words;
+    morphWidth(f.wrap, before, t);
+  }
+
+  /** Rolls each changed digit to `value`. */
+  function set(el, value) {
+    value = String(value == null ? "" : value);
+    const f = mount(el);
+    if (f.value === value && !f.words) return;
+    if (textLike(f.value, value)) return text(el, value, f.words);
+    if (f.words) return text(el, value, true);
+    if (still() || !el.animate) return render(el, value, false);
+    const t = timing();
+    const dir = direction(f.value, value) || 1;
+    const ops = plan(f.value, value);
+    const nodes = Array.from(f.wrap.children).filter((n) => !n.classList.contains("fd-out"));
+    const resize = ops.some((o) => o.op !== "keep" && o.op !== "roll");
+    const before = resize ? f.wrap.getBoundingClientRect().width : 0;
+    const gone = [];
+    const next = [];
+    const born = [];
+    let i = 0;
+    for (const o of ops) {
+      if (o.op === "add") {
+        const n = charNode(o.to);
+        next.push(n);
+        born.push(n);
+        continue;
+      }
+      const cur = nodes[i++];
+      if (o.op === "del") {
+        if (cur) gone.push(cur);
+      } else if (o.op === "keep") next.push(cur || charNode(o.to));
+      else if (o.op === "roll" && cur && cur.firstChild) {
+        roll(cur.firstChild, Number(o.from), Number(o.to), dir, t);
+        next.push(cur);
+      } else {
+        if (cur) gone.push(cur);
+        const n = charNode(o.to);
+        next.push(n);
+        born.push(n);
+      }
+    }
+    if (gone.length) leave(f.wrap, gone, dir, t);
+    const keepOut = Array.from(f.wrap.children).filter((n) => n.classList.contains("fd-out"));
+    f.wrap.replaceChildren(...next, ...keepOut);
+    for (const n of born) enter(n, dir, t);
+    f.sr.textContent = value;
+    f.value = value;
+    f.words = false;
+    if (resize) morphWidth(f.wrap, before, t);
+  }
+
+  // Up: from `a` to `b`, or to b + 10 when it wraps (9 → 0). Down: from a, or a + 10, to b.
+  function roll(col, a, b, dir, t) {
+    for (const anim of col.getAnimations()) anim.cancel();
+    const from = dir > 0 || b <= a ? a : a + 10;
+    const to = dir > 0 && b < a ? b + 10 : b;
+    col.style.setProperty("--v", String(b));
+    col.animate([{ transform: shift(from) }, { transform: shift(to) }], { duration: t.roll, easing: t.spring });
+  }
+
+  /** Mounts `el` showing `from`, then rolls to its current text (swapped-in fragments). */
+  function rollFrom(el, from) {
+    const target = (el.textContent || "").trim();
+    el.dataset.flow = from;
+    mount(el);
+    set(el, target);
+  }
+
+  return { plan, direction, textLike, mount, set, text, rollFrom };
+});

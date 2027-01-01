@@ -1,9 +1,10 @@
 namespace ergane.views
 
-test "page loads htmx, app.js and the Alpine CSP build" {
+test "page loads htmx, flow.js, app.js and the Alpine CSP build" {
     let out = page("T", html.Html.empty(), .None).into_str()
     assert out.contains("<script src=\"/static/vendor/htmx-2.0.11.min.js\" defer>")
     assert out.contains("<script src=\"/static/vendor/alpine-csp-3.17.6.min.js\" defer>")
+    assert out.contains("<script src=\"/static/flow.js\" defer>")
     assert out.contains("<script src=\"/static/app.js\" defer>")
     assert !out.contains("hx-headers")
 }
@@ -114,4 +115,9 @@ test "server data reaches Alpine through a quoted data attribute as Json" {
     let p = Probe { id: "a\"b" }
     let out = html.strict"<div data-state=\"${html.json(p)}\" x-data=\"{ s: JSON.parse($$el.dataset.state) }\"></div>"?.into_str()
     assert out.contains("data-state=\"{&quot;id&quot;:&quot;a\\&quot;b&quot;}\"")
+}
+
+test "topbar titles carry a stable view-transition name" {
+    let out = topbar("Projects", html.Html.empty()).into_str()
+    assert out.contains("<h1 class=\"vt-title\">Projects</h1>")
 }

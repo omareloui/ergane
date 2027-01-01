@@ -169,7 +169,7 @@ Tests are `*_tests.blood` beside the code.
 
 - Reference: `.plans/10-design-system.md`. `static/app.css` = `@layer reset, tokens, base,
   components, utilities, motion` (utilities win). Closed utility vocabulary: compose utilities, no
-  per-page CSS; add a class to the design doc's table before using it. Budget 24 KB raw.
+  per-page CSS; add a class to the design doc's table before using it. Budget 26 KB raw.
 - Theme: tenant `profile.theme` (`system|dark|light`, `ergane.domain.clean_theme` on save) →
   `NavUser.theme` → `<html data-theme>`. Tokens switch on `[data-theme=light]` and, for `system`,
   `prefers-color-scheme`. `/offline` gets it from IndexedDB (`ErganeCore.applyTheme`).
@@ -184,6 +184,20 @@ Tests are `*_tests.blood` beside the code.
 - Entry rows go in `entry_list` (carries `hx-target="#toast"` for every row's delete).
 - Previews: `scripts/blood test --tag spike src/web/payload_tests.blood` writes seeded pages to
   `target/preview/` and prints fragment sizes (see `.plans/notes/phase-9-foundations.md`).
+
+## Motion (Phase 10)
+
+- `static/flow.js` (`window.erganeFlow`: `mount`, `set`, `text`, `rollFrom`; loaded before
+  `app.js`, precached): digit roll + label crossfade, WAAPI on transform/opacity, width animated
+  only when the length changes; reduced motion or a hidden tab = plain swap. Its pure diff
+  (`plan`, `direction`, `textLike`) runs in `tests/js/flow.test.js`.
+- Clocks use the Alpine directive `x-flow="prop"` (or `x-flow.text` for labels), never `x-text`.
+  Server-rendered text inside stays as the no-JS fallback; the `.sr` copy is what screen readers get.
+- `@layer motion` holds every keyframe and the reduced-motion block; tune `--d-*`/`--ease-*`
+  tokens, not code. Hooks: `data-stagger`, `data-i`, `data-vt`, `data-flow-from`, `data-done`
+  (see the design doc's motion catalog). View Transitions: MPA via `@view-transition`, htmx via
+  `transition:true` on swaps of visible content; names `.vt-dock`, `.vt-hero`, `.vt-title` must
+  stay unique per page.
 
 ## Upgrading Blood
 

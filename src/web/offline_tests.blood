@@ -125,6 +125,7 @@ test "the offline page is public, cacheable and holds no user data" {
         assert r.header("Cache-Control") == .Some("no-cache")
         let page = body_text(r)
         assert page.contains("x-data=\"offline\"") && page.contains("/static/offline.js") && page.contains("/static/offline-core.js")
+        assert page.contains("/static/flow.js") && page.contains("x-flow=\"clock\"") && page.contains("x-flow.text=\"runningCaption\"")
         assert !page.contains("hx-headers") && !page.contains("_csrf")
         // Signed in, it's the same bytes: nothing personal is ever cached.
         let s = sign_in("sub-a", "a@x.com")?

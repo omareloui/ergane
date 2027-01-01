@@ -15,7 +15,7 @@ pub fn range_filter(action: str, r: ergane.domain.Range) -> html.Html {
     let to = match r.last { .Some(d) => ergane.domain.format_date(d), .None => "" }
     html"""
         <form method="get" action="$action" class="g-2 md:g-3 gap-2 ai-e" data-range-filter
-          hx-get="$action" hx-trigger="change" hx-target="#report" hx-select="#report" hx-swap="outerHTML" hx-push-url="true">
+          hx-get="$action" hx-trigger="change" hx-target="#report" hx-select="#report" hx-swap="outerHTML transition:true" hx-push-url="true">
         <label class="field span-all"><span>Range</span><select name="range">${Options { items: opts }}</select></label>
         <label class="field"><span>From</span><input type="date" name="from" value="$from"></label>
         <label class="field"><span>To</span><input type="date" name="to" value="$to"></label>
@@ -149,7 +149,7 @@ priv fn currency_cards(d: ergane.domain.Dashboard) -> html.Html {
             </div>
             """)
     }
-    html"<div class=\"grid md:g-3 gap-3\">$cards</div>"
+    html"<div class=\"grid md:g-3 gap-3\" data-stagger>$cards</div>"
 }
 
 priv fn group_list(title: str, groups: Vec<ergane.domain.GroupStat>, colored: bool) -> html.Html {
@@ -199,7 +199,7 @@ priv fn project_rows(d: ergane.domain.Dashboard, r: ergane.domain.Range) -> html
     html"""
         <section class="span-all">
         <h2 class="mb-2">By project</h2>
-        <ul class="grid md:g-2 gap-3">$rows</ul>
+        <ul class="grid md:g-2 gap-3" data-stagger>$rows</ul>
         </section>
         """
 }

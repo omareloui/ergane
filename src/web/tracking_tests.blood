@@ -75,6 +75,9 @@ test "track a day: start, switch, stop, manual entry, totals" {
         assert r.header("HX-Trigger") == .Some("timer-changed")
         let bar = body_text(get_as("/timer/bar", s))
         assert bar.contains("Design") && bar.contains("x-data=\"timer\"") && bar.contains("/timer/stop")
+        // The clock rolls through flow.js (x-flow), the bar keeps its place across pages (vt-dock).
+        assert bar.contains("x-flow=\"label\"") && !bar.contains("x-text") && bar.contains("timer-bar vt-dock")
+        assert bar.contains("hx-swap=\"outerHTML transition:true\"")
         // Every other page carries the bar.
         assert body_text(get_as("/projects", s)).contains("id=\"timer-bar\"")
 
@@ -83,7 +86,7 @@ test "track a day: start, switch, stop, manual entry, totals" {
         let r2 = post_as("/tasks/$build/start", s, csrf, "back=/projects/$p")
         assert r2.status == 303 && location(r2) == "/projects/$p"
         let track = body_text(get_as("/track", s))
-        assert track.contains("class=\"led t-3xl\"")
+        assert track.contains("class=\"flow led t-3xl\"") && track.contains("hero live vt-hero")
         assert entry_ids(track).len() == 2
 
         // Stop after 30 min; stopping again is a no-op.
