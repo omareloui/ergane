@@ -435,7 +435,7 @@ pub fn entry_row(e: EntryItem, csrf: str, show_project: bool) -> html.Html {
         html"<button type=\"button\" class=\"btn ghost icon sm\" hx-post=\"/tasks/${e.task_id}/start\" hx-swap=\"none\" aria-label=\"Start ${e.task_title} again\">${icon("play")}</button>"
     }
     html"""
-        <li class="row gap-2 py-2" id="entry-${e.id}">
+        <li class="row gap-2 py-2" id="entry-${e.id}" data-enter data-leave>
         <div class="col md:row gap-1 grow min-0"><span class="trunc"><strong>${e.task_title}</strong>$project</span>
         ${entry_meta(e)}</div>
         <span class="tnum fw-6 nowrap">${e.duration}</span>
@@ -476,12 +476,14 @@ pub fn entry_days(groups: Vec<DayGroup>, more: Option<str>, csrf: str, show_proj
     html"$cards$more_btn"
 }
 
-/// One day's card (`#day-KEY`, its total `#day-total-KEY`).
+/// One day's card (`#day-KEY`, its total `#day-total-KEY`, which rolls when a write resends it).
+/// Cards and rows carry `data-enter data-leave`: they grow in / collapse out when a write adds or
+/// removes them out of band (app.js + flow.js).
 priv fn day_card(g: DayGroup, csrf: str, show_project: bool) -> html.Html {
     let rows: Vec<html.Html> = []
     for e in g.items { rows.push(entry_row(e, csrf, show_project)) }
     html"""
-        <details class="card py-1" open id="day-${g.key}" data-day="${g.key}">
+        <details class="card py-1" open id="day-${g.key}" data-day="${g.key}" data-enter data-leave>
         <summary class="row gap-2"><span class="grow fw-6 fg">${g.heading}</span>${day_total(g, false)}${icon("chevron-down")}</summary>
         <ul class="divide b-t" hx-target="#toast" hx-swap="innerHTML">$rows</ul>
         </details>
@@ -489,7 +491,7 @@ priv fn day_card(g: DayGroup, csrf: str, show_project: bool) -> html.Html {
 }
 
 priv fn day_total(g: DayGroup, oob: bool) -> html.Html {
-    html"<span class=\"tnum fw-6 fg\" ${id_attrs("day-total-${g.key}", oob)}>${g.total}</span>"
+    html"<span class=\"tnum fw-6 fg\" data-roll=\"day-${g.key}\" ${id_attrs("day-total-${g.key}", oob)}>${g.total}</span>"
 }
 
 // --- Out-of-band updates of /entries ------------------------------------------------------------
@@ -497,9 +499,10 @@ priv fn day_total(g: DayGroup, oob: bool) -> html.Html {
 // A write from `/entries` answers with just what changed (htmx `hx-swap-oob`), so the list never
 // re-renders (and never jumps). `at` is an htmx OOB swap spec, e.g. `beforebegin:#entry-ID`.
 
-/// Removes the element `selector` names (nothing when it isn't on the page).
+/// Removes the element `selector` names (nothing when it isn't on the page). `data-delete` tells
+/// app.js it's a delete: a `[data-leave]` target collapses before it goes.
 pub fn oob_delete(selector: str) -> html.Html {
-    html"<div hx-swap-oob=\"delete:$selector\"></div>"
+    html"<div hx-swap-oob=\"delete:$selector\" data-delete></div>"
 }
 
 /// An entry row (as `/entries` shows it) put at `at`.
@@ -523,7 +526,7 @@ pub fn oob_days_empty() -> html.Html {
 }
 
 priv fn days_empty() -> html.Html {
-    html"<p id=\"days-empty\" class=\"card fg-2\">No entries in this range.</p>"
+    html"<p id=\"days-empty\" class=\"card fg-2\" data-enter data-leave>No entries in this range.</p>"
 }
 
 /// What `/entries` shows.

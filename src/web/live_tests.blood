@@ -87,7 +87,7 @@ test "entries: timer writes answer only what changed, out of band" {
         assert spb.contains("aria-label=\"Start a timer\" id=\"starter\" hx-swap-oob=\"true\">") && spb.contains("What are you working on?")
         assert spb.contains("hx-swap-oob=\"beforebegin:#entry-$earlier\"") && spb.contains("<strong>Build</strong>")
         // 1h manual + 15m worked (10 + 5, the pause doesn't count).
-        assert spb.contains("class=\"tnum fw-6 fg\" id=\"day-total-2026-03-30\" hx-swap-oob=\"true\">1h 15m</span>")
+        assert spb.contains("class=\"tnum fw-6 fg\" data-roll=\"day-2026-03-30\" id=\"day-total-2026-03-30\" hx-swap-oob=\"true\">1h 15m</span>")
         assert no_region(spb) && !spb.contains("<details")
         // Nothing to pause: a 204, no fragments.
         assert post_from("/timer/pause", s, csrf, "", PAGE_URL).status == 204
@@ -162,13 +162,17 @@ test "entries: delete and undo move one row and its day, out of band" {
         let db = body_text(d)
         assert d.status == 200 && d.header("HX-Trigger") == .Some("timer-saved")
         assert db.contains("/entries/$newest/restore") && db.contains("hx-swap-oob=\"delete:#entry-$newest\"")
-        assert db.contains("class=\"tnum fw-6 fg\" id=\"day-total-2026-03-30\" hx-swap-oob=\"true\">30m</span>")
+        // The delete is marked (app.js collapses a [data-leave] target before it goes).
+        assert db.contains("hx-swap-oob=\"delete:#entry-$newest\" data-delete></div>")
+        assert db.contains("class=\"tnum fw-6 fg\" data-roll=\"day-2026-03-30\" id=\"day-total-2026-03-30\" hx-swap-oob=\"true\">30m</span>")
         assert db.contains("hx-swap-oob=\"innerHTML:#dock\"") && no_region(db) && !db.contains("id=\"entry-")
         // Undo: back before the older row of its day.
         let r = post_from("/entries/$newest/restore", s, csrf, "", PAGE_URL)
         let rb = body_text(r)
         assert r.status == 200 && r.header("HX-Trigger") == .Some("timer-saved")
         assert rb.contains("hx-swap-oob=\"beforebegin:#entry-$early\"") && rb.contains("id=\"entry-$newest\"")
+        // Rows grow in and collapse out (flow.js via app.js).
+        assert rb.contains("id=\"entry-$newest\" data-enter data-leave>")
         assert rb.contains(">1h 30m</span>") && no_region(rb) && !rb.contains("<details")
 
         // A day's only row: the whole day card goes, and comes back before the older day.
@@ -176,12 +180,14 @@ test "entries: delete and undo move one row and its day, out of band" {
         assert gone.contains("delete:#day-2026-03-27") && !gone.contains("days-empty") && no_region(gone)
         let back = body_text(post_from("/entries/$friday/restore", s, csrf, "", PAGE_URL))
         assert back.contains("hx-swap-oob=\"beforebegin:#day-2026-03-20\"") && back.contains("id=\"day-2026-03-27\"")
+        assert back.contains("id=\"day-2026-03-27\" data-day=\"2026-03-27\" data-enter data-leave>")
         assert !back.contains("days-empty") && !back.contains("delete:") && no_region(back)
 
         // The range's last entry: the empty note comes in; restoring takes it out again.
         let week = "$PAGE_URL?range=custom&from=2026-03-27&to=2026-03-27"
         let last = body_text(delete_from("/entries/$friday", s, csrf, week))
         assert last.contains("delete:#day-2026-03-27") && last.contains("beforeend:#days") && last.contains("No entries in this range.")
+        assert last.contains("hx-swap-oob=\"delete:#day-2026-03-27\" data-delete>") && last.contains("id=\"days-empty\" class=\"card fg-2\" data-enter data-leave>")
         let again = body_text(post_from("/entries/$friday/restore", s, csrf, "", week))
         assert again.contains("hx-swap-oob=\"beforeend:#days\"") && again.contains("delete:#days-empty")
 

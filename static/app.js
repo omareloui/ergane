@@ -629,13 +629,29 @@ document.addEventListener("htmx:beforeSwap", (ev) => {
 });
 
 // Out-of-band inserts are upserts: an element already on the page with the id of one being
-// inserted (a row or day card the server sent again) goes first, so it never doubles.
+// inserted (a row or day card the server sent again) goes first, so it never doubles, and the
+// new one takes its place without animating. A new [data-enter] element grows in (flow.js);
+// a replaced [data-roll] number rolls from its old value (data-flow-from, see motion()). A
+// `delete:` (the server's wrapper carries data-delete) of a [data-leave] element collapses it
+// first. Reduced motion or a hidden tab: plain swaps.
 document.addEventListener("htmx:oobBeforeSwap", (ev) => {
   const d = ev.detail;
-  if (!d || !d.fragment || !d.fragment.children || !d.target) return;
+  const F = window.erganeFlow;
+  if (!d || !d.fragment || !d.target) return;
+  if (d.fragment.hasAttribute && d.fragment.hasAttribute("data-delete")) {
+    if (F && d.target.hasAttribute("data-leave") && F.collapse(d.target)) d.shouldSwap = false;
+    return;
+  }
+  if (!d.fragment.children) return;
   for (const el of [...d.fragment.children]) {
     const old = el.id ? document.getElementById(el.id) : null;
+    const how = F ? F.arrival(!!old, !!(old && old._leaving), el.hasAttribute("data-enter")) : "plain";
+    if (how === "replace" && el.hasAttribute("data-roll")) {
+      const from = F.current(old);
+      if (from !== (el.textContent || "").trim()) el.dataset.flowFrom = from;
+    }
     if (old && old !== d.target && !old.contains(d.target)) old.remove();
+    if (how === "enter") queueMicrotask(() => F.grow(el));
   }
 });
 
@@ -646,7 +662,8 @@ document.addEventListener("htmx:beforeSwap", (ev) => {
   const t = ev.detail.target;
   if (!t || t.id !== "report") return;
   rollFrom.clear();
-  for (const el of t.querySelectorAll("[data-roll]")) rollFrom.set(el.dataset.roll, (el.textContent || "").trim());
+  const F = window.erganeFlow;
+  for (const el of t.querySelectorAll("[data-roll]")) rollFrom.set(el.dataset.roll, F ? F.current(el) : (el.textContent || "").trim());
 });
 document.addEventListener("htmx:afterSettle", () => {
   if (!rollFrom.size || !window.erganeFlow) return;

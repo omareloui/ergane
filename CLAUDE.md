@@ -248,6 +248,14 @@ Tests are `*_tests.blood` beside the code.
   (see the design doc's motion catalog). View Transitions: MPA via `@view-transition`, htmx via
   `transition:true` on swaps of visible content; names `.vt-dock`, `.vt-hero`, `.vt-title` must
   stay unique per page.
+- Out-of-band rows and cards: `[data-enter]` on an element an OOB insert adds (no element with its
+  id on the page) grows in (`erganeFlow.grow`: height/padding/border from 0, fade, 8px rise; in a
+  flex/grid parent a margin eats the gap); `[data-leave]` on an element an OOB `delete:` removes
+  collapses first (`erganeFlow.collapse`, then removed; inert meanwhile). The `delete:` wrapper
+  must carry `data-delete` (`oob_delete` does): htmx hides the swap style from
+  `htmx:oobBeforeSwap`. A re-sent id is an upsert (no animation) unless the old one is leaving
+  (undo mid-collapse). A replaced `[data-roll]` element rolls from its old value (`data-flow-from`).
+  WAAPI with `--d-3`/`--ease-out`, no CSS; pure parts `arrival`, `sizeFrames` in `flow.test.js`.
 
 ## Timer dock (Phase 11)
 
@@ -359,7 +367,9 @@ Tests are `*_tests.blood` beside the code.
   Start/stop/sessions: `#starter` + the dock + `entry_oob` for the entry that stopped (delete
   `#entry-ID`, re-insert next to its neighbour row, or a new `#day-KEY` card before the next
   older day / at the end of `#days`; `#day-total-KEY`; an emptied day card goes, an empty range
-  gets `#days-empty`). `GET /timer/bar` from `/entries` adds the starter + the last ended entry
+  gets `#days-empty`).
+  Rows, day cards and `#days-empty` carry `data-enter data-leave` (they grow in / collapse out);
+  `#day-total-KEY` carries `data-roll` (rolls to the new total). `GET /timer/bar` from `/entries` adds the starter + the last ended entry
   (scheduler phase ends). Other pages keep `timer-changed`. Edit/new entry still post as plain
   forms (full page).
 - Overflow menus: a `popovertarget` button + `<div popover class="csel-pop" data-menu>` of

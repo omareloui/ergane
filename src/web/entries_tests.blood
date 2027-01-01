@@ -49,9 +49,9 @@ test "entries: grouped by day with totals, filters by project and client" {
         let all = body_text(get_as("/entries", s))
         assert all.contains("<h1 class=\"vt-title\">Entries</h1>")
         assert all.contains("value=\"all\" checked")
-        assert all.contains("Today · Mon 30 Mar</span><span class=\"tnum fw-6 fg\" id=\"day-total-2026-03-30\">2h 00m</span>")
-        assert all.contains("Yesterday · Sun 29 Mar</span><span class=\"tnum fw-6 fg\" id=\"day-total-2026-03-29\">1h 00m</span>")
-        assert all.contains("Fri 20 Mar</span><span class=\"tnum fw-6 fg\" id=\"day-total-2026-03-20\">45m</span>")
+        assert all.contains("Today · Mon 30 Mar</span><span class=\"tnum fw-6 fg\" data-roll=\"day-2026-03-30\" id=\"day-total-2026-03-30\">2h 00m</span>")
+        assert all.contains("Yesterday · Sun 29 Mar</span><span class=\"tnum fw-6 fg\" data-roll=\"day-2026-03-29\" id=\"day-total-2026-03-29\">1h 00m</span>")
+        assert all.contains("Fri 20 Mar</span><span class=\"tnum fw-6 fg\" data-roll=\"day-2026-03-20\" id=\"day-total-2026-03-20\">45m</span>")
         assert all.contains("data-day=\"2026-03-30\"") && rows_in(all) == 4
         // Row: task, project link, category chip, times, money, play, the overflow menu.
         assert all.contains("<strong>Listing</strong> <a class=\"accent t-sm\" href=\"/projects/$shop\">Shop</a>")

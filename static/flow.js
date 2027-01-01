@@ -3,6 +3,7 @@
 //   erganeFlow.mount(el)           el.flow, initial text from data-flow (else its text)
 //   erganeFlow.set(el, "12:04:10") each changed digit rolls to the new value, width morphs
 //   erganeFlow.text(el, "Break")   crossfade + rise (labels)
+//   erganeFlow.grow(el)            a new row/card grows in (height, fade, rise); collapse(el) the reverse, then removes it
 //
 // Markup after mount: `<span class="sr">value</span><span aria-hidden="true">chars</span>`; screen
 // readers get the value once from the .sr span, never the rolling columns. A digit is
@@ -10,7 +11,7 @@
 // (0–9); the second run of digits lets a roll wrap (9 → 0 going up) without jumping back.
 // Animations are WAAPI on transform/opacity (compositor); width is only measured and animated
 // when the length changes. Reduced motion or a hidden tab: plain swaps.
-// The pure part (`plan`, `direction`, `textLike`) is what tests/js/flow.test.js runs in node.
+// The pure part (`plan`, `direction`, `textLike`, `arrival`, `sizeFrames`) is what tests/js/flow.test.js runs in node.
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) module.exports = api;
@@ -56,6 +57,33 @@
     const shape = (s) => String(s || "").replace(/\d+/g, "#");
     const words = /[A-Za-z]{2,}/;
     return shape(a) !== shape(b) && (words.test(a || "") || words.test(b || ""));
+  }
+
+  /**
+   * What an out-of-band insert of an element does (app.js): "replace" when one with its id is on
+   * the page (an upsert: no animation), "enter" when it's new (or the one there is leaving) and
+   * marked [data-enter], else "plain".
+   */
+  function arrival(had, leaving, marked) {
+    if (had && !leaving) return "replace";
+    return marked ? "enter" : "plain";
+  }
+
+  /**
+   * Keyframes that grow a box from nothing (`grow`) or collapse it to nothing. `b` = its measured
+   * size in px: h (height, per its box-sizing), pt/pb (padding), bt/bb (border), and, in a flex or
+   * grid parent, `gap` with `side` ("Bottom" when a sibling follows, "Top" when one only
+   * precedes) and `m` (that margin): the margin eats the gap so neighbours glide, never snap.
+   */
+  function sizeFrames(b, grow) {
+    const px = (v) => `${Math.round((Number(v) || 0) * 100) / 100}px`;
+    const full = { height: px(b.h), paddingTop: px(b.pt), paddingBottom: px(b.pb), borderTopWidth: px(b.bt), borderBottomWidth: px(b.bb), opacity: 1, transform: "none", overflow: "clip" };
+    const none = { height: "0px", paddingTop: "0px", paddingBottom: "0px", borderTopWidth: "0px", borderBottomWidth: "0px", opacity: 0, transform: grow ? "translateY(8px)" : "none", overflow: "clip" };
+    if (b.gap && (b.side === "Bottom" || b.side === "Top")) {
+      full["margin" + b.side] = px(b.m);
+      none["margin" + b.side] = px((Number(b.m) || 0) - b.gap);
+    }
+    return grow ? [none, full] : [full, none];
   }
 
   // --- DOM ------------------------------------------------------------------------------------
@@ -273,5 +301,52 @@
     set(el, target);
   }
 
-  return { plan, direction, textLike, mount, set, text, rollFrom };
+  /** The value a number shows: its flow value once mounted (columns hold every digit), else its text. */
+  function current(el) {
+    return el._flow ? el._flow.value : (el.textContent || "").trim();
+  }
+
+  // --- Enter / leave (out-of-band rows and cards, app.js) -------------------------------------
+
+  function measure(el) {
+    const cs = getComputedStyle(el);
+    const n = (v) => parseFloat(v) || 0;
+    const b = { h: n(cs.height), pt: n(cs.paddingTop), pb: n(cs.paddingBottom), bt: n(cs.borderTopWidth), bb: n(cs.borderBottomWidth), gap: 0, side: "", m: 0 };
+    const p = el.parentElement;
+    const ps = p ? getComputedStyle(p) : null;
+    if (ps && /flex|grid/.test(ps.display)) {
+      b.gap = n(ps.rowGap);
+      b.side = el.nextElementSibling ? "Bottom" : el.previousElementSibling ? "Top" : "";
+      if (b.side) b.m = n(cs["margin" + b.side]);
+    }
+    return b;
+  }
+
+  /** `el` (just inserted) grows from nothing: height, fade, 8px rise. */
+  function grow(el) {
+    if (!el || !el.isConnected || still() || !el.animate) return;
+    const b = measure(el);
+    if (!b.h) return; // hidden (a collapsed day): nothing to see
+    const t = timing();
+    el._size = el.animate(sizeFrames(b, true), { duration: t.fade, easing: t.out });
+  }
+
+  /**
+   * `el` collapses (fade, height to 0), then leaves the page. False (nothing done) under reduced
+   * motion or in a hidden tab: the caller removes it at once.
+   */
+  function collapse(el) {
+    if (!el || !el.isConnected || still() || !el.animate) return false;
+    if (el._leaving) return true;
+    const b = measure(el);
+    if (el._size) el._size.cancel();
+    el._leaving = true;
+    el.inert = true;
+    const t = timing();
+    const a = el.animate(sizeFrames(b, false), { duration: t.fade, easing: t.out, fill: "forwards" });
+    a.onfinish = a.oncancel = () => el.remove();
+    return true;
+  }
+
+  return { plan, direction, textLike, arrival, sizeFrames, mount, set, text, rollFrom, current, grow, collapse };
 });

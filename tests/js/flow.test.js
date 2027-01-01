@@ -71,3 +71,42 @@ test("words crossfade instead of rolling", () => {
   assert.equal(F.textLike("1h 5m", "1h 6m"), false);
   assert.equal(F.textLike("59:59", "1:00:00"), false);
 });
+
+test("arrival: an id already on the page is an upsert (no animation) unless it is leaving", () => {
+  assert.equal(F.arrival(true, false, true), "replace");
+  assert.equal(F.arrival(true, false, false), "replace");
+  assert.equal(F.arrival(false, false, true), "enter");
+  assert.equal(F.arrival(true, true, true), "enter"); // undo while the row still collapses
+  assert.equal(F.arrival(false, false, false), "plain");
+  assert.equal(F.arrival(true, true, false), "plain");
+});
+
+test("sizeFrames: grow goes from nothing to the measured box, collapse the reverse", () => {
+  const b = { h: 48.5, pt: 8, pb: 8, bt: 1, bb: 0, gap: 0, side: "", m: 0 };
+  const [from, to] = F.sizeFrames(b, true);
+  assert.deepEqual(from, {
+    height: "0px", paddingTop: "0px", paddingBottom: "0px", borderTopWidth: "0px", borderBottomWidth: "0px",
+    opacity: 0, transform: "translateY(8px)", overflow: "clip",
+  });
+  assert.deepEqual(to, {
+    height: "48.5px", paddingTop: "8px", paddingBottom: "8px", borderTopWidth: "1px", borderBottomWidth: "0px",
+    opacity: 1, transform: "none", overflow: "clip",
+  });
+  const [a, z] = F.sizeFrames(b, false);
+  assert.deepEqual(a, to);
+  assert.equal(z.height, "0px");
+  assert.equal(z.opacity, 0);
+  assert.equal(z.transform, "none"); // collapses in place, no rise
+  assert.ok(!("marginBottom" in a) && !("marginTop" in a));
+});
+
+test("sizeFrames: in a gapped list the margin eats the gap, so neighbours glide", () => {
+  const next = F.sizeFrames({ h: 100, pt: 4, pb: 4, bt: 1, bb: 1, gap: 12, side: "Bottom", m: 0 }, true);
+  assert.equal(next[0].marginBottom, "-12px");
+  assert.equal(next[1].marginBottom, "0px");
+  const last = F.sizeFrames({ h: 100, pt: 4, pb: 4, bt: 1, bb: 1, gap: 12, side: "Top", m: 2 }, false);
+  assert.equal(last[0].marginTop, "2px");
+  assert.equal(last[1].marginTop, "-10px");
+  const alone = F.sizeFrames({ h: 100, pt: 0, pb: 0, bt: 0, bb: 0, gap: 12, side: "", m: 0 }, true);
+  assert.ok(!("marginTop" in alone[0]) && !("marginBottom" in alone[0]));
+});
