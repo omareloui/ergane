@@ -1,0 +1,203 @@
+namespace ergane.store.tenant
+
+// The day plan store: adding (once per day), moving, renumbering, check-off, remove/restore,
+// carry-over, cascade.
+
+priv const D1: str = "2026-03-30"
+priv const D2: str = "2026-03-31"
+
+priv fn plan_project() -> ProjectFields {
+    ProjectFields {
+        client_id: .None, category_id: .None, name: "Website", notes: .None, billing: "hourly",
+        currency: "USD", hourly_rate: .Some(2500), fixed_price: .None, rounding_min: 0,
+    }
+}
+
+/// p1: a, b, c, d (open); p2 (archived later): z.
+priv fn plan_seed() needs { sql.Db } fails { sql.Error } {
+    let _ = ergane.store.migrate_tenant()?
+    create_project("p1", plan_project(), 0)?
+    for t in ["a", "b", "c", "d"] { create_task(t, "p1", "Task $t", .None, 0)? }
+    create_project("p2", plan_project(), 0)?
+    create_task("z", "p2", "Task z", .None, 0)?
+}
+
+priv fn order(day: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [r.task_id.clone() for r in list_day(day)?]
+}
+
+priv fn status_of(task: str) -> str needs { sql.Db } fails { sql.Error, std.NotFound } {
+    (get_task(task)? ?? fail std.NotFound {}).status.clone()
+}
+
+test "adding plans a task once per day; adding again moves it to the end" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        plan_seed()?
+        assert add_plan_item("i1", D1, "a", .None, 1)? == .Added
+        assert add_plan_item("i2", D1, "b", .Some(45), 1)? == .Added
+        assert add_plan_item("i3", D1, "c", .None, 1)? == .Added
+        assert order(D1)? == ["a", "b", "c"]
+        assert add_plan_item("i4", D1, "a", .Some(20), 2)? == .Moved
+        assert order(D1)? == ["b", "c", "a"]
+        assert count_day_items(D1)? == 3
+        let a = plan_item_for(D1, "a")? ?? fail std.NotFound {}
+        assert a.id == "i1" && a.estimate_min == .Some(20)
+        // The same task on another day is a separate item.
+        assert add_plan_item("i5", D2, "a", .None, 2)? == .Added
+        // Unknown, done, archived tasks and archived projects are refused.
+        assert add_plan_item("i6", D1, "nope", .None, 3)? == .Missing
+        assert set_task_status("d", "done", 3)?
+        assert add_plan_item("i6", D1, "d", .None, 3)? == .Closed
+        assert set_task_status("d", "archived", 3)?
+        assert add_plan_item("i6", D1, "d", .None, 3)? == .Closed
+        assert set_project_archived("p2", .Some(3))?
+        assert add_plan_item("i6", D1, "z", .None, 3)? == .Closed
+        assert count_day_items(D1)? == 3
+    }
+}
+
+test "a day holds at most 100 items" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        plan_seed()?
+        for i in 0..100 {
+            create_task("t$i", "p1", "T $i", .None, 0)?
+            assert add_plan_item("x$i", D1, "t$i", .None, 1)? == .Added
+        }
+        assert add_plan_item("x100", D1, "a", .None, 1)? == .Full
+        // Re-adding one already there only moves it.
+        assert add_plan_item("x101", D1, "t0", .None, 2)? == .Moved
+        assert add_new_task("x102", D1, "t-new", "p1", "New", .None, 2)? == .Full
+        assert get_task("t-new")?.is_none()
+        assert count_day_items(D1)? == 100
+    }
+}
+
+test "moves keep sparse positions and renumber when a gap runs out" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        plan_seed()?
+        for t in ["a", "b", "c", "d"] { assert add_plan_item("i$t", D1, t, .None, 1)? == .Added }
+        assert move_plan_item("ic", .Up, 2)?
+        assert order(D1)? == ["a", "c", "b", "d"]
+        assert move_plan_item("ia", .Bottom, 2)?
+        assert order(D1)? == ["c", "b", "d", "a"]
+        assert move_plan_item("ia", .Top, 2)?
+        assert move_plan_item("ia", .Down, 2)?
+        assert order(D1)? == ["c", "a", "b", "d"]
+        assert move_plan_item("id", .After("ic"), 2)?
+        assert order(D1)? == ["c", "d", "a", "b"]
+        // An `after` target on another day, or an unknown item: refused.
+        assert add_plan_item("o1", D2, "a", .None, 1)? == .Added
+        assert !move_plan_item("ia", .After("o1"), 2)?
+        assert !move_plan_item("nope", .Up, 2)?
+        // Squeeze positions so no gap is left, then move between neighbours: renumbered.
+        let _ = sql"UPDATE plan_items SET position = 1 WHERE id = ${"ic"}".exec()?
+        let _ = sql"UPDATE plan_items SET position = 2 WHERE id = ${"id"}".exec()?
+        let _ = sql"UPDATE plan_items SET position = 3 WHERE id = ${"ia"}".exec()?
+        let _ = sql"UPDATE plan_items SET position = 4 WHERE id = ${"ib"}".exec()?
+        assert move_plan_item("ib", .After("ic"), 3)?
+        assert order(D1)? == ["c", "b", "d", "a"]
+        let positions: Vec<i64> = [r.position for r in list_day(D1)?]
+        assert positions == [1024, 2048, 3072, 4096]
+        // renumber_day keeps the order.
+        let _ = sql"UPDATE plan_items SET position = position * 3 + 7 WHERE day = ${D1}".exec()?
+        assert renumber_day(D1, 4)? == 4
+        assert order(D1)? == ["c", "b", "d", "a"]
+        assert [r.position for r in list_day(D1)?] == [1024, 2048, 3072, 4096]
+    }
+}
+
+test "check marks the task done; uncheck reopens it unless archived" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        plan_seed()?
+        assert add_plan_item("ia", D1, "a", .None, 1)? == .Added
+        assert check_plan_item("ia", true, 5)?
+        assert (get_plan_item("ia")? ?? fail std.NotFound {}).done_at == .Some(5)
+        assert status_of("a")? == "done"
+        assert check_plan_item("ia", false, 6)?
+        assert (get_plan_item("ia")? ?? fail std.NotFound {}).done_at.is_none()
+        assert status_of("a")? == "open"
+        assert check_plan_item("ia", true, 7)?
+        assert set_task_status("a", "archived", 8)?
+        assert check_plan_item("ia", false, 9)?
+        assert status_of("a")? == "archived"
+        assert !check_plan_item("nope", true, 9)?
+        // Estimate override set and cleared.
+        assert set_plan_estimate("ia", .Some(25), 10)?
+        assert (get_plan_item("ia")? ?? fail std.NotFound {}).estimate() == .Some(25)
+        assert set_task_estimate("a", .Some(60), 10)?
+        assert set_plan_estimate("ia", .None, 11)?
+        assert (get_plan_item("ia")? ?? fail std.NotFound {}).estimate() == .Some(60)
+    }
+}
+
+test "removed items are tombstones until restored" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        plan_seed()?
+        assert add_plan_item("ia", D1, "a", .None, 1)? == .Added
+        assert add_plan_item("ib", D1, "b", .None, 1)? == .Added
+        assert remove_plan_item("ia", 2)?
+        assert !remove_plan_item("ia", 3)?
+        assert order(D1)? == ["b"] && get_plan_item("ia")?.is_none() && count_day_items(D1)? == 1
+        assert !set_plan_estimate("ia", .Some(5), 3)? && !check_plan_item("ia", true, 3)? && !move_plan_item("ia", .Up, 3)?
+        assert restore_plan_item("ia", 4)?
+        assert order(D1)? == ["a", "b"]
+        // Planned again after removing: the restore leaves the tombstone.
+        assert remove_plan_item("ia", 5)?
+        assert add_plan_item("ia2", D1, "a", .None, 6)? == .Added
+        assert restore_plan_item("ia", 7)?
+        assert count_day_items(D1)? == 2 && get_plan_item("ia")?.is_none()
+        assert !restore_plan_item("nope", 7)?
+    }
+}
+
+test "carry-over skips planned, done and archived tasks and never repeats" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        plan_seed()?
+        for t in ["a", "b", "c", "d", "z"] { assert add_plan_item("y$t", D1, t, .Some(15), 1)? == .Added }
+        // a checked off, b already planned tomorrow, c archived, z's project archived.
+        assert check_plan_item("ya", true, 2)?
+        assert add_plan_item("tb", D2, "b", .None, 2)? == .Added
+        assert set_task_status("c", "archived", 2)?
+        assert set_project_archived("p2", .Some(2))?
+        assert [r.task_id.clone() for r in carry_candidates(D1, D2)?] == ["d"]
+        assert carry_plan(D1, D2, 3)? == 1
+        assert order(D2)? == ["b", "d"]
+        assert (plan_item_for(D2, "d")? ?? fail std.NotFound {}).estimate_min == .Some(15)
+        assert carry_candidates(D1, D2)?.is_empty()
+        assert carry_plan(D1, D2, 4)? == 0
+        // Removing the carried item and carrying again doesn't duplicate its id.
+        let carried = (plan_item_for(D2, "d")? ?? fail std.NotFound {}).id.clone()
+        assert remove_plan_item(carried, 5)?
+        assert carry_plan(D1, D2, 6)? == 0
+        assert order(D2)? == ["b"]
+    }
+}
+
+test "deleting a task removes its plan items; quick-create plans a new task" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        plan_seed()?
+        assert add_plan_item("ia", D1, "a", .None, 1)? == .Added
+        assert add_plan_item("ja", D2, "a", .None, 1)? == .Added
+        assert delete_task("a", 2)? == .Deleted
+        assert sql"SELECT COUNT(*) FROM plan_items".scalar<i64>()? == 0
+        assert add_new_task("in", D1, "n", "p1", "Fresh", .Some(40), 3)? == .Added
+        let n = get_task("n")? ?? fail std.NotFound {}
+        assert n.title == "Fresh" && n.estimate_min == .Some(40) && n.status == "open"
+        assert (plan_item_for(D1, "n")? ?? fail std.NotFound {}).estimate() == .Some(40)
+        assert add_new_task("io", D1, "o", "nope", "X", .None, 3)? == .Missing
+        assert set_project_archived("p2", .Some(3))?
+        assert add_new_task("ip", D1, "q", "p2", "X", .None, 3)? == .Closed
+        assert get_task("q")?.is_none()
+    }
+}
+
+test "done tasks with estimates for accuracy" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        plan_seed()?
+        assert set_task_estimate("a", .Some(30), 1)? && set_task_estimate("b", .Some(60), 1)?
+        assert set_task_status("a", "done", 2)?
+        let d = done_estimated_tasks()?
+        assert d.len() == 1
+        assert d.get_cloned(0) == .Some(DoneEstimate { id: "a", estimate_min: 30 })
+    }
+}

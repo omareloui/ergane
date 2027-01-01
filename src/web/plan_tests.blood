@@ -1,0 +1,329 @@
+namespace ergane.web
+
+// Route-level tests for the day plan (Phase 12), task estimates and the working day setting.
+// Helpers live in app_tests, domain_tests, tracking_tests and limits_tests.
+
+priv const PLAN_DAY0: str = "2026-03-30"
+
+/// Plan item ids on a page, in order.
+priv fn plan_ids(page: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let marker = "id=\"plan-"
+    let from: u64 = 0
+    loop {
+        let .Some(at) = (try page.find_from(marker, from)).ok() else { break }
+        let start = at + marker.len()
+        if start + 32 > page.len() { break }
+        let id = page[start..start + 32].clone()
+        if ergane.store.valid_id(id) { out.push(id) }
+        from = start
+    }
+    out
+}
+
+priv fn plan_page_of(s: str, day: str) -> str needs { http.App } {
+    body_text(get_as("/plan/$day", s))
+}
+
+/// Where `needle` first appears on `page` (past the end when missing).
+priv fn at_of(page: str, needle: str) -> u64 {
+    (try page.find(needle)).ok() ?? page.len()
+}
+
+/// A hex task id for seeded task `i`.
+priv fn seed_task_id(i: i64) -> str {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaa${1000 + i}"
+}
+
+/// Fills `day` of `s`'s plan with `n` items on fresh tasks of `project`.
+priv fn seed_plan(s: str, project: str, day: str, n: i64) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.NotFound, ergane.store.BadTenantId } {
+    let path = ergane.store.tenant_path(TENANTS, user_of(s)?)?
+    provide { sql.sqlite.Open(path, trusted: true, busy_ms: 100) } {
+        for i in 0..n {
+            let task = seed_task_id(i)
+            ergane.store.tenant.create_task(task, project, "Seed $i", .None, 0)?
+            let _ = ergane.store.tenant.add_plan_item("bbbbbbbbbbbbbbbbbbbbbbbbbbbb${1000 + i}", day, task, .None, 0)?
+        }
+    }
+}
+
+test "plan a day: add, quick-create, running task active, the rest packed after now" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (p, design, build) = website(s, csrf)?
+
+        let home = get_as("/plan", s)
+        assert home.status == 303 && location(home) == "/plan/$PLAN_DAY0"
+        let empty = plan_page_of(s, PLAN_DAY0)
+        assert empty.contains("Nothing planned") && empty.contains("hx-trigger=\"plan-changed from:body\"")
+        // /track links to the plan.
+        assert body_text(get_as("/track", s)).contains("href=\"/plan/$PLAN_DAY0\"")
+
+        // htmx add: an empty answer that refreshes #plan. Plain add: back to the day.
+        let a = htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$design&estimate_min=60")
+        assert a.status == 200 && a.header("HX-Trigger") == .Some("plan-changed")
+        let b = post_as("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$build&estimate_min=45")
+        assert b.status == 303 && location(b) == "/plan/$PLAN_DAY0"
+        // Quick-create: a new task with its estimate, planned at once.
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "title=Test&project_id=$p&estimate_min=30").status == 200
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "title=Deploy&project_id=$p&estimate_min=1h30m").status == 200
+        assert body_text(get_as("/projects/$p", s)).contains("Deploy")
+
+        // Start the second one at 09:00; look at 09:30.
+        assert htmx_post("/tasks/$build/start", s, csrf, "").status == 200
+        advance_min(30)
+        let page = plan_page_of(s, PLAN_DAY0)
+        let ids = plan_ids(page)
+        assert ids.len() == 4
+        // Build runs from its real start for its 45 min; Design (not started) and the rest pack
+        // from now: 09:30–10:30, 10:30–11:00, 11:00–12:30.
+        assert page.contains("09:00–09:45") && page.contains("chip on\">now")
+        assert page.contains("09:30–10:30") && page.contains("10:30–11:00") && page.contains("11:00–12:30")
+        assert page.contains("Planned <strong>3h 45m</strong>") && page.contains("Left <strong>3h 00m</strong>")
+        assert page.contains("Day ends in <strong>12h 30m</strong>")
+        assert page.contains("Tracked <strong>30m</strong>")
+        // Tasks already planned aren't offered again.
+        assert !page.contains("<option value=\"$design\"")
+
+        // The dock's estimate bar: 45 min, nothing before this entry.
+        let dock = body_text(get_as("/timer/bar", s))
+        assert dock.contains("data-est=\"2700000\"") && dock.contains("data-spent=\"0\"")
+
+        // Checking off the running task leaves it running and offers Stop.
+        let build_item = ids.get_cloned(1) ?? fail std.NotFound {}
+        let c = htmx_post("/plan/items/$build_item/check", s, csrf, "done=1")
+        assert c.status == 200 && c.header("HX-Trigger") == .Some("plan-changed")
+        assert body_text(c).contains("still running") && body_text(c).contains("/timer/stop")
+        assert body_text(get_as("/timer/bar", s)).contains("x-data=\"timer\"")
+        assert body_text(get_as("/projects/$p", s)).contains("Done (1)")
+        assert htmx_post("/plan/items/$build_item/check", s, csrf, "done=maybe").status == 422
+        assert htmx_post("/plan/items/$build_item/check", s, csrf, "done=0").status == 200
+        assert !body_text(get_as("/projects/$p", s)).contains("Done (1)")
+
+        // Move the last item to the top; then down one.
+        let last = ids.get_cloned(3) ?? fail std.NotFound {}
+        assert htmx_post("/plan/items/$last/move", s, csrf, "to=top").status == 200
+        assert plan_ids(plan_page_of(s, PLAN_DAY0)).get_cloned(0) == .Some(last.clone())
+        let third = ids.get_cloned(2) ?? fail std.NotFound {}
+        assert post_as("/plan/items/$third/move", s, csrf, "after=$last").status == 303
+        assert plan_ids(plan_page_of(s, PLAN_DAY0)).get_cloned(1) == .Some(third.clone())
+        let first = ids.get_cloned(0) ?? fail std.NotFound {}
+        assert htmx_post("/plan/items/$last/move", s, csrf, "to=sideways").status == 422
+        assert htmx_post("/plan/items/$last/move", s, csrf, "after=0123456789abcdef0123456789abcdef").status == 422
+
+        // Per-day estimate: set, refused, cleared.
+        assert htmx_post("/plan/items/$first/estimate", s, csrf, "estimate_min=20").status == 200
+        assert plan_page_of(s, PLAN_DAY0).contains("value=\"20\"")
+        assert htmx_post("/plan/items/$first/estimate", s, csrf, "estimate_min=soon").status == 422
+        assert htmx_post("/plan/items/$first/estimate", s, csrf, "estimate_min=").status == 200
+
+        // Remove answers with an undo toast; undo brings it back.
+        let d = delete_as("/plan/items/$first", s, csrf)
+        assert d.status == 200 && d.header("HX-Trigger") == .Some("plan-changed")
+        assert body_text(d).contains("/plan/items/$first/restore")
+        assert plan_ids(plan_page_of(s, PLAN_DAY0)).len() == 3
+        assert delete_as("/plan/items/$first", s, csrf).status == 404
+        assert htmx_post("/plan/items/$first/restore", s, csrf, "").status == 200
+        assert plan_ids(plan_page_of(s, PLAN_DAY0)).len() == 4
+        let pd = post_as("/plan/items/$first/delete", s, csrf, "")
+        assert pd.status == 303 && location(pd) == "/plan/$PLAN_DAY0"
+    }
+}
+
+test "plan routes refuse bad days, ids, estimates and closed tasks" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (p, design, build) = website(s, csrf)?
+        for day in ["2026-13-01", "2026-02-30", "30-03-2026", "2030-01-01", "2020-01-01", "today", "..%2Fx"] {
+            assert get_as("/plan/$day", s).status == 404
+            assert htmx_post("/plan/$day/items", s, csrf, "task_id=$design").status == 404
+            assert htmx_post("/plan/$day/carry", s, csrf, "").status == 404
+            assert htmx_post("/plan/$day/carry/dismiss", s, csrf, "").status == 404
+        }
+        // Another year within 400 days is fine.
+        assert get_as("/plan/2027-01-15", s).status == 200
+        let unknown = "0123456789abcdef0123456789abcdef"
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$unknown").status == 404
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=../x").status == 404
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "title=X&project_id=$unknown").status == 404
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "title=&project_id=$p").status == 422
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$design&estimate_min=lots").status == 422
+        for route in ["move", "estimate", "check", "restore", "delete"] {
+            assert htmx_post("/plan/items/$unknown/$route", s, csrf, "to=up&done=1").status == 404
+            assert htmx_post("/plan/items/nope/$route", s, csrf, "to=up&done=1").status == 404
+        }
+        assert delete_as("/plan/items/$unknown", s, csrf).status == 404
+        // Done and archived tasks can't be newly planned.
+        assert htmx_post("/tasks/$design/status", s, csrf, "status=done").status == 200
+        let r = htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$design")
+        assert r.status == 422 && (r.header(ERROR_HEADER) ?? "").contains("done or archived")
+        assert htmx_post("/tasks/$build/status", s, csrf, "status=archived").status == 200
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$build").status == 422
+        // Writes need the session's CSRF token.
+        let no_csrf = http.call(.Post, "/plan/$PLAN_DAY0/items", "Cookie: $SESSION_COOKIE=$s\r\nOrigin: $ORIGIN\r\nContent-Type: application/x-www-form-urlencoded", "task_id=$design")
+        assert no_csrf.status == 403
+    }
+}
+
+test "a day holds 100 planned tasks" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (p, design, _) = website(s, csrf)?
+        seed_plan(s, p, PLAN_DAY0, ergane.domain.MAX_PLAN_ITEMS)?
+        let r = htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$design")
+        assert r.status == 409 && (r.header(ERROR_HEADER) ?? "").contains("100 planned")
+        assert post_as("/plan/$PLAN_DAY0/items", s, csrf, "title=More&project_id=$p").status == 409
+        // Re-adding a planned task only moves it; other days have room.
+        let again = htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=${seed_task_id(0)}")
+        assert again.status == 200
+        let ids = plan_ids(plan_page_of(s, PLAN_DAY0))
+        assert ids.len() == 100 && ids.get_cloned(99) == .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbb1000")
+        assert htmx_post("/plan/2026-03-31/items", s, csrf, "task_id=$design").status == 200
+    }
+}
+
+test "tomorrow offers yesterday's undone items; dismiss hides the prompt for the day" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, build) = website(s, csrf)?
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$design&estimate_min=30").status == 200
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$build").status == 200
+        let today = plan_ids(plan_page_of(s, PLAN_DAY0))
+        assert htmx_post("/plan/items/${today.get_cloned(0) ?? ""}/check", s, csrf, "done=1").status == 200
+        // Today has no prompt (nothing planned the day before).
+        assert !plan_page_of(s, PLAN_DAY0).contains("id=\"carry\"")
+
+        // Next day: Build is offered (Design is done).
+        advance_min(24 * 60)
+        let d1 = "2026-03-31"
+        let page = plan_page_of(s, d1)
+        assert page.contains("id=\"carry\"") && page.contains("1 unfinished task from the day before")
+        let c = htmx_post("/plan/$d1/carry", s, csrf, "")
+        assert c.status == 200 && c.header("HX-Trigger") == .Some("plan-changed")
+        let after = plan_page_of(s, d1)
+        assert plan_ids(after).len() == 1 && after.contains("Build") && !after.contains("id=\"carry\"")
+        // The day before keeps its own items.
+        assert plan_ids(plan_page_of(s, PLAN_DAY0)).len() == 2
+
+        // The day after: Build again; dismiss hides the prompt for that day only.
+        advance_min(24 * 60)
+        let d2 = "2026-04-01"
+        assert plan_page_of(s, d2).contains("id=\"carry\"")
+        let dm = post_as("/plan/$d2/carry/dismiss", s, csrf, "")
+        assert dm.status == 303 && location(dm) == "/plan/$d2"
+        assert !plan_page_of(s, d2).contains("id=\"carry\"")
+        assert plan_ids(plan_page_of(s, d2)).is_empty()
+        // Past days never prompt.
+        assert !plan_page_of(s, d1).contains("id=\"carry\"")
+    }
+}
+
+test "cross-tenant: user B can't touch user A's plan items or plan A's tasks" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let a = sign_in("sub-a", "a@x.com")?
+        let ca = csrf_of(a)?
+        let (pa, design, _) = website(a, ca)?
+        assert htmx_post("/plan/$PLAN_DAY0/items", a, ca, "task_id=$design").status == 200
+        let item = plan_ids(plan_page_of(a, PLAN_DAY0)).get_cloned(0) ?? fail std.NotFound {}
+
+        let b = sign_in("sub-b", "b@x.com")?
+        let cb = csrf_of(b)?
+        let _ = website(b, cb)?
+        assert htmx_post("/plan/items/$item/move", b, cb, "to=top").status == 404
+        assert htmx_post("/plan/items/$item/estimate", b, cb, "estimate_min=10").status == 404
+        assert htmx_post("/plan/items/$item/check", b, cb, "done=1").status == 404
+        assert delete_as("/plan/items/$item", b, cb).status == 404
+        assert htmx_post("/plan/items/$item/delete", b, cb, "").status == 404
+        assert htmx_post("/plan/items/$item/restore", b, cb, "").status == 404
+        assert htmx_post("/plan/$PLAN_DAY0/items", b, cb, "task_id=$design").status == 404
+        assert htmx_post("/plan/$PLAN_DAY0/items", b, cb, "title=X&project_id=$pa").status == 404
+        assert plan_ids(plan_page_of(b, PLAN_DAY0)).is_empty()
+        // A's item and task are untouched.
+        let pa_page = plan_page_of(a, PLAN_DAY0)
+        assert plan_ids(pa_page) == [item.clone()] && !pa_page.contains("<s>")
+    }
+}
+
+test "task estimates from the edit form feed the dock and the dashboard" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (p, design, _) = website(s, csrf)?
+        let form = body_text(get_as("/tasks/$design/edit", s))
+        assert form.contains("name=\"estimate_min\" value=\"45\"") && form.contains("name=\"estimate_custom\"")
+        // A chip.
+        let r = post_as("/tasks/$design/edit", s, csrf, "title=Design&notes=&rate_override=&estimate_min=45&estimate_custom=")
+        assert r.status == 303
+        let saved = body_text(get_as("/tasks/$design/edit", s))
+        assert saved.contains("value=\"45\" checked")
+        // Custom (no chip picked); junk is refused.
+        assert post_as("/tasks/$design/edit", s, csrf, "title=Design&notes=&rate_override=&estimate_custom=1h10m").status == 303
+        assert body_text(get_as("/tasks/$design/edit", s)).contains("name=\"estimate_custom\" value=\"70\"")
+        let bad = post_as("/tasks/$design/edit", s, csrf, "title=Design&notes=&rate_override=&estimate_custom=soon")
+        assert bad.status == 400 && body_text(bad).contains("estimate")
+
+        // Running: the dock bar uses the task's estimate and the time already on it today.
+        assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
+        advance_min(20)
+        assert htmx_post("/timer/stop", s, csrf, "").status == 200
+        assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
+        let dock = body_text(get_as("/timer/bar", s))
+        assert dock.contains("data-est=\"4200000\"") && dock.contains("data-spent=\"1200000\"")
+        // Today's plan override wins.
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$design&estimate_min=25").status == 200
+        assert body_text(get_as("/timer/bar", s)).contains("data-est=\"1500000\"")
+
+        // Done with 70 min estimated and 35 tracked: 50% on the dashboard.
+        advance_min(15)
+        assert htmx_post("/timer/stop", s, csrf, "").status == 200
+        assert htmx_post("/tasks/$design/status", s, csrf, "status=done").status == 200
+        let dash = body_text(get_as("/dashboard", s))
+        assert dash.contains("Estimates <strong class=\"tnum\">50%</strong>") && dash.contains("1 task<")
+        // Clearing: no chip, no custom.
+        assert post_as("/tasks/$design/edit", s, csrf, "title=Design&notes=&rate_override=&estimate_min=&estimate_custom=").status == 303
+        assert !body_text(get_as("/dashboard", s)).contains("Estimates")
+        assert body_text(get_as("/projects/$p", s)).contains("Design")
+    }
+}
+
+test "settings: the working day is saved, validated and used by the plan" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, _) = website(s, csrf)?
+        let page = body_text(get_as("/settings", s))
+        assert page.contains("name=\"day_start\" value=\"08:00\"") && page.contains("name=\"day_end\" value=\"22:00\"")
+        let base = "tz=UTC&week_start=1&pomo_work_min=25&pomo_short_break_min=5&pomo_long_break_min=15&pomo_cycles_before_long=4&max_timer_min=600&theme=system"
+        let bad = post_as("/settings", s, csrf, "$base&day_start=18:00&day_end=09:00")
+        assert bad.status == 400 && body_text(bad).contains("working day")
+        assert post_as("/settings", s, csrf, "$base&day_start=25:00&day_end=09:00").status == 400
+        assert post_as("/settings", s, csrf, "$base&day_start=10:00&day_end=00:00").status == 303
+        let saved = body_text(get_as("/settings", s))
+        assert saved.contains("name=\"day_start\" value=\"10:00\"") && saved.contains("name=\"day_end\" value=\"00:00\"")
+        // Without the fields (an older form) the saved day stays.
+        assert post_as("/settings", s, csrf, base).status == 303
+        assert body_text(get_as("/settings", s)).contains("name=\"day_start\" value=\"10:00\"")
+        // Tomorrow's plan starts at 10:00; today's ends at midnight (15h left at 09:00).
+        assert htmx_post("/plan/2026-03-31/items", s, csrf, "task_id=$design&estimate_min=30").status == 200
+        assert plan_page_of(s, "2026-03-31").contains("10:00–10:30")
+        assert plan_page_of(s, PLAN_DAY0).contains("Day ends in <strong>15h 00m</strong>")
+    }
+}

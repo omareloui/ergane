@@ -175,22 +175,24 @@ pub fn dock_view(now: i64) -> ergane.views.DockView needs { sql.Db, std.sys.Fs }
         }
     }
     let recent = ergane.store.tenant.recent_tasks(DOCK_RECENT.to_i64() + 1)?
+    let today = ergane.domain.local_date(ut.tz, now)
+    let (from, to) = ergane.domain.day_range(ut.tz, today)
     if timer is .Some(t) {
         let earnings: Option<ergane.views.EarningsView> = match (session, running) {
             (.None, .Some(r)) => earnings_of(r)
             _ => .None
         }
+        let (estimate_min, spent_ms) = dock_estimate(t, ergane.domain.format_date(today), from, to)?
         return ergane.views.DockView {
             timer: .Some(t.clone()),
             category_color: ergane.store.tenant.task_color(t.task_id)?,
             earnings,
-            // Task estimates arrive in Phase 12.
-            estimate_min: .None,
+            estimate_min,
+            spent_ms,
             recent: dock_picks(recent, t.task_id),
             resume: .None,
         }
     }
-    let (from, to) = ergane.domain.day_range(ut.tz, ergane.domain.local_date(ut.tz, now))
     let .Some(last) = ergane.store.tenant.last_stopped_today(from, now)? else { return ergane.views.empty_dock() }
     let mine: Vec<ergane.domain.Span> = []
     for r in ergane.store.tenant.entries_between(from, to)? {
@@ -210,6 +212,27 @@ pub fn dock_view(now: i64) -> ergane.views.DockView needs { sql.Db, std.sys.Fs }
             today_ms: ergane.domain.raw_total(mine, now),
         }),
     }
+}
+
+/// The running task's estimate for the dock bar — today's plan override, else the task's — and
+/// the time on it earlier today (finished entries started today before the running one).
+priv fn dock_estimate(t: ergane.views.TimerBarView, day: str, from: i64, to: i64) -> (Option<i64>, i64) needs { sql.Db } fails { sql.Error } {
+    let planned: Option<i64> = match ergane.store.tenant.plan_item_for(day, t.task_id)? {
+        .Some(p) => p.estimate()
+        .None => .None
+    }
+    let estimate: Option<i64> = if planned.is_some() { planned } else {
+        match ergane.store.tenant.get_task(t.task_id)? {
+            .Some(task) => task.estimate_min
+            .None => .None
+        }
+    }
+    if estimate.is_none() { return (.None, 0) }
+    let spans: Vec<ergane.domain.Span> = []
+    for r in ergane.store.tenant.entries_between(from, to)? {
+        if r.task_id == t.task_id && r.ended_at.is_some() && r.started_at < t.started_at { spans.push(span_of(r)) }
+    }
+    (estimate, ergane.domain.raw_total(spans, t.started_at))
 }
 
 priv fn span_of(r: ergane.store.tenant.EntryRow) -> ergane.domain.Span {

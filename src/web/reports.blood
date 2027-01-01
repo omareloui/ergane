@@ -64,7 +64,9 @@ priv fn dashboard_show(req: http.Request, nav: ergane.views.NavUser, now: i64) -
     let lifetime = fixed_lifetime(range, stats, projects, now)?
     let d = ergane.domain.dashboard(ergane.domain.project_reports(stats, lifetime, range))
     let chart = ergane.domain.chart(ut.tz, ut.week_start, range, projects, entries, now)
-    page_response(200, ergane.views.dashboard_page(ergane.views.DashboardView { range, dashboard: d, chart }, nav))
+    let done: Vec<(str, i64)> = [(t.id.clone(), t.estimate_min) for t in ergane.store.tenant.done_estimated_tasks()?]
+    let accuracy = ergane.domain.range_accuracy(done, entries, now)
+    page_response(200, ergane.views.dashboard_page(ergane.views.DashboardView { range, dashboard: d, chart, accuracy }, nav))
 }
 
 /// A project's report block for `range`.

@@ -131,6 +131,14 @@ pub struct DashboardView {
     pub range: ergane.domain.Range
     pub dashboard: ergane.domain.Dashboard
     pub chart: ergane.domain.Chart
+    /// Σ actual / Σ estimate of done tasks with estimates and time in the range.
+    pub accuracy: Option<ergane.domain.Accuracy> = Option.None
+}
+
+priv fn accuracy_chip(a: Option<ergane.domain.Accuracy>) -> html.Html {
+    let .Some(x) = a else { return html.Html.empty() }
+    let s = if x.tasks == 1 { "" } else { "s" }
+    html"<span class=\"chip\" title=\"Time tracked on done tasks as a share of their estimates\">Estimates <strong class=\"tnum\">${x.percent}%</strong> <span class=\"fg-2\">${x.tasks} task$s</span></span>"
 }
 
 priv fn currency_cards(d: ergane.domain.Dashboard) -> html.Html {
@@ -211,7 +219,7 @@ pub fn dashboard_page(v: DashboardView, nav: NavUser) -> html.Html {
         html"<p class=\"card fg-2\">Nothing tracked in this range.</p>"
     } else {
         html"""
-            <p class="row wrap gap-2"><span class="chip">Tracked <strong>${ergane.domain.format_duration(d.tally.raw_ms)}</strong></span><span class="chip">${d.tally.entries} entries</span></p>
+            <p class="row wrap gap-2"><span class="chip">Tracked <strong>${ergane.domain.format_duration(d.tally.raw_ms)}</strong></span><span class="chip">${d.tally.entries} entries</span>${accuracy_chip(v.accuracy)}</p>
             ${currency_cards(d)}
             <section class="card min-0"><h2 class="mb-2">Hours</h2>${hours_chart(v.chart)}</section>
             <div class="grid md:g-2 gap-3 ai-s">

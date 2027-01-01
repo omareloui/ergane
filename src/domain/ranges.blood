@@ -202,3 +202,12 @@ pub fn range_query(r: Range) -> str {
     }
     out
 }
+
+/// A plan day from a URL (`YYYY-MM-DD`, the entry forms' date parser) within
+/// `PLAN_DAY_WINDOW` days of `today`; `None` for anything else.
+pub fn parse_plan_day(raw: str, today: std.time.Date) -> Option<std.time.Date> {
+    let d = parse_date_input(raw) ?? return .None
+    let diff = std.time.days_from_civil(d) - std.time.days_from_civil(today)
+    if diff < -PLAN_DAY_WINDOW || diff > PLAN_DAY_WINDOW { return .None }
+    .Some(d)
+}

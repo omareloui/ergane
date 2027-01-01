@@ -80,6 +80,7 @@ pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, http.Client
         push_routes(mut b)?
         report_routes(mut b)?
         offline_routes(mut b)?
+        plan_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -476,6 +477,7 @@ priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>, push: 
     if is_tracking_route(req.route_id) { return tracking_page(req, nav, now)? }
     if is_session_route(req.route_id) { return session_page(req, nav, now)? }
     if is_report_route(req.route_id) { return report_page(req, nav, now)? }
+    if is_plan_route(req.route_id) { return plan_page(req, nav, now)? }
     match req.route_id {
         ROUTE_ACCOUNT | ROUTE_ACCOUNT_DELETE => {
             let status: u16 = if error.is_some() { 400 } else { 200 }
@@ -488,7 +490,7 @@ priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>, push: 
 
 /// Which shell item a page belongs to (`aria-current` in the tab bar and rail).
 priv fn nav_section(id: u32) -> str {
-    if id == ROUTE_TRACK || (id >= ROUTE_ENTRY_NEW && id <= ROUTE_ENTRY_UPDATE) { return "today" }
+    if id == ROUTE_TRACK || (id >= ROUTE_ENTRY_NEW && id <= ROUTE_ENTRY_UPDATE) || is_plan_route(id) { return "today" }
     if is_report_route(id) { return "dashboard" }
     if id >= ROUTE_CLIENTS && id <= ROUTE_CLIENT_UNARCHIVE { return "clients" }
     if id >= ROUTE_CATEGORIES && id <= ROUTE_CATEGORY_UNARCHIVE { return "categories" }

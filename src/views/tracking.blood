@@ -521,7 +521,7 @@ pub fn track_page(v: TrackView, nav: NavUser) -> html.Html {
     }
     let body = html"""
         <main>
-        ${topbar("Today", html"<a class=\"btn\" href=\"/entries/new?date=${v.today_date}\">${icon("plus")}Entry</a>")}
+        ${topbar("Today", html"<a class=\"btn\" href=\"/plan/${v.today_date}\">${icon("check")}Plan</a><a class=\"btn\" href=\"/entries/new?date=${v.today_date}\">${icon("plus")}Entry</a>")}
         <div id="track" hx-get="/track" hx-select="#track" hx-target="this" hx-swap="outerHTML transition:true" hx-trigger="timer-changed from:body">
         ${flagged_section(v.flagged, v.cap_label, csrf)}
         $running

@@ -1,0 +1,569 @@
+{
+ "vectors": [
+  {
+   "name": "empty plan",
+   "now": 36000000,
+   "bounds": {
+    "day_from": 0,
+    "day_to": 86400000,
+    "start": 28800000,
+    "end": 79200000
+   },
+   "items": [],
+   "spans": [],
+   "running": null,
+   "expect": {
+    "blocks": [],
+    "unplanned": [],
+    "end_of_day_ms": 43200000,
+    "planned_ms": 0,
+    "tracked_ms": 0,
+    "remaining_ms": 0
+   }
+  },
+  {
+   "name": "before the day starts: packed from the day start; no estimate = 30 min",
+   "now": 21600000,
+   "bounds": {
+    "day_from": 0,
+    "day_to": 86400000,
+    "start": 28800000,
+    "end": 79200000
+   },
+   "items": [
+    {
+     "item_id": "a",
+     "task_id": "t1",
+     "estimate_min": 60,
+     "done": false
+    },
+    {
+     "item_id": "b",
+     "task_id": "t2",
+     "estimate_min": null,
+     "done": false
+    },
+    {
+     "item_id": "c",
+     "task_id": "t3",
+     "estimate_min": 30,
+     "done": false
+    }
+   ],
+   "spans": [],
+   "running": null,
+   "expect": {
+    "blocks": [
+     {
+      "item_id": "a",
+      "task_id": "t1",
+      "start": 28800000,
+      "end": 32400000,
+      "estimate_ms": 3600000,
+      "actual_ms": 0,
+      "state": "upcoming",
+      "estimated": true
+     },
+     {
+      "item_id": "b",
+      "task_id": "t2",
+      "start": 32400000,
+      "end": 34200000,
+      "estimate_ms": 1800000,
+      "actual_ms": 0,
+      "state": "upcoming",
+      "estimated": false
+     },
+     {
+      "item_id": "c",
+      "task_id": "t3",
+      "start": 34200000,
+      "end": 36000000,
+      "estimate_ms": 1800000,
+      "actual_ms": 0,
+      "state": "upcoming",
+      "estimated": true
+     }
+    ],
+    "unplanned": [],
+    "end_of_day_ms": 57600000,
+    "planned_ms": 7200000,
+    "tracked_ms": 0,
+    "remaining_ms": 7200000
+   }
+  },
+  {
+   "name": "second task running: active from its real start, the rest packed after",
+   "now": 36000000,
+   "bounds": {
+    "day_from": 0,
+    "day_to": 86400000,
+    "start": 28800000,
+    "end": 79200000
+   },
+   "items": [
+    {
+     "item_id": "a",
+     "task_id": "t1",
+     "estimate_min": 60,
+     "done": true
+    },
+    {
+     "item_id": "b",
+     "task_id": "t2",
+     "estimate_min": 45,
+     "done": false
+    },
+    {
+     "item_id": "c",
+     "task_id": "t3",
+     "estimate_min": 30,
+     "done": false
+    },
+    {
+     "item_id": "d",
+     "task_id": "t4",
+     "estimate_min": 90,
+     "done": false
+    }
+   ],
+   "spans": [
+    {
+     "task_id": "t1",
+     "start": 28800000,
+     "end": 32400000
+    },
+    {
+     "task_id": "t2",
+     "start": 34200000,
+     "end": null
+    }
+   ],
+   "running": {
+    "task_id": "t2",
+    "started_at": 34200000
+   },
+   "expect": {
+    "blocks": [
+     {
+      "item_id": "a",
+      "task_id": "t1",
+      "start": 28800000,
+      "end": 32400000,
+      "estimate_ms": 3600000,
+      "actual_ms": 3600000,
+      "state": "done",
+      "estimated": true
+     },
+     {
+      "item_id": "b",
+      "task_id": "t2",
+      "start": 34200000,
+      "end": 36900000,
+      "estimate_ms": 2700000,
+      "actual_ms": 1800000,
+      "state": "active",
+      "estimated": true
+     },
+     {
+      "item_id": "c",
+      "task_id": "t3",
+      "start": 36900000,
+      "end": 38700000,
+      "estimate_ms": 1800000,
+      "actual_ms": 0,
+      "state": "upcoming",
+      "estimated": true
+     },
+     {
+      "item_id": "d",
+      "task_id": "t4",
+      "start": 38700000,
+      "end": 44100000,
+      "estimate_ms": 5400000,
+      "actual_ms": 0,
+      "state": "upcoming",
+      "estimated": true
+     }
+    ],
+    "unplanned": [],
+    "end_of_day_ms": 43200000,
+    "planned_ms": 13500000,
+    "tracked_ms": 5400000,
+    "remaining_ms": 7200000
+   }
+  },
+  {
+   "name": "running past its estimate is overrun; time off the plan is unplanned",
+   "now": 43200000,
+   "bounds": {
+    "day_from": 0,
+    "day_to": 86400000,
+    "start": 28800000,
+    "end": 79200000
+   },
+   "items": [
+    {
+     "item_id": "a",
+     "task_id": "t1",
+     "estimate_min": 30,
+     "done": false
+    }
+   ],
+   "spans": [
+    {
+     "task_id": "t9",
+     "start": 36000000,
+     "end": 37800000
+    },
+    {
+     "task_id": "t1",
+     "start": 39600000,
+     "end": null
+    }
+   ],
+   "running": {
+    "task_id": "t1",
+    "started_at": 39600000
+   },
+   "expect": {
+    "blocks": [
+     {
+      "item_id": "a",
+      "task_id": "t1",
+      "start": 39600000,
+      "end": 43200000,
+      "estimate_ms": 1800000,
+      "actual_ms": 3600000,
+      "state": "overrun",
+      "estimated": true
+     }
+    ],
+    "unplanned": [
+     "t9"
+    ],
+    "end_of_day_ms": 36000000,
+    "planned_ms": 1800000,
+    "tracked_ms": 5400000,
+    "remaining_ms": 0
+   }
+  },
+  {
+   "name": "upcoming items with time on them keep what's left (at least 5 min)",
+   "now": 36000000,
+   "bounds": {
+    "day_from": 0,
+    "day_to": 86400000,
+    "start": 28800000,
+    "end": 79200000
+   },
+   "items": [
+    {
+     "item_id": "a",
+     "task_id": "t1",
+     "estimate_min": 60,
+     "done": false
+    },
+    {
+     "item_id": "b",
+     "task_id": "t2",
+     "estimate_min": 30,
+     "done": false
+    },
+    {
+     "item_id": "c",
+     "task_id": "t3",
+     "estimate_min": 15,
+     "done": false
+    }
+   ],
+   "spans": [
+    {
+     "task_id": "t1",
+     "start": 28800000,
+     "end": 30600000
+    },
+    {
+     "task_id": "t3",
+     "start": 30600000,
+     "end": 32400000
+    }
+   ],
+   "running": null,
+   "expect": {
+    "blocks": [
+     {
+      "item_id": "a",
+      "task_id": "t1",
+      "start": 36000000,
+      "end": 37800000,
+      "estimate_ms": 3600000,
+      "actual_ms": 1800000,
+      "state": "upcoming",
+      "estimated": true
+     },
+     {
+      "item_id": "b",
+      "task_id": "t2",
+      "start": 37800000,
+      "end": 39600000,
+      "estimate_ms": 1800000,
+      "actual_ms": 0,
+      "state": "upcoming",
+      "estimated": true
+     },
+     {
+      "item_id": "c",
+      "task_id": "t3",
+      "start": 39600000,
+      "end": 39900000,
+      "estimate_ms": 900000,
+      "actual_ms": 1800000,
+      "state": "upcoming",
+      "estimated": true
+     }
+    ],
+    "unplanned": [],
+    "end_of_day_ms": 43200000,
+    "planned_ms": 6300000,
+    "tracked_ms": 3600000,
+    "remaining_ms": 3900000
+   }
+  },
+  {
+   "name": "past day: undone items are missed, done ones placed",
+   "now": 90000000,
+   "bounds": {
+    "day_from": 0,
+    "day_to": 86400000,
+    "start": 28800000,
+    "end": 79200000
+   },
+   "items": [
+    {
+     "item_id": "a",
+     "task_id": "t1",
+     "estimate_min": 60,
+     "done": true
+    },
+    {
+     "item_id": "b",
+     "task_id": "t2",
+     "estimate_min": 30,
+     "done": false
+    },
+    {
+     "item_id": "c",
+     "task_id": "t3",
+     "estimate_min": null,
+     "done": false
+    }
+   ],
+   "spans": [
+    {
+     "task_id": "t3",
+     "start": 32400000,
+     "end": 33300000
+    }
+   ],
+   "running": null,
+   "expect": {
+    "blocks": [
+     {
+      "item_id": "a",
+      "task_id": "t1",
+      "start": 28800000,
+      "end": 32400000,
+      "estimate_ms": 3600000,
+      "actual_ms": 0,
+      "state": "done",
+      "estimated": true
+     },
+     {
+      "item_id": "b",
+      "task_id": "t2",
+      "start": 32400000,
+      "end": 34200000,
+      "estimate_ms": 1800000,
+      "actual_ms": 0,
+      "state": "missed",
+      "estimated": true
+     },
+     {
+      "item_id": "c",
+      "task_id": "t3",
+      "start": 32400000,
+      "end": 33300000,
+      "estimate_ms": 1800000,
+      "actual_ms": 900000,
+      "state": "missed",
+      "estimated": false
+     }
+    ],
+    "unplanned": [],
+    "end_of_day_ms": 0,
+    "planned_ms": 7200000,
+    "tracked_ms": 900000,
+    "remaining_ms": 0
+   }
+  },
+  {
+   "name": "future day: packed from the day start",
+   "now": -36000000,
+   "bounds": {
+    "day_from": 0,
+    "day_to": 86400000,
+    "start": 28800000,
+    "end": 79200000
+   },
+   "items": [
+    {
+     "item_id": "a",
+     "task_id": "t1",
+     "estimate_min": 45,
+     "done": false
+    }
+   ],
+   "spans": [],
+   "running": null,
+   "expect": {
+    "blocks": [
+     {
+      "item_id": "a",
+      "task_id": "t1",
+      "start": 28800000,
+      "end": 31500000,
+      "estimate_ms": 2700000,
+      "actual_ms": 0,
+      "state": "upcoming",
+      "estimated": true
+     }
+    ],
+    "unplanned": [],
+    "end_of_day_ms": 115200000,
+    "planned_ms": 2700000,
+    "tracked_ms": 0,
+    "remaining_ms": 2700000
+   }
+  },
+  {
+   "name": "estimates clamp to 1..1440 min",
+   "now": 21600000,
+   "bounds": {
+    "day_from": 0,
+    "day_to": 86400000,
+    "start": 28800000,
+    "end": 79200000
+   },
+   "items": [
+    {
+     "item_id": "a",
+     "task_id": "t1",
+     "estimate_min": 5000,
+     "done": false
+    },
+    {
+     "item_id": "b",
+     "task_id": "t2",
+     "estimate_min": 0,
+     "done": false
+    }
+   ],
+   "spans": [],
+   "running": null,
+   "expect": {
+    "blocks": [
+     {
+      "item_id": "a",
+      "task_id": "t1",
+      "start": 28800000,
+      "end": 115200000,
+      "estimate_ms": 86400000,
+      "actual_ms": 0,
+      "state": "upcoming",
+      "estimated": true
+     },
+     {
+      "item_id": "b",
+      "task_id": "t2",
+      "start": 115200000,
+      "end": 115260000,
+      "estimate_ms": 60000,
+      "actual_ms": 0,
+      "state": "upcoming",
+      "estimated": true
+     }
+    ],
+    "unplanned": [],
+    "end_of_day_ms": 57600000,
+    "planned_ms": 86460000,
+    "tracked_ms": 0,
+    "remaining_ms": 86460000
+   }
+  },
+  {
+   "name": "checked while still running stays done at its entries",
+   "now": 36000000,
+   "bounds": {
+    "day_from": 0,
+    "day_to": 86400000,
+    "start": 28800000,
+    "end": 79200000
+   },
+   "items": [
+    {
+     "item_id": "a",
+     "task_id": "t1",
+     "estimate_min": 30,
+     "done": true
+    },
+    {
+     "item_id": "b",
+     "task_id": "t2",
+     "estimate_min": 30,
+     "done": false
+    }
+   ],
+   "spans": [
+    {
+     "task_id": "t1",
+     "start": 32400000,
+     "end": null
+    }
+   ],
+   "running": {
+    "task_id": "t1",
+    "started_at": 32400000
+   },
+   "expect": {
+    "blocks": [
+     {
+      "item_id": "a",
+      "task_id": "t1",
+      "start": 32400000,
+      "end": 36000000,
+      "estimate_ms": 1800000,
+      "actual_ms": 3600000,
+      "state": "done",
+      "estimated": true
+     },
+     {
+      "item_id": "b",
+      "task_id": "t2",
+      "start": 36000000,
+      "end": 37800000,
+      "estimate_ms": 1800000,
+      "actual_ms": 0,
+      "state": "upcoming",
+      "estimated": true
+     }
+    ],
+    "unplanned": [],
+    "end_of_day_ms": 43200000,
+    "planned_ms": 3600000,
+    "tracked_ms": 3600000,
+    "remaining_ms": 1800000
+   }
+  }
+ ]
+}

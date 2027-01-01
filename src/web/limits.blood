@@ -26,6 +26,7 @@ pub fn frees_space(id: u32) -> bool {
         || id == ROUTE_ENTRY_DELETE_POST || id == ROUTE_TIMER_STOP || id == ROUTE_TIMER_PAUSE || id == ROUTE_SESSION_STOP
         || id == ROUTE_SESSION_SKIP || id == ROUTE_PROJECT_ARCHIVE || id == ROUTE_CLIENT_ARCHIVE
         || id == ROUTE_CATEGORY_ARCHIVE || id == ROUTE_ACCOUNT_DELETE || id == ROUTE_LOGOUT
+        || id == ROUTE_PLAN_DELETE || id == ROUTE_PLAN_DELETE_POST
 }
 
 /// Why this write can't run (a cap is reached), or `None`. Runs inside the tenant scope.
@@ -47,6 +48,7 @@ pub fn quota_refusal(req: http.Request, now: i64) -> Option<str> needs { sql.Db 
             }
         }
     }
+    if plan_quota(req)? is .Some(text) { return .Some(text) }
     if starts_entry(id) {
         let since = now - ergane.store.tenant.ENTRY_WINDOW_MS
         if ergane.store.tenant.entries_created_since(since)? >= ergane.store.tenant.MAX_ENTRIES_PER_DAY {

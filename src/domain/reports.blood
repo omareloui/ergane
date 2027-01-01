@@ -545,3 +545,24 @@ pub fn chart(tz: time.TimeZone, week_start: i64, range: Range, projects: Vec<Rep
     }
     Chart { unit, series: kept, bars }
 }
+
+// --- Estimate accuracy ------------------------------------------------------------------------
+
+/// Estimate accuracy in a range: Σ time tracked in the range / Σ estimates, over the done tasks
+/// with an estimate (`done`: task id and estimate minutes) that have time in the range. `None`
+/// when no such task has time there.
+pub fn range_accuracy(done: Vec<(str, i64)>, entries: Vec<ReportEntry>, now: i64) -> Option<Accuracy> {
+    let tasks: Vec<EstimatedTask> = []
+    for (id, est) in done {
+        let actual: i64 = 0
+        let hit = false
+        for e in entries {
+            if e.task_id != id { continue }
+            hit = true
+            let span = Span { started_at: e.started_at, ended_at: e.ended_at, rate: e.rate }
+            actual = sat_add(actual, effective_end(span, now) - e.started_at)
+        }
+        if hit { tasks.push(EstimatedTask { task_id: id.clone(), estimate_min: est, actual_ms: actual }) }
+    }
+    estimate_accuracy(tasks)
+}

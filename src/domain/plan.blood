@@ -1,0 +1,416 @@
+namespace ergane.domain
+
+// Estimates and the day plan: input rules (estimates, the working day) and the pure layout that
+// turns a day's ordered plan, the time tracked that day and `now` into timeline blocks. The same
+// math runs offline in Phase 14 (`static/offline-core.js`); both run
+// `tests/fixtures/plan_vectors.json`. Times are unix ms; arithmetic saturates, never traps.
+
+/// Longest estimate, minutes (a day).
+pub const MAX_ESTIMATE_MIN: i64 = 1_440
+/// What an item without an estimate takes on the timeline (drawn dashed).
+pub const DEFAULT_ESTIMATE_MIN: i64 = 30
+/// Live plan items per day.
+pub const MAX_PLAN_ITEMS: i64 = 100
+/// Plan days accepted around today, both ways.
+pub const PLAN_DAY_WINDOW: i64 = 400
+/// Gap between neighbouring plan positions; renumbered when a gap runs out.
+pub const POSITION_STEP: i64 = 1_024
+/// The shortest block an upcoming item with some time already on it keeps.
+pub const MIN_REST_MS: i64 = 5 * MS_PER_MIN
+/// Estimate chips on the task form.
+pub const ESTIMATE_CHIPS: [i64; 5] = [15, 30, 45, 60, 90]
+
+priv fn plus(a: i64, b: i64) -> i64 {
+    (try a.checked_add(b)).ok() ?? std.i64.MAX
+}
+
+priv fn minus(a: i64, b: i64) -> i64 {
+    (try a.checked_sub(b)).ok() ?? std.i64.MIN
+}
+
+// --- Input rules ------------------------------------------------------------------------------
+
+/// An estimate in minutes clamped to 1..=1440.
+pub fn clamp_estimate(min: i64) -> i64 {
+    std.num.clamp(min, 1, MAX_ESTIMATE_MIN)
+}
+
+/// An estimate field: blank = none; `45`, `90m`, `1h30m`, `1:30`, `1.5h` (as durations), clamped
+/// to 1..=1440 minutes. `Err` with the problem for anything else.
+pub fn parse_estimate(raw: str) -> Result<Option<i64>, str> {
+    if raw.trim().is_empty() { return .Ok(.None) }
+    let .Some(ms) = parse_duration(raw) else { return .Err("The estimate should look like 45, 90m or 1h30m.") }
+    .Ok(.Some(clamp_estimate(ms / MS_PER_MIN)))
+}
+
+/// The task form's estimate: a picked chip (`estimate_min`), else the custom field (blank with
+/// no chip = no estimate).
+pub fn read_estimate(chip: str, custom: str) -> Result<Option<i64>, str> {
+    if !chip.trim().is_empty() { return parse_estimate(chip) }
+    parse_estimate(custom)
+}
+
+/// A working-day edge from `<input type="time">` as minutes after midnight. An end of `00:00`
+/// means midnight at the end of the day (1440).
+pub fn parse_day_minutes(raw: str, is_end: bool) -> Option<i64> {
+    let secs = parse_clock(raw) ?? return .None
+    let min = secs / 60
+    if is_end && min == 0 { .Some(MAX_ESTIMATE_MIN) } else { .Some(min) }
+}
+
+/// Day start and end (minutes after local midnight) when both are in 0..=1440 and start < end.
+pub fn check_day_bounds(start_min: i64, end_min: i64) -> bool {
+    start_min >= 0 && end_min <= MAX_ESTIMATE_MIN && start_min < end_min
+}
+
+// --- Day bounds -------------------------------------------------------------------------------
+
+/// A plan day in UTC ms: the calendar day `[day_from, day_to)` and the working day
+/// `[start, end)` from the user's settings.
+@derive(Copy, Eq, Show)
+pub struct DayBounds {
+    pub day_from: i64
+    pub day_to: i64
+    pub start: i64
+    pub end: i64
+}
+
+/// Local `min` minutes after midnight of `date` in `tz` (1440 = the next midnight). A wall time
+/// in a spring-forward gap counts from the day's first instant.
+pub fn local_minute_ms(tz: time.TimeZone, date: std.time.Date, min: i64) -> i64 {
+    if min >= MAX_ESTIMATE_MIN { return day_start_ms(tz, std.time.add_days(date, 1)) }
+    let m = std.num.clamp(min, 0, MAX_ESTIMATE_MIN - 1)
+    local_to_utc_ms(tz, date, m * 60) ?? plus(day_start_ms(tz, date), m * MS_PER_MIN)
+}
+
+/// `date`'s bounds in `tz` with the working day `start_min..end_min` (DST-safe: each edge is
+/// resolved on its own).
+pub fn day_bounds(tz: time.TimeZone, date: std.time.Date, start_min: i64, end_min: i64) -> DayBounds {
+    DayBounds {
+        day_from: day_start_ms(tz, date),
+        day_to: day_start_ms(tz, std.time.add_days(date, 1)),
+        start: local_minute_ms(tz, date, start_min),
+        end: local_minute_ms(tz, date, end_min),
+    }
+}
+
+// --- Layout -----------------------------------------------------------------------------------
+
+/// One plan item, in `position` order. `estimate_min` is the day's override, else the task's.
+@derive(Eq, Show)
+pub struct PlanItemIn {
+    pub item_id: str
+    pub task_id: str
+    pub estimate_min: Option<i64>
+    pub done: bool
+}
+
+/// One entry of the day (`end` `None` = running, counted up to `now`).
+@derive(Eq, Show)
+pub struct TrackedSpan {
+    pub task_id: str
+    pub start: i64
+    pub end: Option<i64>
+}
+
+/// A task's time that day: first start, last end and the total.
+@derive(Eq, Show)
+pub struct TaskTime {
+    pub task_id: str
+    pub first_start: i64
+    pub last_end: i64
+    pub total_ms: i64
+}
+
+/// The running entry.
+@derive(Eq, Show)
+pub struct Running {
+    pub task_id: str
+    pub started_at: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum BlockState {
+    Done
+    Active
+    Upcoming
+    Overrun
+    Missed
+}
+
+/// The state as CSS/JSON text.
+pub fn block_state_key(s: BlockState) -> str {
+    match s {
+        .Done => "done"
+        .Active => "active"
+        .Upcoming => "upcoming"
+        .Overrun => "overrun"
+        .Missed => "missed"
+    }
+}
+
+/// One item on the timeline.
+@derive(Eq, Show)
+pub struct Block {
+    pub item_id: str
+    pub task_id: str
+    pub start: i64
+    pub end: i64
+    pub estimate_ms: i64
+    pub actual_ms: i64
+    pub state: BlockState
+    /// False when the item has no estimate (30 min assumed; drawn dashed).
+    pub estimated: bool
+}
+
+/// The laid-out day.
+@derive(Eq, Show)
+pub struct DayLayout {
+    pub blocks: Vec<Block>
+    /// Time tracked that day on tasks not in the plan (the "Unplanned today" list).
+    pub unplanned: Vec<TaskTime>
+    /// Working day end − now, never negative.
+    pub end_of_day_ms: i64
+    /// Σ estimates of every block.
+    pub planned_ms: i64
+    /// Σ time tracked that day (planned and unplanned tasks).
+    pub tracked_ms: i64
+    /// Σ lengths of upcoming blocks.
+    pub remaining_ms: i64
+}
+
+/// Per-task totals of the day's entries, in order of first appearance. Each entry counts at most
+/// a day; a running one up to `now`.
+pub fn task_times(spans: Vec<TrackedSpan>, now: i64) -> Vec<TaskTime> {
+    let out: Vec<TaskTime> = []
+    for s in spans {
+        let end0 = s.end ?? now
+        let end = if end0 < s.start { s.start } else { end0 }
+        let d = std.num.clamp(minus(end, s.start), 0, MS_PER_DAY)
+        if time_of(out, s.task_id).is_none() {
+            out.push(TaskTime { task_id: s.task_id.clone(), first_start: s.start, last_end: end, total_ms: d })
+            continue
+        }
+        let next: Vec<TaskTime> = []
+        for t in out {
+            if t.task_id != s.task_id { next.push(t.clone()); continue }
+            next.push(TaskTime {
+                task_id: t.task_id.clone(),
+                first_start: if s.start < t.first_start { s.start } else { t.first_start },
+                last_end: if end > t.last_end { end } else { t.last_end },
+                total_ms: plus(t.total_ms, d),
+            })
+        }
+        out = next
+    }
+    out
+}
+
+priv fn time_of(tracked: Vec<TaskTime>, task_id: str) -> Option<TaskTime> {
+    for t in tracked {
+        if t.task_id == task_id { return .Some(t.clone()) }
+    }
+    .None
+}
+
+priv fn max(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+/// Lays out a day plan. Items keep their order (at most `MAX_PLAN_ITEMS`); a cursor starts at
+/// the working day's start and moves past each block:
+///
+/// - **done**: at its tracked time (first start → last end), else at the cursor for its estimate;
+/// - **active** (its task is running): from its first start that day to `max(start + estimate,
+///   now)`; **overrun** once its time passes the estimate;
+/// - **upcoming**: packed from `max(cursor, now)`; with some time already on it, for what's left
+///   of the estimate (at least 5 min);
+/// - **missed** (past days only, not done): at its tracked time, else at the cursor.
+///
+/// No estimate = 30 min, `estimated = false`.
+pub fn layout(items: Vec<PlanItemIn>, tracked: Vec<TaskTime>, running: Option<Running>, now: i64, b: DayBounds) -> DayLayout {
+    let cursor = b.start
+    let past = now >= b.day_to
+    let blocks: Vec<Block> = []
+    let planned: i64 = 0
+    let remaining: i64 = 0
+    let planned_tracked: i64 = 0
+    let seen: Vec<str> = []
+    for it in items {
+        if blocks.len().to_i64() >= MAX_PLAN_ITEMS { break }
+        let est = clamp_estimate(it.estimate_min ?? DEFAULT_ESTIMATE_MIN) * MS_PER_MIN
+        let tt = time_of(tracked, it.task_id)
+        let actual: i64 = match tt { .Some(t) => t.total_ms, .None => 0 }
+        if !seen.contains(it.task_id) {
+            seen.push(it.task_id.clone())
+            planned_tracked = plus(planned_tracked, actual)
+        }
+        let is_running = match running { .Some(r) => r.task_id == it.task_id, .None => false }
+        let (start, end, state): (i64, i64, BlockState) = if it.done {
+            match tt {
+                .Some(t) => (t.first_start, t.last_end, .Done)
+                .None => (cursor, plus(cursor, est), .Done)
+            }
+        } else if is_running {
+            let started = match tt {
+                .Some(t) => t.first_start
+                .None => match running { .Some(r) => r.started_at, .None => now }
+            }
+            let st: BlockState = if actual > est { .Overrun } else { .Active }
+            (started, max(plus(started, est), now), st)
+        } else if past {
+            match tt {
+                .Some(t) => (t.first_start, t.last_end, .Missed)
+                .None => (cursor, plus(cursor, est), .Missed)
+            }
+        } else {
+            let len = if actual > 0 { max(minus(est, actual), MIN_REST_MS) } else { est }
+            let s = max(cursor, now)
+            remaining = plus(remaining, len)
+            (s, plus(s, len), .Upcoming)
+        }
+        cursor = max(cursor, end)
+        planned = plus(planned, est)
+        blocks.push(Block {
+            item_id: it.item_id.clone(),
+            task_id: it.task_id.clone(),
+            start,
+            end,
+            estimate_ms: est,
+            actual_ms: actual,
+            state,
+            estimated: it.estimate_min.is_some(),
+        })
+    }
+    let unplanned: Vec<TaskTime> = []
+    let all_tracked: i64 = 0
+    for t in tracked {
+        all_tracked = plus(all_tracked, t.total_ms)
+        if !seen.contains(t.task_id) { unplanned.push(t.clone()) }
+    }
+    DayLayout {
+        blocks,
+        unplanned,
+        end_of_day_ms: max(minus(b.end, now), 0),
+        planned_ms: planned,
+        tracked_ms: all_tracked,
+        remaining_ms: remaining,
+    }
+}
+
+// --- Positions --------------------------------------------------------------------------------
+
+/// Where an item moves.
+@derive(Eq, Show)
+pub enum MoveTo {
+    Up
+    Down
+    Top
+    Bottom
+    /// Right after this item (same day).
+    After(str)
+}
+
+/// The move form: `to` = `up|down|top|bottom`, or `after` = an item id.
+pub fn parse_move(to: str, after: str) -> Option<MoveTo> {
+    match to.trim() {
+        "up" => .Some(.Up)
+        "down" => .Some(.Down)
+        "top" => .Some(.Top)
+        "bottom" => .Some(.Bottom)
+        _ => {
+            let a = after.trim()
+            if a.is_empty() { .None } else { .Some(.After(a)) }
+        }
+    }
+}
+
+/// The new order of `ids` after moving `id`; `None` when `id` (or the `after` target) isn't in
+/// the list. Moving past either end stays put.
+pub fn reorder(ids: Vec<str>, id: str, to: MoveTo) -> Option<Vec<str>> {
+    let .Some(at) = index_of(ids, id) else { return .None }
+    let rest: Vec<str> = []
+    for x in ids {
+        if x != id { rest.push(x.clone()) }
+    }
+    let n = rest.len()
+    let idx: u64 = match to {
+        .Up => if at == 0 { 0 } else { at - 1 }
+        .Down => if at + 1 > n { n } else { at + 1 }
+        .Top => 0
+        .Bottom => n
+        .After(other) => {
+            if other == id { at } else {
+                let .Some(o) = index_of(rest, other) else { return .None }
+                o + 1
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..n {
+        if i == idx { out.push(id.clone()) }
+        if rest.get_cloned(i) is .Some(x) { out.push(x) }
+    }
+    if idx >= n { out.push(id.clone()) }
+    .Some(out)
+}
+
+priv fn index_of(ids: Vec<str>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    for x in ids {
+        if x == id { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+/// A position between `before` and `after` (either may be missing), or `None` when there's no
+/// room and the day needs renumbering.
+pub fn position_between(before: Option<i64>, after: Option<i64>) -> Option<i64> {
+    match (before, after) {
+        (.None, .None) => .Some(POSITION_STEP)
+        (.Some(a), .None) => try a.checked_add(POSITION_STEP)
+        (.None, .Some(b)) => try b.checked_sub(POSITION_STEP)
+        (.Some(a), .Some(b)) => {
+            if b - a < 2 { .None } else { .Some(a + (b - a) / 2) }
+        }
+    }
+}
+
+// --- Estimate accuracy ------------------------------------------------------------------------
+
+/// A done task with an estimate and the time tracked on it.
+@derive(Eq, Show)
+pub struct EstimatedTask {
+    pub task_id: str
+    pub estimate_min: i64
+    pub actual_ms: i64
+}
+
+/// Σ actual / Σ estimate over done tasks with estimates.
+@derive(Copy, Eq, Show)
+pub struct Accuracy {
+    pub tasks: i64
+    pub actual_ms: i64
+    pub estimate_ms: i64
+    /// Actual as a percentage of the estimate (100 = spot on, 150 = half as long again).
+    pub percent: i64
+}
+
+/// `None` without any estimated done task.
+pub fn estimate_accuracy(tasks: Vec<EstimatedTask>) -> Option<Accuracy> {
+    let actual: i64 = 0
+    let est: i64 = 0
+    let n: i64 = 0
+    for t in tasks {
+        if t.estimate_min <= 0 { continue }
+        actual = plus(actual, max(t.actual_ms, 0))
+        est = plus(est, clamp_estimate(t.estimate_min) * MS_PER_MIN)
+        n = n + 1
+    }
+    if n == 0 || est <= 0 { return .None }
+    // Half-up; `actual` stays far below i64::MAX / 100 for any real data, saturate otherwise.
+    let scaled = (try actual.checked_mul(100)).ok() ?? std.i64.MAX
+    let pct = plus(scaled, est / 2) / est
+    .Some(Accuracy { tasks: n, actual_ms: actual, estimate_ms: est, percent: pct })
+}

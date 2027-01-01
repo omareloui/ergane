@@ -123,3 +123,34 @@ test "labels, query strings and coverage" {
         assert parse_preset(preset_key(p)) == .Some(p)
     }
 }
+
+test "plan days: YYYY-MM-DD within 400 days of today" {
+    let today = parse_date_input("2026-03-30") ?? std.time.Date { year: 2026, month: 3, day: 30 }
+    assert parse_plan_day("2026-03-30", today) == .Some(today)
+    assert parse_plan_day("2027-05-04", today).is_some()
+    assert parse_plan_day("2027-05-05", today).is_none()
+    assert parse_plan_day("2025-02-23", today).is_some()
+    assert parse_plan_day("2025-02-22", today).is_none()
+    assert parse_plan_day("2026-02-30", today).is_none()
+    assert parse_plan_day("2026-3-30", today).is_none() && parse_plan_day("today", today).is_none()
+    assert parse_plan_day("../x", today).is_none() && parse_plan_day("", today).is_none()
+}
+
+test "plan day parsing never traps and stays in the window" {
+    let today = parse_date_input("2026-03-30") ?? std.time.Date { year: 2026, month: 3, day: 30 }
+    let base = std.time.days_from_civil(today)
+    verify.property(seed: 31, trials: 2000) { mut t =>
+        let raw = if t.pick(2) == 0 {
+            t.utf8(t.uint_span(0, 14))
+        } else {
+            format_date(std.time.add_days(today, t.int_span(-900, 900)))
+        }
+        match parse_plan_day(raw, today) {
+            .Some(d) => {
+                let diff = std.time.days_from_civil(d) - base
+                diff >= -400 && diff <= 400 && format_date(d) == raw.trim()
+            }
+            .None => true
+        }
+    }
+}

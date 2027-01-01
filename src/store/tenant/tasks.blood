@@ -13,9 +13,11 @@ pub struct Task {
     pub rate_override: Option<i64>
     pub created_at: i64
     pub updated_at: i64
+    /// Estimated minutes (1..=1440), `None` = no estimate.
+    pub estimate_min: Option<i64>
 }
 
-const TASK_COLS: str = "id, project_id, title, notes, status, rate_override, created_at, updated_at"
+const TASK_COLS: str = "id, project_id, title, notes, status, rate_override, created_at, updated_at, estimate_min"
 
 /// A project's tasks: open first (oldest first), then done, then archived (newest first).
 pub fn list_tasks(project_id: str) -> Vec<Task> needs { sql.Db } fails { sql.Error } {
@@ -43,6 +45,12 @@ pub fn update_task(id: str, title: str, notes: Option<str>, rate_override: Optio
         UPDATE tasks SET title = $title, notes = $notes, rate_override = $rate_override, updated_at = $now
         WHERE id = $id
         """.exec()? > 0
+}
+
+/// Sets or clears the estimate (validated by the caller: 1..=1440 minutes). False when there's
+/// no such task.
+pub fn set_task_estimate(id: str, estimate_min: Option<i64>, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE tasks SET estimate_min = $estimate_min, updated_at = $now WHERE id = $id".exec()? > 0
 }
 
 /// `status` must be `open`, `done` or `archived` (the table checks it too). False when there's

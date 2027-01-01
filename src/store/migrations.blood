@@ -21,6 +21,7 @@ pub fn tenant_migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 4, name: "tenant_push_sent", up: TENANT_0004_PUSH_SENT },
         sql.Migration { version: 5, name: "tenant_entries_created", up: TENANT_0005_ENTRIES_CREATED },
         sql.Migration { version: 6, name: "tenant_profile_theme", up: TENANT_0006_PROFILE_THEME },
+        sql.Migration { version: 7, name: "tenant_estimates_plan", up: TENANT_0007_ESTIMATES_PLAN },
     ]
 }
 
@@ -197,4 +198,30 @@ const TENANT_0005_ENTRIES_CREATED: str = """
 /// save (`ergane.domain.clean_theme`).
 const TENANT_0006_PROFILE_THEME: str = """
     ALTER TABLE profile ADD COLUMN theme TEXT NOT NULL DEFAULT 'system';
+    """
+
+/// Estimates and the day plan (Phase 12): a task's estimate (minutes, NULL = none), the user's
+/// working day (local minutes after midnight), the day the carry-over prompt was dismissed for,
+/// and the ordered plan of tasks per local day. `position` is sparse (steps of 1024); ids are
+/// client-safe hex (offline clients make their own in Phase 14); `deleted_at` is a tombstone.
+/// A task appears at most once per day (checked in the write tx: bsqlite has no partial index).
+const TENANT_0007_ESTIMATES_PLAN: str = """
+    ALTER TABLE tasks ADD COLUMN estimate_min INTEGER;
+    ALTER TABLE profile ADD COLUMN day_start_min INTEGER NOT NULL DEFAULT 480;
+    ALTER TABLE profile ADD COLUMN day_end_min INTEGER NOT NULL DEFAULT 1320;
+    ALTER TABLE profile ADD COLUMN carry_dismissed_day TEXT;
+
+    CREATE TABLE plan_items (
+      id TEXT PRIMARY KEY,
+      day TEXT NOT NULL,
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL,
+      estimate_min INTEGER,
+      done_at INTEGER,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      deleted_at INTEGER
+    );
+    CREATE INDEX plan_items_day ON plan_items(day, position);
+    CREATE INDEX plan_items_task ON plan_items(task_id);
     """

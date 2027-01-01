@@ -192,3 +192,21 @@ test "chart: days, stacking by category, longer units for long ranges" {
     let empty = chart(utc, 1, all_time(), ps, [], base)
     assert empty.bars.len() == 1 && empty.series.is_empty()
 }
+
+test "estimate accuracy over a range: done tasks with estimates and time in it" {
+    let es: Vec<ReportEntry> = [
+        ent("a", "t1", 0, mins(50), .None),
+        ent("a", "t1", RHR, mins(70), .None),
+        ent("a", "t2", 0, mins(20), .None),
+        // Still running: counted up to now.
+        ent("a", "t3", 0, .None, .None),
+    ]
+    // t1: 60 min estimate, 60 tracked; t2: 40 est, 20 tracked; t4 has no time in the range.
+    let done: Vec<(str, i64)> = [("t1", 60), ("t2", 40), ("t4", 30)]
+    let a = range_accuracy(done, es, 2 * RHR) ?? Accuracy { tasks: 0, actual_ms: 0, estimate_ms: 0, percent: 0 }
+    assert a.tasks == 2 && a.actual_ms == 80 * RM && a.estimate_ms == 100 * RM && a.percent == 80
+    let running: Vec<(str, i64)> = [("t3", 60)]
+    assert range_accuracy(running, es, 90 * RM) == .Some(Accuracy { tasks: 1, actual_ms: 90 * RM, estimate_ms: 60 * RM, percent: 150 })
+    let none: Vec<(str, i64)> = [("t4", 30)]
+    assert range_accuracy(none, es, 0).is_none()
+}

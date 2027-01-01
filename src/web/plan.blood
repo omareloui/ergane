@@ -1,0 +1,322 @@
+namespace ergane.web
+
+// The day plan (Phase 12): `/plan/{day}` and its writes. Days are local dates within
+// `PLAN_DAY_WINDOW` days of today; item ids are looked up inside the tenant scope, so another
+// user's ids are simply unknown (404). Every write answers `HX-Trigger: plan-changed` to htmx
+// (`#plan` re-fetches itself), plain forms a 303 back to the day. Checking an item never stops
+// the timer: checking the running task answers with a toast offering Stop.
+
+const ROUTE_PLAN_DAY: u32 = 110
+const ROUTE_PLAN_ADD: u32 = 111
+const ROUTE_PLAN_MOVE: u32 = 112
+const ROUTE_PLAN_ESTIMATE: u32 = 113
+const ROUTE_PLAN_CHECK: u32 = 114
+const ROUTE_PLAN_DELETE: u32 = 115
+/// No-JS fallback for `DELETE /plan/items/{id}`.
+const ROUTE_PLAN_DELETE_POST: u32 = 116
+const ROUTE_PLAN_RESTORE: u32 = 117
+const ROUTE_PLAN_CARRY: u32 = 118
+const ROUTE_PLAN_CARRY_DISMISS: u32 = 119
+const ROUTE_PLAN_TODAY: u32 = 120
+
+pub fn plan_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/plan", ROUTE_PLAN_TODAY)?
+    b.add(.Get, "/plan/{day}", ROUTE_PLAN_DAY)?
+    b.add(.Post, "/plan/{day}/items", ROUTE_PLAN_ADD)?
+    b.add(.Post, "/plan/items/{id}/move", ROUTE_PLAN_MOVE)?
+    b.add(.Post, "/plan/items/{id}/estimate", ROUTE_PLAN_ESTIMATE)?
+    b.add(.Post, "/plan/items/{id}/check", ROUTE_PLAN_CHECK)?
+    b.add(.Delete, "/plan/items/{id}", ROUTE_PLAN_DELETE)?
+    b.add(.Post, "/plan/items/{id}/delete", ROUTE_PLAN_DELETE_POST)?
+    b.add(.Post, "/plan/items/{id}/restore", ROUTE_PLAN_RESTORE)?
+    b.add(.Post, "/plan/{day}/carry", ROUTE_PLAN_CARRY)?
+    b.add(.Post, "/plan/{day}/carry/dismiss", ROUTE_PLAN_CARRY_DISMISS)?
+}
+
+pub fn is_plan_route(id: u32) -> bool {
+    id >= ROUTE_PLAN_DAY && id <= ROUTE_PLAN_TODAY
+}
+
+/// Answers a plan route inside the tenant scope.
+pub fn plan_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    match req.route_id {
+        ROUTE_PLAN_TODAY => {
+            let ut = user_time()?
+            see_other("/plan/${ergane.domain.format_date(ergane.domain.local_date(ut.tz, now))}")
+        }
+        ROUTE_PLAN_DAY => plan_show(req, nav, now)?
+        ROUTE_PLAN_ADD => plan_add(req, now)?
+        ROUTE_PLAN_MOVE => plan_move(req, now)?
+        ROUTE_PLAN_ESTIMATE => plan_estimate(req, now)?
+        ROUTE_PLAN_CHECK => plan_check(req, nav, now)?
+        ROUTE_PLAN_DELETE | ROUTE_PLAN_DELETE_POST => plan_remove(req, nav, now)?
+        ROUTE_PLAN_RESTORE => plan_restore(req, now)?
+        ROUTE_PLAN_CARRY => plan_carry(req, now)?
+        ROUTE_PLAN_CARRY_DISMISS => plan_dismiss(req, now)?
+        _ => not_found()
+    }
+}
+
+// --- Helpers ----------------------------------------------------------------------------------
+
+/// The `{day}` param when it's a date near today in the user's zone.
+priv fn path_day(req: http.Request, ut: UserTime, now: i64) -> Option<std.time.Date> {
+    let raw = req.param(0) ?? return .None
+    ergane.domain.parse_plan_day(raw, ergane.domain.local_date(ut.tz, now))
+}
+
+/// The `{id}` param's live plan item.
+priv fn path_item(req: http.Request) -> Option<ergane.store.tenant.PlanRow> needs { sql.Db } fails { sql.Error } {
+    let .Some(id) = path_id(req) else { return .None }
+    ergane.store.tenant.get_plan_item(id)?
+}
+
+/// htmx: an empty 200 telling `#plan` to refresh. Plain forms: back to the day.
+priv fn plan_changed(req: http.Request, day: str) -> http.Response {
+    if is_htmx(req) {
+        http.Response.empty(200).with_header("HX-Trigger", "plan-changed").with_header("Cache-Control", "no-store")
+    } else {
+        see_other("/plan/$day")
+    }
+}
+
+priv fn unprocessable(req: http.Request, text: str) -> http.Response {
+    refused(req, 422, "Can't do that", text)
+}
+
+/// Whether the 100-items cap refuses adding `task_id` to `day` (re-adding a planned task only
+/// moves it, so it always passes). Checked in `quota_refusal`.
+pub fn plan_full(day: str, task_id: Option<str>) -> bool needs { sql.Db } fails { sql.Error } {
+    if ergane.store.tenant.count_day_items(day)? < ergane.domain.MAX_PLAN_ITEMS { return false }
+    let .Some(t) = task_id else { return true }
+    for r in ergane.store.tenant.list_day(day)? {
+        if r.task_id == t { return false }
+    }
+    true
+}
+
+/// A plan day's cap check for `quota_refusal`: adds and carries (the day is `{day}`).
+pub fn plan_quota(req: http.Request) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if req.route_id != ROUTE_PLAN_ADD && req.route_id != ROUTE_PLAN_CARRY { return .None }
+    let .Some(day) = req.param(0) else { return .None }
+    let task: Option<str> = if req.route_id == ROUTE_PLAN_ADD { opt_field(form_pairs(req), "task_id") } else { .None }
+    if plan_full(day, task)? { .Some("This day has 100 planned tasks, the most Ergane allows.") } else { .None }
+}
+
+// --- Page -------------------------------------------------------------------------------------
+
+priv fn clock_of(tz: time.TimeZone, ms: i64) -> str {
+    ergane.domain.format_clock(ergane.domain.local_parts(tz, ms).1)
+}
+
+priv fn plan_show(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let ut = user_time()?
+    let .Some(date) = path_day(req, ut, now) else { return not_found() }
+    let s = ergane.store.tenant.get_settings()?
+    let (start_min, end_min): (i64, i64) = match s {
+        .Some(x) => (x.day_start_min, x.day_end_min)
+        .None => (480, 1320)
+    }
+    let today = ergane.domain.local_date(ut.tz, now)
+    let day = ergane.domain.format_date(date)
+    let bounds = ergane.domain.day_bounds(ut.tz, date, start_min, end_min)
+    let rows = ergane.store.tenant.list_day(day)?
+    let entries = ergane.store.tenant.entries_between(bounds.day_from, bounds.day_to)?
+    let spans: Vec<ergane.domain.TrackedSpan> = []
+    for e in entries {
+        spans.push(ergane.domain.TrackedSpan { task_id: e.task_id.clone(), start: e.started_at, end: e.ended_at })
+    }
+    let items: Vec<ergane.domain.PlanItemIn> = []
+    for r in rows {
+        items.push(ergane.domain.PlanItemIn { item_id: r.id.clone(), task_id: r.task_id.clone(), estimate_min: r.estimate(), done: r.done_at.is_some() })
+    }
+    let running: Option<ergane.domain.Running> = match ergane.store.tenant.running_entry()? {
+        .Some(e) => .Some(ergane.domain.Running { task_id: e.task_id.clone(), started_at: e.started_at })
+        .None => .None
+    }
+    let lay = ergane.domain.layout(items, ergane.domain.task_times(spans, now), running, now, bounds)
+    let blocks: Vec<ergane.views.PlanBlockView> = []
+    let n = lay.blocks.len()
+    let i: u64 = 0
+    for b in lay.blocks {
+        let .Some(r) = rows.get_cloned(i) else { break }
+        blocks.push(ergane.views.PlanBlockView {
+            item_id: b.item_id.clone(),
+            task_title: r.task_title.clone(),
+            project_name: r.project_name.clone(),
+            color: r.category_color.clone(),
+            start: clock_of(ut.tz, b.start),
+            end: clock_of(ut.tz, b.end),
+            state: ergane.domain.block_state_key(b.state),
+            estimate: ergane.domain.format_duration(b.estimate_ms),
+            estimated: b.estimated,
+            override_min: match r.estimate_min { .Some(m) => "$m", .None => "" },
+            actual: if b.actual_ms > 0 { ergane.domain.format_duration(b.actual_ms) } else { "" },
+            done: r.done_at.is_some(),
+            muted: r.project_archived_at.is_some(),
+            first: i == 0,
+            last: i + 1 == n,
+        })
+        i = i + 1
+    }
+    let unplanned: Vec<ergane.views.UnplannedView> = []
+    for t in lay.unplanned {
+        for e in entries {
+            if e.task_id != t.task_id { continue }
+            unplanned.push(ergane.views.UnplannedView { task_title: e.task_title.clone(), project_name: e.project_name.clone(), duration: ergane.domain.format_duration(t.total_ms) })
+            break
+        }
+    }
+    // Yesterday's leftovers, offered from today on until dismissed for this day.
+    let carry: i64 = if date >= today && ergane.store.tenant.carry_dismissed_day()? != .Some(day.clone()) {
+        let prev = ergane.domain.format_date(ergane.domain.add_days(date, -1))
+        ergane.store.tenant.carry_candidates(prev, day)?.len().to_i64()
+    } else { 0 }
+    let planned_ids: Vec<str> = [r.task_id.clone() for r in rows]
+    let tasks: Vec<(str, str, bool)> = []
+    for t in ergane.store.tenant.startable_tasks()? {
+        if planned_ids.contains(t.id) { continue }
+        tasks.push((t.id.clone(), "${t.project_name} · ${t.title}", false))
+    }
+    let projects: Vec<(str, str, bool)> = []
+    for p in ergane.store.tenant.list_projects(false)? {
+        projects.push((p.id.clone(), p.name.clone(), false))
+    }
+    let is_today = date == today
+    let view = ergane.views.PlanView {
+        day: day.clone(),
+        label: ergane.domain.format_day(date),
+        prev: ergane.domain.format_date(ergane.domain.add_days(date, -1)),
+        next: ergane.domain.format_date(ergane.domain.add_days(date, 1)),
+        is_today,
+        today: ergane.domain.format_date(today),
+        blocks,
+        unplanned,
+        planned: ergane.domain.format_duration(lay.planned_ms),
+        tracked: ergane.domain.format_duration(lay.tracked_ms),
+        remaining: ergane.domain.format_duration(lay.remaining_ms),
+        end_of_day: if is_today { .Some(ergane.domain.format_duration(lay.end_of_day_ms)) } else { .None },
+        carry,
+        tasks,
+        projects,
+    }
+    page_response(200, ergane.views.plan_page(view, nav))
+}
+
+// --- Writes -----------------------------------------------------------------------------------
+
+/// `POST /plan/{day}/items`: `task_id` (+ optional `estimate_min`), or quick-create with `title`
+/// + `project_id` + `estimate_min`.
+priv fn plan_add(req: http.Request, now: i64) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let ut = user_time()?
+    let .Some(date) = path_day(req, ut, now) else { return not_found() }
+    let day = ergane.domain.format_date(date)
+    let f = form_pairs(req)
+    let estimate = match ergane.domain.parse_estimate(field(f, "estimate_min")) {
+        .Ok(e) => e
+        .Err(e) => return unprocessable(req, e)
+    }
+    let .Some(item_id) = fresh_id() else { return server_error() }
+    let result = match opt_field(f, "task_id") {
+        .Some(task_id) => {
+            if !ergane.store.valid_id(task_id) { return not_found() }
+            ergane.store.tenant.add_plan_item(item_id, day, task_id, estimate, now)?
+        }
+        .None => {
+            let title = match ergane.domain.clean_name(field(f, "title"), "task title") {
+                .Ok(t) => t
+                .Err(e) => return unprocessable(req, e)
+            }
+            let project_id = opt_field(f, "project_id") ?? ""
+            if !ergane.store.valid_id(project_id) { return not_found() }
+            if ergane.store.tenant.count_tasks(project_id)? >= ergane.store.tenant.MAX_TASKS_PER_PROJECT {
+                return refused(req, 409, "Limit reached", "This project has 5,000 tasks, the most Ergane allows. Start a new project.")
+            }
+            let .Some(task_id) = fresh_id() else { return server_error() }
+            ergane.store.tenant.add_new_task(item_id, day, task_id, project_id, title, estimate, now)?
+        }
+    }
+    match result {
+        .Added | .Moved => plan_changed(req, day)
+        .Missing => not_found()
+        .Closed => unprocessable(req, "That task is done or archived, or its project is archived.")
+        .Full => refused(req, 409, "Limit reached", "This day has 100 planned tasks, the most Ergane allows.")
+    }
+}
+
+priv fn plan_move(req: http.Request, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(item) = path_item(req)? else { return not_found() }
+    let f = form_pairs(req)
+    let .Some(to) = ergane.domain.parse_move(field(f, "to"), field(f, "after")) else {
+        return unprocessable(req, "Move it up, down, to the top or bottom, or after another item.")
+    }
+    if !ergane.store.tenant.move_plan_item(item.id, to, now)? {
+        return unprocessable(req, "That item isn't on the same day.")
+    }
+    plan_changed(req, item.day)
+}
+
+priv fn plan_estimate(req: http.Request, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(item) = path_item(req)? else { return not_found() }
+    let estimate = match ergane.domain.parse_estimate(field(form_pairs(req), "estimate_min")) {
+        .Ok(e) => e
+        .Err(e) => return unprocessable(req, e)
+    }
+    if !ergane.store.tenant.set_plan_estimate(item.id, estimate, now)? { return not_found() }
+    plan_changed(req, item.day)
+}
+
+/// `POST /plan/items/{id}/check`: `done=1` checks (the task becomes done), `done=0` unchecks.
+priv fn plan_check(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(item) = path_item(req)? else { return not_found() }
+    let raw = field(form_pairs(req), "done")
+    let done = if raw == "1" { true } else if raw == "0" { false } else {
+        return unprocessable(req, "Check it off or back on.")
+    }
+    if !ergane.store.tenant.check_plan_item(item.id, done, now)? { return not_found() }
+    if done && is_htmx(req) {
+        if ergane.store.tenant.running_entry()? is .Some(r) {
+            if r.task_id == item.task_id {
+                return page_response(200, ergane.views.plan_done_running_toast(nav.csrf)).with_header("HX-Trigger", "plan-changed")
+            }
+        }
+    }
+    plan_changed(req, item.day)
+}
+
+priv fn plan_remove(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(item) = path_item(req)? else { return not_found() }
+    if !ergane.store.tenant.remove_plan_item(item.id, now)? { return not_found() }
+    if is_htmx(req) {
+        return page_response(200, ergane.views.plan_removed_toast(item.id, nav.csrf)).with_header("HX-Trigger", "plan-changed")
+    }
+    see_other("/plan/${item.day}")
+}
+
+priv fn plan_restore(req: http.Request, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(id) = path_id(req) else { return not_found() }
+    if !ergane.store.tenant.restore_plan_item(id, now)? { return not_found() }
+    let day = match ergane.store.tenant.get_plan_item(id)? {
+        .Some(r) => r.day.clone()
+        .None => ""
+    }
+    if day.is_empty() && !is_htmx(req) { return see_other("/plan") }
+    plan_changed(req, day)
+}
+
+/// `POST /plan/{day}/carry`: the day before's undone items, added to the end.
+priv fn plan_carry(req: http.Request, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let ut = user_time()?
+    let .Some(date) = path_day(req, ut, now) else { return not_found() }
+    let day = ergane.domain.format_date(date)
+    let _ = ergane.store.tenant.carry_plan(ergane.domain.format_date(ergane.domain.add_days(date, -1)), day, now)?
+    plan_changed(req, day)
+}
+
+priv fn plan_dismiss(req: http.Request, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let ut = user_time()?
+    let .Some(date) = path_day(req, ut, now) else { return not_found() }
+    let day = ergane.domain.format_date(date)
+    if !ergane.store.tenant.dismiss_carry(day, now)? { return not_found() }
+    plan_changed(req, day)
+}

@@ -218,6 +218,28 @@ Tests are `*_tests.blood` beside the code.
 - `led_hero(HeroView)` (`.card.glow.hero`, LED elapsed or today's total) renders the plain timer on
   `/track`; `/today` (Phase 13) reuses it. `ring(on, total)` is in `src/views/charts.blood`.
 
+## Estimates and day plan (Phase 12)
+
+- `tasks.estimate_min` (1..=1440, NULL = none), `profile.day_start_min/day_end_min` (working day,
+  local minutes; settings `<input type="time">`, end `00:00` = 1440), `profile.carry_dismissed_day`,
+  tenant `plan_items` (per local day `YYYY-MM-DD`, sparse `position` steps of 1024, per-day
+  `estimate_min` override, `done_at`, tombstone `deleted_at`). A task is planned once per day:
+  enforced in the write tx (`src/store/tenant/plan.blood`), re-adding moves it to the end.
+- Days in URLs go through `ergane.domain.parse_plan_day` (±400 days of today, else 404).
+- Layout is pure (`ergane.domain.layout` in `src/domain/plan.blood`): done at its tracked time,
+  running = active/overrun from its first start, the rest packed from `max(cursor, now)`, missed
+  on past days, no estimate = 30 min dashed. `tests/fixtures/plan_vectors.json` is the shared
+  fixture (Phase 14 runs it in `offline-core.js` too): change both sides together.
+- Routes in `src/web/plan.blood` (`/plan/{day}` is the plain page; Phase 13 folds it into
+  `/today`). Writes answer `HX-Trigger: plan-changed`; checking the running task keeps it running
+  and answers a Stop toast. Cap: 100 live items/day (`plan_quota` in `quota_refusal`).
+- Check sets the task `done`; uncheck reopens only a `done` task. Carry adds the day before's
+  undone open items (ids derived from item + day, so it never repeats).
+- The dock's estimate bar: today's plan override, else the task's estimate; `spent_ms` = the
+  task's finished time today before the running entry (`dock_estimate` in `src/web/tracking.blood`).
+- Estimate accuracy (`ergane.domain.range_accuracy`): Σ time in the range / Σ estimates over done
+  tasks with an estimate and time in the range; a dashboard chip for now (Phase 15 restyles).
+
 ## Upgrading Blood
 
 Releases break compatibility; never bump casually. On the `dev` branch:

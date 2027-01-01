@@ -52,13 +52,16 @@ pub struct Settings {
     pub max_timer_min: i64
     /// `system`, `dark` or `light` (validated by the caller).
     pub theme: str
+    /// The working day, local minutes after midnight (`ergane.domain.clean_day_bounds`).
+    pub day_start_min: i64 = 480
+    pub day_end_min: i64 = 1320
 }
 
 /// The settings, or `None` before the first login wrote the profile.
 pub fn get_settings() -> Option<Settings> needs { sql.Db } fails { sql.Error } {
     sql"""
         SELECT tz, week_start, pomo_work_min, pomo_short_break_min, pomo_long_break_min,
-          pomo_cycles_before_long, max_timer_min, theme
+          pomo_cycles_before_long, max_timer_min, theme, day_start_min, day_end_min
         FROM profile WHERE id = 1
         """.query_opt<Settings>()?
 }
@@ -73,10 +76,32 @@ pub fn update_settings(s: Settings, now: i64) -> bool needs { sql.Db } fails { s
     let cycles = s.pomo_cycles_before_long
     let max = s.max_timer_min
     let theme = s.theme.clone()
+    let day_start = s.day_start_min
+    let day_end = s.day_end_min
     sql"""
         UPDATE profile SET tz = $tz, week_start = $ws, pomo_work_min = $work,
           pomo_short_break_min = $short, pomo_long_break_min = $long,
-          pomo_cycles_before_long = $cycles, max_timer_min = $max, theme = $theme, updated_at = $now
+          pomo_cycles_before_long = $cycles, max_timer_min = $max, theme = $theme,
+          day_start_min = $day_start, day_end_min = $day_end, updated_at = $now
         WHERE id = 1
         """.exec()? > 0
+}
+
+/// The local day (`YYYY-MM-DD`) the carry-over prompt was dismissed for, if any.
+pub fn carry_dismissed_day() -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT carry_dismissed_day FROM profile WHERE id = 1".query_as<DismissedDay>()?
+    match rows.get_cloned(0) {
+        .Some(r) => r.carry_dismissed_day.clone()
+        .None => .None
+    }
+}
+
+/// Hides the carry-over prompt for `day` (validated by the caller). False without a profile.
+pub fn dismiss_carry(day: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE profile SET carry_dismissed_day = $day, updated_at = $now WHERE id = 1".exec()? > 0
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct DismissedDay {
+    carry_dismissed_day: Option<str>
 }

@@ -362,6 +362,27 @@ pub struct TaskFormView {
     pub allow_rate: bool
     pub currency: str
     pub error: Option<str>
+    /// Estimated minutes, `""` for none.
+    pub estimate: str
+}
+
+/// The estimate: chips (none, 15–90 min) plus a custom field, used when no chip is picked. A
+/// saved value that isn't a chip shows in the custom field with no chip picked.
+priv fn estimate_field(current: str) -> html.Html {
+    let chips: Vec<html.Html> = [html"<label><input type=\"radio\" name=\"estimate_min\" value=\"\" ${html.flag("checked", current.is_empty())}><span>None</span></label>"]
+    let is_chip = false
+    for m in ergane.domain.ESTIMATE_CHIPS {
+        let v = "$m"
+        if v == current { is_chip = true }
+        chips.push(html"<label><input type=\"radio\" name=\"estimate_min\" value=\"$v\" ${html.flag("checked", v == current)}><span>${ergane.domain.format_duration(m * ergane.domain.MS_PER_MIN)}</span></label>")
+    }
+    let custom = if is_chip { "" } else { current.clone() }
+    html"""
+        <fieldset class="col gap-2"><legend>Estimate</legend>
+        <div class="seg" role="radiogroup" aria-label="Estimate">$chips</div>
+        <input name="estimate_custom" value="$custom" inputmode="numeric" autocomplete="off" placeholder="Custom: 20, 2h, 1h30m" aria-label="Custom estimate">
+        </fieldset>
+        """
 }
 
 /// `/tasks/{id}/edit`.
@@ -385,6 +406,7 @@ pub fn task_edit_page(f: TaskFormView, nav: NavUser) -> html.Html {
         ${csrf_input(nav.csrf)}
         ${error_box(f.error)}
         <label class="field"><span>Title</span><input name="title" value="${f.title}" maxlength="120" required autocomplete="off"></label>
+        ${estimate_field(f.estimate)}
         $rate
         <label class="field"><span>Notes</span><textarea name="notes" rows="3" maxlength="4000">${f.notes}</textarea></label>
         <button type="submit" class="btn primary">Save</button>

@@ -15,6 +15,9 @@ pub struct SettingsView {
     pub push: bool
     /// `system`, `dark` or `light`.
     pub theme: str
+    /// The working day as `HH:MM` (the plan packs tasks inside it).
+    pub day_start: str = "08:00"
+    pub day_end: str = "22:00"
 }
 
 priv fn number_field(name: str, label: str, value: str, min: i64, max: i64) -> html.Html {
@@ -78,6 +81,13 @@ pub fn settings_page(s: SettingsView, nav: NavUser) -> html.Html {
         <span class="row gap-2"><select name="tz" id="tz" class="grow min-0">${Options { items: zones }}</select>
         <button type="button" class="btn" data-detect-tz="tz">Detect</button></span></label>
         <label class="field"><span>Week starts on</span><select name="week_start">${Options { items: weeks }}</select></label>
+        <fieldset class="col gap-3">
+        <legend>Working day</legend>
+        <div class="g-2 gap-3">
+        <label class="field"><span>Starts</span><input type="time" name="day_start" value="${s.day_start}" required></label>
+        <label class="field"><span>Ends</span><input type="time" name="day_end" value="${s.day_end}" required></label>
+        </div>
+        </fieldset>
         <fieldset class="col gap-3">
         <legend>Pomodoro</legend>
         <div class="g-2 gap-3">

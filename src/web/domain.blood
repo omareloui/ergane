@@ -610,6 +610,7 @@ priv fn task_and_project(req: http.Request) -> Option<(ergane.store.tenant.Task,
 priv fn task_form(t: ergane.store.tenant.Task, p: ergane.store.tenant.Project, title: str, notes: str, rate: str, error: Option<str>) -> ergane.views.TaskFormView {
     let e = ergane.domain.currency_exponent(p.currency) ?? 2
     ergane.views.TaskFormView {
+        estimate: match t.estimate_min { .Some(m) => "$m", .None => "" },
         rate_before: match t.rate_override { .Some(r) => ergane.domain.format_money_plain(r, e), .None => "" },
         id: t.id.clone(),
         project_id: p.id.clone(),
@@ -645,6 +646,13 @@ priv fn task_update(req: http.Request, nav: ergane.views.NavUser, now: i64) -> h
             return page_response(400, ergane.views.task_edit_page(view, nav))
         }
     }
+    let estimate = match ergane.domain.read_estimate(field(f, "estimate_min"), field(f, "estimate_custom")) {
+        .Ok(v) => v
+        .Err(e) => {
+            let view = task_form(t, p, title_raw, notes_raw, rate_raw, .Some(e))
+            return page_response(400, ergane.views.task_edit_page(view, nav))
+        }
+    }
     let retro = match read_retro(f, user_time()?.tz) {
         .Ok(r) => r
         .Err(e) => {
@@ -653,6 +661,9 @@ priv fn task_update(req: http.Request, nav: ergane.views.NavUser, now: i64) -> h
         }
     }
     if !ergane.store.tenant.update_task(t.id, title, notes, rate, now)? { return not_found() }
+    if estimate != t.estimate_min {
+        let _ = ergane.store.tenant.set_task_estimate(t.id, estimate, now)?
+    }
     if retro is .Some(r) {
         let _ = ergane.store.tenant.apply_task_rate(t.id, r, now)?
     }
@@ -707,8 +718,15 @@ priv fn settings_show(req: http.Request, nav: ergane.views.NavUser) -> http.Resp
         saved: query_flag(req, "saved"),
         push: nav.push,
         theme: s.theme.clone(),
+        day_start: ergane.domain.format_clock(s.day_start_min * 60),
+        day_end: day_end_text(s.day_end_min),
     }
     page_response(200, ergane.views.settings_page(view, nav))
+}
+
+/// The working day's end for `<input type="time">` (midnight = `00:00`).
+priv fn day_end_text(min: i64) -> str {
+    if min >= ergane.domain.MAX_ESTIMATE_MIN { "00:00" } else { ergane.domain.format_clock(min * 60) }
 }
 
 /// A real IANA zone: one of the offered ones, or any the server's tzdata has.
@@ -735,10 +753,24 @@ priv fn settings_save(req: http.Request, nav: ergane.views.NavUser, now: i64) ->
             }
         }
     }
+    // Both blank (an older form): keep the saved working day.
+    let keep_day = field(f, "day_start").trim().is_empty() && field(f, "day_end").trim().is_empty()
+    let saved: (i64, i64) = match ergane.store.tenant.get_settings()? {
+        .Some(c) => (c.day_start_min, c.day_end_min)
+        .None => (480, 1320)
+    }
+    let day_start: Option<i64> = if keep_day { .Some(saved.0) } else { ergane.domain.parse_day_minutes(field(f, "day_start"), false) }
+    let day_end: Option<i64> = if keep_day { .Some(saved.1) } else { ergane.domain.parse_day_minutes(field(f, "day_end"), true) }
+    let day_ok = match (day_start, day_end) {
+        (.Some(a), .Some(b)) => ergane.domain.check_day_bounds(a, b)
+        _ => false
+    }
     let error: Option<str> = if !zone_ok(tz) {
         .Some("Unknown time zone.")
     } else if bad_number {
         .Some("Enter whole numbers.")
+    } else if !day_ok {
+        .Some("The working day has to end after it starts (times like 08:00 and 22:00).")
     } else {
         .None
     }
@@ -756,6 +788,8 @@ priv fn settings_save(req: http.Request, nav: ergane.views.NavUser, now: i64) ->
             saved: false,
             push: nav.push,
             theme: ergane.domain.clean_theme(field(f, "theme")),
+            day_start: field(f, "day_start"),
+            day_end: field(f, "day_end"),
         }
         return page_response(400, ergane.views.settings_page(view, nav))
     }
@@ -772,6 +806,8 @@ priv fn settings_save(req: http.Request, nav: ergane.views.NavUser, now: i64) ->
         pomo_cycles_before_long: t.pomo_cycles_before_long,
         max_timer_min: t.max_timer_min,
         theme: ergane.domain.clean_theme(field(f, "theme")),
+        day_start_min: day_start ?? 480,
+        day_end_min: day_end ?? 1320,
     }
     if !ergane.store.tenant.update_settings(s, now)? { return not_found() }
     see_other("/settings?saved=1")

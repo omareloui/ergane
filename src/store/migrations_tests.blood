@@ -20,10 +20,10 @@ test "shared migrations apply on an empty database and are idempotent" {
 
 test "tenant migrations apply on an empty database and are idempotent" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        assert migrate_tenant()? == 6
+        assert migrate_tenant()? == 7
         assert migrate_tenant()? == 0
         assert table_names()? == [
-            "avatar", "categories", "clients", "profile", "projects", "push_pending", "sync_ops",
+            "avatar", "categories", "clients", "plan_items", "profile", "projects", "push_pending", "sync_ops",
             "tasks", "time_entries", "timer_sessions",
         ]
     }
