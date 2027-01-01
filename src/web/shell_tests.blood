@@ -86,14 +86,15 @@ test "the shell marks the current section and keeps the sync chip and toast" {
         ]
         for (path, tab) in sections {
             let page = body_text(get_as(path, s))
-            assert page.contains("<a href=\"$tab\" aria-current=\"page\">")
+            // More (/settings) opens the More sheet.
+            let more = if tab == "/settings" { " data-sheet=\"more-sheet\" aria-haspopup=\"dialog\"" } else { "" }
+            assert page.contains("<a href=\"$tab\"$more aria-current=\"page\">")
             assert page.contains("<nav class=\"rail\"") && page.contains("<nav class=\"tabbar\"")
             assert page.contains("x-data=\"syncStatus\"") && page.contains("<div id=\"toast\" aria-live=\"polite\">")
         }
-        let settings = body_text(get_as("/settings", s))
-        // More: clients, categories, account and sign out at the top of /settings.
-        assert settings.contains("href=\"/clients\"") && settings.contains("href=\"/categories\"")
-        assert settings.contains("action=\"/auth/logout\"")
+        // The More sheet lists the places the tab bar leaves out.
+        let today = body_text(get_as("/today", s))
+        assert today.contains("id=\"more-sheet\"") && today.contains("href=\"/clients\"") && today.contains("href=\"/categories\"")
     }
 }
 

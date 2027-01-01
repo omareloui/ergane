@@ -55,13 +55,27 @@ test "aria-current marks the page's section in the tab bar and rail" {
     assert p.contains("title=\"Projects\" aria-label=\"Projects\" aria-current=\"page\"")
     // Clients: its own rail item; More in the tab bar.
     let c = page("T", html.Html.empty(), .Some(nav_user("system", "clients"))).into_str()
-    assert c.contains("<a href=\"/settings\" aria-current=\"page\">")
+    assert c.contains("<a href=\"/settings\" data-sheet=\"more-sheet\" aria-haspopup=\"dialog\" aria-current=\"page\">")
     assert c.contains("title=\"Clients\" aria-label=\"Clients\" aria-current=\"page\"")
-    assert c.split("aria-current=\"page\"").len() == 3
+    // Rail, tab bar's More and the More sheet's row.
+    assert c.contains("<a class=\"row gap-3 py-3 fg\" href=\"/clients\" aria-current=\"page\">")
+    assert c.split("aria-current=\"page\"").len() == 4
     let t = page("T", html.Html.empty(), .Some(nav_user("system", "today"))).into_str()
     assert t.contains("<a href=\"/today\" aria-current=\"page\">")
     let none = page("T", html.Html.empty(), .Some(nav_user("system", ""))).into_str()
     assert !none.contains("aria-current")
+}
+
+test "More opens a sheet with the places the tab bar leaves out" {
+    let out = page("T", html.Html.empty(), .Some(nav_user("system", "today"))).into_str()
+    // A link to /settings without JS; app.js opens the sheet instead.
+    assert out.contains("<a href=\"/settings\" data-sheet=\"more-sheet\" aria-haspopup=\"dialog\"")
+    assert out.contains("<dialog class=\"sheet\" id=\"more-sheet\"")
+    for href in ["/entries", "/clients", "/categories", "/settings", "/settings/account"] {
+        assert out.contains("<a class=\"row gap-3 py-3 fg\" href=\"$href\"")
+    }
+    let public = page("T", html.Html.empty(), .None).into_str()
+    assert !public.contains("more-sheet")
 }
 
 test "icon renders a sprite reference for known names and nothing otherwise" {

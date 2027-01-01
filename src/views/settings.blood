@@ -35,26 +35,7 @@ priv fn theme_seg(theme: str) -> html.Html {
     html"<fieldset><legend>Theme</legend><div class=\"seg\" role=\"radiogroup\" aria-label=\"Theme\">$items</div></fieldset>"
 }
 
-/// One row of the More list.
-priv fn more_link(href: str, label: str, name: str) -> html.Html {
-    html"<li><a class=\"row gap-3 py-3 fg\" href=\"$href\">${icon(name)}<span class=\"grow\">$label</span>${icon("chevron-right")}</a></li>"
-}
-
-/// The More menu at the top of `/settings` on phones (the rail covers it on md+).
-priv fn more_menu(csrf: str) -> html.Html {
-    html"""
-        <nav class="card py-1 mb-4 md:hide" aria-label="More">
-        <ul class="divide">
-        ${more_link("/clients", "Clients", "users")}
-        ${more_link("/categories", "Categories", "tag")}
-        ${more_link("/settings/account", "Account and data", "settings")}
-        <li><form method="post" action="/auth/logout" class="py-2">${csrf_input(csrf)}<button type="submit" class="btn ghost w-full">Sign out</button></form></li>
-        </ul>
-        </nav>
-        """
-}
-
-/// `/settings`: the More menu (phones), theme, time zone, week start, pomodoro defaults, max
+/// `/settings`: theme, time zone, week start, pomodoro defaults, max
 /// timer length, notifications.
 pub fn settings_page(s: SettingsView, nav: NavUser) -> html.Html {
     let zones: Vec<(str, str, bool)> = []
@@ -72,7 +53,6 @@ pub fn settings_page(s: SettingsView, nav: NavUser) -> html.Html {
     let body = html"""
         <main>
         ${topbar("Settings", html.Html.empty())}
-        ${more_menu(nav.csrf)}
         $saved
         <form method="post" action="/settings" class="card col gap-4 mb-4">
         ${csrf_input(nav.csrf)}

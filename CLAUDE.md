@@ -209,7 +209,8 @@ Tests are `*_tests.blood` beside the code.
   never). The popover lives in the nearest `<dialog>` (modals make the rest inert) else `<body>`.
 - Shell (`src/views/layout.blood`): `.app` = `.rail` (md+) + `.page` + `.tabbar` (phones).
   `NavUser.section` (set by `nav_section` in `src/web/app.blood` from the route id) drives
-  `aria-current`; clients/categories/settings show as More (`/settings` lists them on phones).
+  `aria-current`; clients/categories/settings show as More, which opens `#more-sheet` (entries, clients,
+  categories, settings, account) on phones.
   Dashboard, entries, projects, clients and categories get the wide column on md+. On md+ the
   bottom padding sits on `.page`, not `.app`, so the sticky rail's grid row spans the full scroll.
 - Page headers: `topbar(title, actions)` (it also holds the sync chip); `back_link` above it.

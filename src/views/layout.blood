@@ -88,6 +88,7 @@ pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
             </div>
             </div>
             ${tabbar(u.section)}
+            ${more_sheet(u)}
             <div id="toast" aria-live="polite"></div>
             ${form_sheet()}
             </body>
@@ -168,7 +169,8 @@ priv fn rail(u: NavUser) -> html.Html {
         """
 }
 
-/// Phones: the bottom tab bar. More (`/settings`) also covers clients and categories.
+/// Phones: the bottom tab bar. More opens `#more-sheet` (app.js); without JS it goes to
+/// `/settings`.
 priv fn tabbar(section: str) -> html.Html {
     let more = if section == "settings" || section == "clients" || section == "categories" {
         "more"
@@ -180,8 +182,32 @@ priv fn tabbar(section: str) -> html.Html {
         <a href="/today" ${current(more, "today")}>${icon("today")}Today</a>
         <a href="/dashboard" ${current(more, "dashboard")}>${icon("chart")}Dashboard</a>
         <a href="/projects" ${current(more, "projects")}>${icon("folder")}Projects</a>
-        <a href="/settings" ${current(more, "more")}>${icon("more")}More</a>
+        <a href="/settings" data-sheet="more-sheet" aria-haspopup="dialog" ${current(more, "more")}>${icon("more")}More</a>
         </nav>
+        """
+}
+
+/// One row of the More sheet.
+priv fn more_row(href: str, label: str, name: str, section: str, item: str) -> html.Html {
+    html"<li><a class=\"row gap-3 py-3 fg\" href=\"$href\" ${current(section, item)}>${icon(name)}<span class=\"grow\">$label</span>${icon("chevron-right")}</a></li>"
+}
+
+/// Phones: the places the tab bar has no room for (the rail shows them on md+), opened by
+/// the tab bar's More.
+priv fn more_sheet(u: NavUser) -> html.Html {
+    let s = u.section.clone()
+    html"""
+        <dialog class="sheet" id="more-sheet" aria-labelledby="more-sheet-title">
+        <div class="row gap-2 mb-3"><h2 class="grow" id="more-sheet-title">More</h2>
+        <form method="dialog" class="inline"><button type="submit" class="btn ghost icon" aria-label="Close">${icon("close")}</button></form></div>
+        <ul class="divide">
+        ${more_row("/entries", "Entries", "clock", s, "entries")}
+        ${more_row("/clients", "Clients", "users", s, "clients")}
+        ${more_row("/categories", "Categories", "tag", s, "categories")}
+        ${more_row("/settings", "Settings", "settings", s, "settings")}
+        ${more_row("/settings/account", "Account and data", "users", s, "account")}
+        </ul>
+        </dialog>
         """
 }
 
