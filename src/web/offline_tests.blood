@@ -31,6 +31,8 @@ priv struct J {
     done: Option<bool> = .None
     items: Vec<str> = []
     tasks: Vec<str> = []
+    /// `pause`/`resume`: when.
+    at: Option<i64> = .None
 }
 
 priv fn jlist(v: Vec<str>) -> str {
@@ -62,7 +64,8 @@ priv fn op_json(j: J) -> str {
     let plan = if j.kind.starts_with("plan_") {
         ",\"item_id\":${jstr(j.item)},\"day\":${jstr(j.day)},\"position\":null,\"after_id\":${jstr(j.after)},\"estimate_min\":${jnum(j.est)},\"done\":$done,\"item_ids\":${jlist(j.items)},\"task_ids\":${jlist(j.tasks)}"
     } else { "" }
-    "{\"op_id\":\"${j.op}\",\"kind\":\"${j.kind}\",\"client_ts\":${j.ts},\"entry_id\":${jstr(j.entry)},\"task_id\":${jstr(j.task)},\"started_at\":${jnum(j.start)},\"ended_at\":${jnum(j.end)},\"note\":${jstr(j.note)},\"source\":${jstr(j.source)}$plan}"
+    let pause = if j.kind == "pause" || j.kind == "resume" { ",\"at\":${jnum(j.at)}" } else { "" }
+    "{\"op_id\":\"${j.op}\",\"kind\":\"${j.kind}\",\"client_ts\":${j.ts},\"entry_id\":${jstr(j.entry)},\"task_id\":${jstr(j.task)},\"started_at\":${jnum(j.start)},\"ended_at\":${jnum(j.end)},\"note\":${jstr(j.note)},\"source\":${jstr(j.source)}$plan$pause}"
 }
 
 priv fn batch(account: str, ops: Vec<J>) -> str {
@@ -148,9 +151,11 @@ test "the offline page is public, cacheable and holds no user data" {
         let page = body_text(r)
         assert page.contains("x-data=\"offline\"") && page.contains("/static/offline.js") && page.contains("/static/offline-core.js")
         assert page.contains("/static/flow.js") && page.contains("x-flow=\"clock\"") && page.contains("x-flow.text=\"runningCaption\"")
-        // The same dock as online: Pause queues a stop, Resume a start.
+        // The same dock as online: Pause queues a pause (Resume on it an unpause), the Resume row a
+        // start.
         assert page.contains("class=\"dock rel inset-0 vt-dock\"") && page.contains("x-show=\"hasDock\"")
         assert page.contains("x-on:click=\"resume\"") && page.contains("x-show=\"canPause\"")
+        assert page.contains("x-show=\"canPause\" x-on:click=\"pause\"") && page.contains("x-show=\"paused\" x-on:click=\"unpause\"")
         assert !page.contains("hx-headers") && !page.contains("_csrf")
         // The day plan (Phase 14): Alpine rows over IndexedDB; icons written out inside <template>.
         assert page.contains("aria-label=\"Day plan\"") && page.contains("x-for=\"b in blocks\"") && page.contains("x-dur=\"b.dur\"")
@@ -194,6 +199,67 @@ test "offline start and stop reach the server; replaying the batch changes nothi
         ])?
         assert statuses(again) == ["duplicate", "duplicate"]
         assert again.data.entries.len() == 1
+    }
+}
+
+test "offline pause and resume reach the server; stop and start end a paused entry at its pause" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, build) = website(s, csrf)?
+        let acct = snapshot_of(s)?.account
+        let t0 = ergane.store.now_ms()
+        advance_min(120)
+        // Offline: started 9:00, paused 9:10–9:30, paused again at 9:50; synced 11:00. Sent out
+        // of order: applied in client time order.
+        let r = sync_ok(s, csrf, acct, [
+            J { op: OP3, kind: "resume", ts: t0 + 30 * MIN_MS, entry: .Some(E1), at: .Some(t0 + 30 * MIN_MS) },
+            J { op: OP1, kind: "start", ts: t0, entry: .Some(E1), task: .Some(design.clone()), start: .Some(t0) },
+            J { op: OP2, kind: "pause", ts: t0 + 10 * MIN_MS, entry: .Some(E1), at: .Some(t0 + 10 * MIN_MS) },
+            J { op: OP4, kind: "pause", ts: t0 + 50 * MIN_MS, entry: .Some(E1), at: .Some(t0 + 50 * MIN_MS) },
+        ])?
+        assert statuses(r) == ["applied", "applied", "applied", "applied"]
+        let e = entry_in(r.data, E1) ?? fail std.NotFound {}
+        assert e.ended_at.is_none() && e.paused_at == .Some(t0 + 50 * MIN_MS) && e.paused_ms == 20 * MIN_MS
+        // The laptop sees it paused: Resume in the dock, the clock frozen at 30 min worked.
+        let bar = body_text(get_as("/timer/bar", s))
+        assert bar.contains("/timer/resume") && bar.contains("0:30:00")
+        // A repeated pause and a replay change nothing.
+        let again = sync_ok(s, csrf, acct, [
+            J { op: OP2, kind: "pause", ts: t0 + 10 * MIN_MS, entry: .Some(E1), at: .Some(t0 + 10 * MIN_MS) },
+            J { op: OP5, kind: "pause", ts: t0 + 55 * MIN_MS, entry: .Some(E1), at: .Some(t0 + 55 * MIN_MS) },
+        ])?
+        assert statuses(again) == ["duplicate", "ignored"]
+        // A stop at 10:30 of the entry paused at 9:50 ends it at the pause.
+        let stop = sync_ok(s, csrf, acct, [
+            J { op: "10000000000000000000000000000006", kind: "stop", ts: t0 + 90 * MIN_MS, entry: .Some(E1), end: .Some(t0 + 90 * MIN_MS) },
+        ])?
+        assert statuses(stop) == ["applied"]
+        let done = entry_in(stop.data, E1) ?? fail std.NotFound {}
+        assert done.ended_at == .Some(t0 + 50 * MIN_MS) && done.paused_at.is_none() && done.paused_ms == 20 * MIN_MS
+        // Pausing or resuming a stopped entry: ignored; an unknown one: rejected.
+        let late = sync_ok(s, csrf, acct, [
+            J { op: "10000000000000000000000000000007", kind: "pause", ts: t0 + 95 * MIN_MS, entry: .Some(E1), at: .Some(t0 + 95 * MIN_MS) },
+            J { op: "10000000000000000000000000000008", kind: "resume", ts: t0 + 96 * MIN_MS, entry: .Some(E3), at: .Some(t0 + 96 * MIN_MS) },
+        ])?
+        assert statuses(late) == ["ignored", "rejected"]
+
+        // An offline start while another entry is paused ends that one at its pause.
+        assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
+        let on = ergane.store.now_ms()
+        advance_min(5)
+        assert htmx_post("/timer/pause", s, csrf, "").status == 200
+        advance_min(10)
+        let sw = sync_ok(s, csrf, acct, [
+            J { op: "10000000000000000000000000000009", kind: "start", ts: on + 12 * MIN_MS, entry: .Some(E2), task: .Some(build.clone()), start: .Some(on + 12 * MIN_MS) },
+        ])?
+        assert statuses(sw) == ["applied"]
+        assert running_ids(sw.data) == [E2]
+        for x in sw.data.entries {
+            if x.started_at == on { assert x.ended_at == .Some(on + 5 * MIN_MS) && x.paused_at.is_none() }
+        }
     }
 }
 

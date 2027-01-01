@@ -26,6 +26,11 @@ pub fn is_session_route(id: u32) -> bool {
     id >= ROUTE_TASK_POMODORO && id <= ROUTE_PUSH_TEST
 }
 
+/// Session writes that start, stop or skip (htmx gets `timer-changed`).
+pub fn is_session_write(id: u32) -> bool {
+    id == ROUTE_TASK_POMODORO || id == ROUTE_TASK_COUNTDOWN || id == ROUTE_SESSION_STOP || id == ROUTE_SESSION_SKIP
+}
+
 /// Routes after which `timer_due` is rewritten from the tenant.
 pub fn touches_timer(id: u32) -> bool {
     id == ROUTE_TASK_POMODORO || id == ROUTE_TASK_COUNTDOWN || id == ROUTE_SESSION_STOP

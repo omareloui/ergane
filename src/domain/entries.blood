@@ -59,12 +59,17 @@ pub fn entry_earnings(rate: i64, billable: i64) -> Option<i64> {
     try x.checked_add(part / MS_PER_HOUR)
 }
 
-/// One entry for totals: `ended_at` `None` = running (counted up to `now`).
-@derive(Copy, Eq, Show)
+/// One entry for totals: `ended_at` `None` = running (counted up to `now`, or up to
+/// `paused_at` while paused). `paused_ms` = paused time already folded in by resumes;
+/// `effective_ms` = the stored working time of a finished entry (the virtual column).
+@derive(Eq, Show)
 pub struct Span {
     pub started_at: i64
     pub ended_at: Option<i64>
     pub rate: Option<i64>
+    pub paused_at: Option<i64> = .None
+    pub paused_ms: i64 = 0
+    pub effective_ms: Option<i64> = .None
 }
 
 /// Totals of a set of entries of one project.
@@ -77,10 +82,26 @@ pub struct Totals {
     pub earnings: Option<i64>
 }
 
-/// The end used for display: the stored one, or `now` for a running entry (never before start).
+/// The wall-clock end used for display and overlaps: the stored one, `paused_at` for a paused
+/// entry, or `now` for a running one (never before start).
 pub fn effective_end(s: Span, now: i64) -> i64 {
-    let end = s.ended_at ?? now
+    let end = s.ended_at ?? (s.paused_at ?? now)
     if end < s.started_at { s.started_at } else { end }
+}
+
+/// Working time of an entry: the stored `effective_ms` of a finished one, else the live
+/// `(paused_at ?? ended_at ?? now) - started_at - paused_ms`. Never negative; never traps.
+pub fn span_ms(s: Span, now: i64) -> i64 {
+    if s.ended_at.is_some() && s.effective_ms is .Some(e) { return if e < 0 { 0 } else { e } }
+    let end = s.paused_at ?? (s.ended_at ?? now)
+    live_ms(s.started_at, end, s.paused_ms)
+}
+
+/// `end - start - paused`, clamped at 0, with checked arithmetic.
+pub fn live_ms(start: i64, end: i64, paused: i64) -> i64 {
+    let wall = (try end.checked_sub(start)).ok() ?? 0
+    let d = (try wall.checked_sub(paused)).ok() ?? 0
+    if d < 0 { 0 } else { d }
 }
 
 /// Raw, billable (rounded per entry) and earned totals. Rates are each entry's snapshot.
@@ -89,7 +110,7 @@ pub fn sum_spans(spans: Vec<Span>, rounding_min: i64, now: i64) -> Totals {
     let billable: i64 = 0
     let earned: Option<i64> = .Some(0)
     for s in spans {
-        let d = effective_end(s, now) - s.started_at
+        let d = span_ms(s, now)
         let b = billable_ms(d, rounding_min)
         raw = (try raw.checked_add(d)).ok() ?? raw
         billable = (try billable.checked_add(b)).ok() ?? billable
@@ -108,7 +129,7 @@ pub fn sum_spans(spans: Vec<Span>, rounding_min: i64, now: i64) -> Totals {
 pub fn raw_total(spans: Vec<Span>, now: i64) -> i64 {
     let raw: i64 = 0
     for s in spans {
-        raw = (try raw.checked_add(effective_end(s, now) - s.started_at)).ok() ?? raw
+        raw = (try raw.checked_add(span_ms(s, now))).ok() ?? raw
     }
     raw
 }
@@ -151,9 +172,14 @@ pub fn cap_ms(max_timer_min: i64) -> i64 {
     std.num.clamp(max_timer_min, 1, 7 * 24 * 60) * MS_PER_MIN
 }
 
-/// Whether an entry started at `started_at` has run past the cap by `at`.
+/// Whether an entry started at `started_at` has run past the cap by `at` (no pause).
 pub fn over_cap(started_at: i64, at: i64, cap: i64) -> bool {
-    at - started_at > cap
+    over_cap_ms(live_ms(started_at, at, 0), cap)
+}
+
+/// Whether `effective` ms of working time is past the cap.
+pub fn over_cap_ms(effective: i64, cap: i64) -> bool {
+    effective > cap
 }
 
 // --- Parsing form input ---------------------------------------------------------------------

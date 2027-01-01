@@ -82,3 +82,54 @@ test "led hero: running clock with glow, else today's total" {
     let idle = led_hero(HeroView { timer: .None, total_ms: 5_400_000, caption: "Today", chip: "" }).into_str()
     assert !idle.contains("live") && idle.contains("1h 30m") && !idle.contains("chip")
 }
+
+/// Paused at `at_min` after `worked` of earlier pauses; rendered at `mins`.
+priv fn paused(mins: i64, at_min: i64, paused_min: i64) -> TimerBarView {
+    TimerBarView { paused_at: .Some(T0 + at_min * 60_000), paused_ms: paused_min * 60_000, ..running(mins, 600) }
+}
+
+test "paused dock: Resume instead of Pause, frozen clock and money" {
+    // Paused at 20 min with 5 min paused earlier: 15 min worked, whatever now is.
+    let p = paused(90, 20, 5)
+    let h = dock(view(.Some(p), .Some(hourly()), .Some(60)), "tok").into_str()
+    assert h.contains("action=\"/timer/resume\"") && h.contains("aria-label=\"Resume\"") && !h.contains("/timer/pause")
+    assert h.contains("Website · Paused") && h.contains("0:15:00")
+    let at = T0 + 20 * 60_000
+    assert h.contains("data-paused-at=\"$at\"") && h.contains("data-paused-ms=\"300000\"")
+    // 15 min billable at 25/h.
+    assert h.contains("6.25 USD")
+    // The estimate bar is frozen too.
+    assert h.contains("class=\"est\"") && h.contains("data-paused-at=\"$at\" aria-hidden")
+    // Running: Pause, no pause time.
+    let r = dock(view(.Some(running(10, 600)), .None, .None), "tok").into_str()
+    assert r.contains("action=\"/timer/pause\"") && !r.contains("/timer/resume") && r.contains("data-paused-at=\"\"")
+    assert !r.contains("Paused")
+}
+
+test "paused cap counts working time only" {
+    // 40 min wall clock, 20 of them paused: under a 30-min cap.
+    let p = TimerBarView { paused_ms: 20 * 60_000, ..running(40, 30) }
+    assert !dock(view(.Some(p), .None, .None), "tok").into_str().contains("forgot to stop")
+    let q = TimerBarView { paused_ms: 5 * 60_000, ..running(40, 30) }
+    assert dock(view(.Some(q), .None, .None), "tok").into_str().contains("forgot to stop")
+}
+
+test "starter: Pause while running, Resume while paused, none for a session" {
+    let projects: Vec<(str, str, bool)> = [("", "Project", true), ("p1", "Website", false)]
+    let run = starter(.Some(view(.Some(running(10, 600)), .None, .None)), projects, "tok").into_str()
+    assert run.contains("id=\"starter\"") && run.contains("action=\"/timer/pause\"") && run.contains("action=\"/timer/stop\"")
+    assert !run.contains("/timer/resume")
+    let p = starter(.Some(view(.Some(paused(30, 20, 0)), .None, .None)), projects, "tok").into_str()
+    assert p.contains("action=\"/timer/resume\"") && !p.contains("/timer/pause") && p.contains("action=\"/timer/stop\"")
+    let s = TimerBarView {
+        session: .Some(SessionBar { id: "s1", label: "Focus", pomodoro: true, on_break: false, cycle: 1, ends_at: T0 + 25 * 60_000, next_title: "Break" }),
+        ..running(5, 600)
+    }
+    let ss = starter(.Some(view(.Some(s), .None, .None)), projects, "tok").into_str()
+    assert !ss.contains("/timer/pause") && !ss.contains("/timer/resume")
+}
+
+test "led hero: a paused timer doesn't burn live" {
+    let h = led_hero(HeroView { timer: .Some(paused(60, 30, 0)), total_ms: 0, caption: "Design", chip: "Website" }).into_str()
+    assert !h.contains("live") && h.contains("0:30:00") && h.contains("x-data=\"timer\"")
+}

@@ -31,6 +31,14 @@ pub struct ReportEntry {
     pub started_at: i64
     pub ended_at: Option<i64>
     pub rate: Option<i64>
+    pub paused_at: Option<i64> = .None
+    pub paused_ms: i64 = 0
+    pub effective_ms: Option<i64> = .None
+}
+
+/// The entry as a `Span` (for `span_ms`).
+pub fn ReportEntry.span(e: ReportEntry) -> Span {
+    Span { started_at: e.started_at, ended_at: e.ended_at, rate: e.rate, paused_at: e.paused_at, paused_ms: e.paused_ms, effective_ms: e.effective_ms }
 }
 
 /// Counts and sums of a set of entries of projects in one currency.
@@ -71,8 +79,7 @@ pub fn Tally.earnings(t: Tally) -> Option<i64> {
 
 /// One entry: raw time up to `now`, billable after `p`'s rounding, earnings at its own rate.
 pub fn entry_tally(e: ReportEntry, p: ReportProject, now: i64) -> Tally {
-    let span = Span { started_at: e.started_at, ended_at: e.ended_at, rate: e.rate }
-    let raw = effective_end(span, now) - e.started_at
+    let raw = span_ms(e.span(), now)
     let billable = billable_ms(raw, p.rounding_min)
     let (earned, unrated): (i64, i64) = if p.billing == "hourly" {
         match e.rate {
@@ -511,8 +518,7 @@ pub fn chart(tz: time.TimeZone, week_start: i64, range: Range, projects: Vec<Rep
         let .Some(si) = project_series.lookup(e.project_id) else { continue }
         let bi = bar_index(unit, start, local_date(tz, e.started_at))
         if bi < 0 || bi >= count { continue }
-        let span = Span { started_at: e.started_at, ended_at: e.ended_at, rate: e.rate }
-        let raw = effective_end(span, now) - e.started_at
+        let raw = span_ms(e.span(), now)
         bump(mut cells, bi.to_u64() * width + si, raw)
     }
 
@@ -562,8 +568,7 @@ pub fn range_accuracy(done: Vec<(str, i64)>, entries: Vec<ReportEntry>, now: i64
         for e in entries {
             if e.task_id != id { continue }
             hit = true
-            let span = Span { started_at: e.started_at, ended_at: e.ended_at, rate: e.rate }
-            actual = sat_add(actual, effective_end(span, now) - e.started_at)
+            actual = sat_add(actual, span_ms(e.span(), now))
         }
         if hit { tasks.push(EstimatedTask { task_id: id.clone(), estimate_min: est, actual_ms: actual }) }
     }
@@ -576,8 +581,7 @@ pub fn range_accuracy(done: Vec<(str, i64)>, entries: Vec<ReportEntry>, now: i64
 pub fn entries_raw_ms(entries: Vec<ReportEntry>, now: i64) -> i64 {
     let total: i64 = 0
     for e in entries {
-        let span = Span { started_at: e.started_at, ended_at: e.ended_at, rate: e.rate }
-        total = sat_add(total, effective_end(span, now) - e.started_at)
+        total = sat_add(total, span_ms(e.span(), now))
     }
     total
 }

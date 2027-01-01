@@ -158,7 +158,7 @@ priv fn entries_show(req: http.Request, nav: ergane.views.NavUser, now: i64) -> 
     for c in ergane.store.tenant.list_clients(false)? {
         clients.push((c.id.clone(), c.name.clone(), c.id == client))
     }
-    let view = ergane.views.EntriesView { range, projects, clients, groups, more, self_url: base, start_projects }
+    let view = ergane.views.EntriesView { range, projects, clients, groups, more, start_projects }
     page_response(200, ergane.views.entries_page(view, nav))
 }
 

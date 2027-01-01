@@ -148,10 +148,26 @@
       done: fields.done == null ? null : !!fields.done,
       item_ids: fields.item_ids || null,
       task_ids: fields.task_ids || null,
+      at: fields.at == null ? null : fields.at,
     };
   }
 
   const isRunning = (e) => e.ended_at == null;
+
+  /**
+   * An entry's working time (like `ergane.domain.span_ms`): up to its end, its pause or `now`,
+   * minus the paused time already folded in. Never negative.
+   */
+  function entryMs(e, now) {
+    const end = e.ended_at != null ? e.ended_at : e.paused_at != null ? e.paused_at : now;
+    return Math.max(0, end - e.started_at - (e.paused_ms || 0));
+  }
+
+  /** Ends `e` at `at`, or at its pause when it paused before (no trailing pause is kept). */
+  function endAt(e, at) {
+    e.ended_at = e.paused_at != null && e.paused_at < at ? e.paused_at : at;
+    e.paused_at = null;
+  }
 
   /**
    * The device's entries after `op` (a new array; entries are not mutated). `pending` marks
@@ -172,7 +188,7 @@
         if (end == null) {
           for (const e of list) {
             if (isRunning(e) && e.started_at <= at) {
-              e.ended_at = at;
+              endAt(e, at);
               e.pending = true;
             }
           }
@@ -188,7 +204,7 @@
         const target = op.entry_id ? find(op.entry_id) : list.find((e) => isRunning(e) && e.started_at <= at);
         if (!target || at < target.started_at) return list;
         if (target.ended_at != null && target.ended_at <= at) return list;
-        target.ended_at = at;
+        endAt(target, at);
         target.updated_at = ts;
         target.pending = true;
         return list;
@@ -206,11 +222,33 @@
         const e = find(op.entry_id);
         if (!e || ts < (e.updated_at || 0)) return list;
         if (op.ended_at == null && e.ended_at != null) return list;
+        // Paused time stays only while the times are unchanged (like the server).
+        const same = e.started_at === op.started_at && (e.ended_at == null) === (op.ended_at == null)
+          && (op.ended_at == null || e.ended_at === op.ended_at);
+        if (!same) e.paused_ms = 0;
+        if (!(same && op.ended_at == null)) e.paused_at = null;
         Object.assign(e, {
           task_id: op.task_id, started_at: op.started_at, ended_at: op.ended_at, note: op.note,
           flagged: 0, updated_at: ts, pending: true,
         });
         list.sort((a, b) => b.started_at - a.started_at);
+        return list;
+      }
+      case "pause": {
+        const e = find(op.entry_id);
+        if (!e || !isRunning(e) || e.paused_at != null || op.at < e.started_at) return list;
+        e.paused_at = op.at;
+        e.updated_at = ts;
+        e.pending = true;
+        return list;
+      }
+      case "resume": {
+        const e = find(op.entry_id);
+        if (!e || !isRunning(e) || e.paused_at == null || op.at < e.paused_at) return list;
+        e.paused_ms = (e.paused_ms || 0) + (op.at - e.paused_at);
+        e.paused_at = null;
+        e.updated_at = ts;
+        e.pending = true;
         return list;
       }
       case "delete_entry": {
@@ -432,13 +470,16 @@
 
   const clampEstimate = (m) => clamp(m, 1, MAX_ESTIMATE_MIN);
 
-  /** Per-task totals of the day's entries (`{task_id, start, end|null}`), in order of first appearance. */
+  /**
+   * Per-task totals of the day's entries (`{task_id, start, end|null, paused_at?, paused_ms?}`),
+   * in order of first appearance. A paused one ends at `paused_at`; paused time doesn't count.
+   */
   function taskTimes(spans, now) {
     const out = [];
     for (const s of spans) {
-      const end0 = s.end == null ? now : s.end;
+      const end0 = s.end != null ? s.end : s.paused_at != null ? s.paused_at : now;
       const end = end0 < s.start ? s.start : end0;
-      const d = clamp(end - s.start, 0, MS_PER_DAY);
+      const d = clamp(end - s.start - (s.paused_ms || 0), 0, MS_PER_DAY);
       const t = out.find((x) => x.task_id === s.task_id);
       if (!t) {
         out.push({ task_id: s.task_id, first_start: s.start, last_end: end, total_ms: d });
@@ -453,7 +494,7 @@
 
   /**
    * Lays out a day plan: items `{item_id, task_id, estimate_min|null, done}` in order, the day's
-   * task times, the running entry `{task_id, started_at}` (or null), now and the day bounds
+   * task times, the running entry `{task_id, started_at, paused?}` (or null), now and the day bounds
    * `{day_from, day_to, start, end}`. Same rules and output as `ergane.domain.layout`.
    */
   function layout(items, tracked, running, now, b) {
@@ -477,7 +518,9 @@
         [start, end, state] = tt ? [tt.first_start, tt.last_end, "done"] : [cursor, cursor + est, "done"];
       } else if (isRunning) {
         const started = tt ? tt.first_start : running ? running.started_at : now;
-        [start, end, state] = [started, Math.max(started + est, now), actual > est ? "overrun" : "active"];
+        // Paused: the block ends at the pause (the tracked last end), not at now.
+        const liveEnd = running && running.paused ? (tt ? tt.last_end : started) : now;
+        [start, end, state] = [started, Math.max(started + est, liveEnd), actual > est ? "overrun" : "active"];
       } else if (past) {
         [start, end, state] = tt ? [tt.first_start, tt.last_end, "missed"] : [cursor, cursor + est, "missed"];
       } else {
@@ -706,7 +749,7 @@
     offsetAt, localDate, localClock, wallToUtc, addDay, formTimes,
     formatElapsed, formatLeft, formatDuration,
     billableMs, earnings, formatMoney,
-    MAX_PLAN_ITEMS, taskTimes, layout, dayBounds, prevDay, planDay, reorderIds, carryCandidates,
+    MAX_PLAN_ITEMS, entryMs, taskTimes, layout, dayBounds, prevDay, planDay, reorderIds, carryCandidates,
     applyPlanOp, applyPlanOps,
     themeOf, applyTheme,
   };

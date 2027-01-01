@@ -16,6 +16,20 @@ pub struct TimerBarView {
     pub cap_ms: i64
     /// The pomodoro/countdown this belongs to, if any.
     pub session: Option<SessionBar>
+    /// Paused time already folded in by resumes (not working time).
+    pub paused_ms: i64 = 0
+    /// Set while paused: the clock is frozen there.
+    pub paused_at: Option<i64> = .None
+}
+
+/// Working time so far: up to the pause (or now), minus earlier pauses.
+pub fn TimerBarView.worked_ms(t: TimerBarView) -> i64 {
+    ergane.domain.live_ms(t.started_at, t.paused_at ?? t.now, t.paused_ms)
+}
+
+/// Whether the plain timer is paused.
+pub fn TimerBarView.paused(t: TimerBarView) -> bool {
+    t.paused_at.is_some()
 }
 
 /// An active pomodoro or countdown as the bar shows it.
@@ -32,20 +46,34 @@ pub struct SessionBar {
 }
 
 priv fn timer_label(t: TimerBarView) -> str {
-    let ms = t.now - t.started_at
-    if ergane.domain.over_cap(t.started_at, t.now, t.cap_ms) {
+    let ms = t.worked_ms()
+    if ergane.domain.over_cap_ms(ms, t.cap_ms) {
         "Running ${ms / ergane.domain.MS_PER_HOUR}h — forgot to stop?"
     } else {
         ergane.domain.format_elapsed(ms)
     }
 }
 
+/// `id` (none when `""`) and, when `oob`, `hx-swap-oob="true"` (an out-of-band swap by id).
+priv fn id_attrs(id: str, oob: bool) -> html.Attrs {
+    let a = html.Attrs.new()
+    if !id.is_empty() { a = a.set("id", id) }
+    if oob { a = a.set("hx-swap-oob", "true") }
+    a
+}
+
 /// The ticking part: elapsed time, warning past the cap.
 priv fn timer_clock(t: TimerBarView, class: str) -> html.Html {
-    let over = ergane.domain.over_cap(t.started_at, t.now, t.cap_ms)
+    timer_clock_at(t, class, "", false)
+}
+
+/// `timer_clock` with an `id` (`""` = none), as an out-of-band swap when `oob`.
+priv fn timer_clock_at(t: TimerBarView, class: str, id: str, oob: bool) -> html.Html {
+    let over = ergane.domain.over_cap_ms(t.worked_ms(), t.cap_ms)
     let warn = if over { " warn" } else { "" }
+    let paused_at: str = match t.paused_at { .Some(p) => "$p", .None => "" }
     html"""
-        <span class="flow $class$warn" x-data="timer" data-started="${t.started_at}" data-now="${t.now}" data-cap="${t.cap_ms}" x-bind:class="cls" x-flow="label" role="timer">${timer_label(t)}</span>
+        <span class="flow $class$warn" x-data="timer" data-started="${t.started_at}" data-now="${t.now}" data-cap="${t.cap_ms}" data-paused-ms="${t.paused_ms}" data-paused-at="$paused_at" x-bind:class="cls" x-flow="label" role="timer" ${id_attrs(id, oob)}>${timer_label(t)}</span>
         """
 }
 
@@ -104,13 +132,14 @@ priv fn dock_dot(color: Option<str>) -> html.Html {
 
 /// Money earned so far by the running entry, ticking on the client.
 priv fn dock_money(t: TimerBarView, e: EarningsView) -> html.Html {
-    let billable = ergane.domain.billable_ms(t.now - t.started_at, e.rounding_min)
+    let paused_at: str = match t.paused_at { .Some(p) => "$p", .None => "" }
+    let billable = ergane.domain.billable_ms(t.worked_ms(), e.rounding_min)
     let now_text = match ergane.domain.entry_earnings(e.rate, billable) {
         .Some(m) => ergane.domain.format_money(m, e.currency)
         .None => ""
     }
     html"""
-        <small class="flow tnum fg-2" x-data="earn" data-started="${t.started_at}" data-now="${t.now}" data-rate="${e.rate}" data-currency="${e.currency}" data-minor="${e.minor}" data-round="${e.rounding_min}" x-flow="label">$now_text</small>
+        <small class="flow tnum fg-2" x-data="earn" data-started="${t.started_at}" data-now="${t.now}" data-rate="${e.rate}" data-currency="${e.currency}" data-minor="${e.minor}" data-round="${e.rounding_min}" data-paused-ms="${t.paused_ms}" data-paused-at="$paused_at" x-flow="label">$now_text</small>
         """
 }
 
@@ -118,16 +147,36 @@ priv fn dock_money(t: TimerBarView, e: EarningsView) -> html.Html {
 priv fn dock_estimate(v: DockView, t: TimerBarView) -> html.Html {
     let .Some(est) = v.estimate_min else { return html.Html.empty() }
     if est <= 0 { return html.Html.empty() }
-    html"<i class=\"est\" data-est=\"${est * ergane.domain.MS_PER_MIN}\" data-spent=\"${v.spent_ms}\" data-started=\"${t.started_at}\" data-now=\"${t.now}\" aria-hidden=\"true\"></i>"
+    let paused_at: str = match t.paused_at { .Some(p) => "$p", .None => "" }
+    html"<i class=\"est\" data-est=\"${est * ergane.domain.MS_PER_MIN}\" data-spent=\"${v.spent_ms}\" data-started=\"${t.started_at}\" data-now=\"${t.now}\" data-paused-ms=\"${t.paused_ms}\" data-paused-at=\"$paused_at\" aria-hidden=\"true\"></i>"
 }
 
-/// Round icon button in a form posting to `action` (htmx, no swap: `timer-changed` refreshes).
+/// Round icon button in a form posting to `action` (htmx, no swap: the answer's out-of-band
+/// fragments, or `timer-changed`, refresh what changed).
 priv fn dock_button(action: str, label: str, name: str, class: str, csrf: str) -> html.Html {
+    dock_button_at(action, label, name, class, csrf, "", false)
+}
+
+/// `dock_button` whose form has an `id` (`""` = none), as an out-of-band swap when `oob`.
+priv fn dock_button_at(action: str, label: str, name: str, class: str, csrf: str, id: str, oob: bool) -> html.Html {
     html"""
-        <form method="post" action="$action" hx-post="$action" hx-swap="none" class="inline">
+        <form method="post" action="$action" hx-post="$action" hx-swap="none" class="inline" ${id_attrs(id, oob)}>
         ${csrf_input(csrf)}<button type="submit" class="btn icon round $class" aria-label="$label">${icon(name)}</button>
         </form>
         """
+}
+
+/// Pause while the plain timer runs, Resume while it is paused.
+pub fn pause_toggle(t: TimerBarView, csrf: str) -> html.Html {
+    pause_toggle_at(t, csrf, "", false)
+}
+
+priv fn pause_toggle_at(t: TimerBarView, csrf: str, id: str, oob: bool) -> html.Html {
+    if t.paused() {
+        dock_button_at("/timer/resume", "Resume", "play", "primary", csrf, id, oob)
+    } else {
+        dock_button_at("/timer/pause", "Pause", "pause", "bg-3", csrf, id, oob)
+    }
 }
 
 /// Stop inside the session's tick ring (one tick per minute of the phase, lit as it passes).
@@ -167,11 +216,25 @@ priv fn dock_recent(recent: Vec<TaskPick>) -> (html.Html, html.Html) {
 }
 
 /// `#dock`: the floating timer dock on every signed-in page (always dark). Running timer: dot,
-/// task and project, elapsed, earnings (hourly), estimate bar, Pause and Stop. Pomodoro or
+/// task and project (`· Paused` while paused), elapsed, earnings (hourly), estimate bar,
+/// Pause (Resume while paused) and Stop. Pomodoro or
 /// countdown: phase caption, time left, tick ring around Stop, Skip on breaks. Nothing running:
 /// a Resume row for the task stopped last today (≤ 12 h ago), else no dock at all. Tapping the
-/// body or the handle expands recent tasks. Re-fetched from `/timer/bar` on `timer-changed`.
+/// body or the handle expands recent tasks. Re-fetched from `/timer/bar` on `timer-changed`;
+/// writes from `/entries` send it out of band instead (`dock_oob`).
 pub fn dock(v: DockView, csrf: str) -> html.Html {
+    let inner = dock_inner(v, csrf)
+    html"""
+        <div id="dock" hx-get="/timer/bar" hx-trigger="timer-changed from:body" hx-swap="outerHTML transition:true">$inner</div>
+        """
+}
+
+/// `#dock`'s content as an out-of-band swap (the `#dock` wrapper itself never changes).
+pub fn dock_oob(v: DockView, csrf: str) -> html.Html {
+    html"<div hx-swap-oob=\"innerHTML:#dock\">${dock_inner(v, csrf)}</div>"
+}
+
+priv fn dock_inner(v: DockView, csrf: str) -> html.Html {
     let (handle, list) = dock_recent(v.recent)
     let inner = match v.timer {
         .Some(t) => {
@@ -189,10 +252,11 @@ pub fn dock(v: DockView, csrf: str) -> html.Html {
                         .Some(e) => dock_money(t, e)
                         .None => html.Html.empty()
                     }
+                    let sub = if t.paused() { html"${t.project_name} · Paused" } else { html"${t.project_name}" }
                     (
-                        dock_label(t.task_title, html"${t.project_name}"),
+                        dock_label(t.task_title, sub),
                         html"<span class=\"col ai-e\">${timer_clock(t, "tnum fw-6")}$money</span>",
-                        html"${dock_button("/timer/pause", "Pause", "pause", "bg-3", csrf)}${dock_button("/timer/stop", "Stop", "stop", "danger", csrf)}",
+                        html"${pause_toggle(t, csrf)}${dock_button("/timer/stop", "Stop", "stop", "danger", csrf)}",
                     )
                 }
             }
@@ -223,9 +287,7 @@ pub fn dock(v: DockView, csrf: str) -> html.Html {
             .None => html.Html.empty()
         }
     }
-    html"""
-        <div id="dock" hx-get="/timer/bar" hx-trigger="timer-changed from:body" hx-swap="outerHTML transition:true">$inner</div>
-        """
+    inner
 }
 
 // --- LED hero ---------------------------------------------------------------------------------
@@ -246,13 +308,17 @@ pub struct HeroView {
 pub fn led_hero(v: HeroView) -> html.Html {
     let chip = if v.chip.is_empty() { html.Html.empty() } else { html"<p class=\"chip\">${v.chip}</p>" }
     match v.timer {
-        .Some(t) => html"""
-            <section class="card glow hero live vt-hero col ai-c gap-2 tc">
+        .Some(t) => {
+            // Paused: the glow calms down (no `live`).
+            let live = if t.paused() { "" } else { " live" }
+            html"""
+            <section class="card glow hero$live vt-hero col ai-c gap-2 tc">
             ${timer_clock(t, "led t-3xl")}
             <p class="fw-6">${v.caption}</p>
             $chip
             </section>
             """
+        }
         .None => html"""
             <section class="card glow hero vt-hero col ai-c gap-2 tc">
             <span class="flow led t-3xl">${ergane.domain.format_duration(v.total_ms)}</span>
@@ -271,9 +337,13 @@ priv fn session_caption(s: SessionBar) -> str {
 /// Time left in the phase, counting down on the client (Alpine `countdown`), which also alerts
 /// in the page when it reaches zero and then asks the bar to refresh.
 priv fn session_clock(s: SessionBar, task: str, now: i64, class: str) -> html.Html {
+    session_clock_at(s, task, now, class, "")
+}
+
+priv fn session_clock_at(s: SessionBar, task: str, now: i64, class: str, id: str) -> html.Html {
     let left = std.num.max(0i64, s.ends_at - now)
     html"""
-        <span class="flow $class" x-data="countdown" data-ends="${s.ends_at}" data-now="$now" data-session="${s.id}" data-title="${s.next_title}" data-body="$task" x-flow="label" role="timer">${ergane.domain.format_elapsed(left)}</span>
+        <span class="flow $class" x-data="countdown" data-ends="${s.ends_at}" data-now="$now" data-session="${s.id}" data-title="${s.next_title}" data-body="$task" x-flow="label" role="timer" ${id_attrs(id, false)}>${ergane.domain.format_elapsed(left)}</span>
         """
 }
 
@@ -398,21 +468,62 @@ pub struct DayGroup {
 /// more" (`more` = the next page's URL; htmx replaces the button with the next days).
 pub fn entry_days(groups: Vec<DayGroup>, more: Option<str>, csrf: str, show_project: bool) -> html.Html {
     let cards: Vec<html.Html> = []
-    for g in groups {
-        let rows: Vec<html.Html> = []
-        for e in g.items { rows.push(entry_row(e, csrf, show_project)) }
-        cards.push(html"""
-            <details class="card py-1" open data-day="${g.key}">
-            <summary class="row gap-2"><span class="grow fw-6 fg">${g.heading}</span><span class="tnum fw-6 fg">${g.total}</span>${icon("chevron-down")}</summary>
-            <ul class="divide b-t" hx-target="#toast" hx-swap="innerHTML">$rows</ul>
-            </details>
-            """)
-    }
+    for g in groups { cards.push(day_card(g, csrf, show_project)) }
     let more_btn = match more {
         .Some(u) => html"<a class=\"btn w-full\" href=\"$u\" hx-get=\"$u\" hx-target=\"this\" hx-swap=\"outerHTML\">Load more</a>"
         .None => html.Html.empty()
     }
     html"$cards$more_btn"
+}
+
+/// One day's card (`#day-KEY`, its total `#day-total-KEY`).
+priv fn day_card(g: DayGroup, csrf: str, show_project: bool) -> html.Html {
+    let rows: Vec<html.Html> = []
+    for e in g.items { rows.push(entry_row(e, csrf, show_project)) }
+    html"""
+        <details class="card py-1" open id="day-${g.key}" data-day="${g.key}">
+        <summary class="row gap-2"><span class="grow fw-6 fg">${g.heading}</span>${day_total(g, false)}${icon("chevron-down")}</summary>
+        <ul class="divide b-t" hx-target="#toast" hx-swap="innerHTML">$rows</ul>
+        </details>
+        """
+}
+
+priv fn day_total(g: DayGroup, oob: bool) -> html.Html {
+    html"<span class=\"tnum fw-6 fg\" ${id_attrs("day-total-${g.key}", oob)}>${g.total}</span>"
+}
+
+// --- Out-of-band updates of /entries ------------------------------------------------------------
+//
+// A write from `/entries` answers with just what changed (htmx `hx-swap-oob`), so the list never
+// re-renders (and never jumps). `at` is an htmx OOB swap spec, e.g. `beforebegin:#entry-ID`.
+
+/// Removes the element `selector` names (nothing when it isn't on the page).
+pub fn oob_delete(selector: str) -> html.Html {
+    html"<div hx-swap-oob=\"delete:$selector\"></div>"
+}
+
+/// An entry row (as `/entries` shows it) put at `at`.
+pub fn oob_row(e: EntryItem, csrf: str, at: str) -> html.Html {
+    html"<div hx-swap-oob=\"$at\">${entry_row(e, csrf, true)}</div>"
+}
+
+/// A whole day card (as `/entries` shows it) put at `at`.
+pub fn oob_day(g: DayGroup, csrf: str, at: str) -> html.Html {
+    html"<div hx-swap-oob=\"$at\">${day_card(g, csrf, true)}</div>"
+}
+
+/// A day's total, replacing the one on the page.
+pub fn oob_day_total(g: DayGroup) -> html.Html {
+    day_total(g, true)
+}
+
+/// "No entries in this range." appended to `#days`.
+pub fn oob_days_empty() -> html.Html {
+    html"<div hx-swap-oob=\"beforeend:#days\">${days_empty()}</div>"
+}
+
+priv fn days_empty() -> html.Html {
+    html"<p id=\"days-empty\" class=\"card fg-2\">No entries in this range.</p>"
 }
 
 /// What `/entries` shows.
@@ -423,38 +534,52 @@ pub struct EntriesView {
     pub clients: Vec<(str, str, bool)>
     pub groups: Vec<DayGroup>
     pub more: Option<str>
-    /// This page's URL (`#report` re-fetches it on `timer-changed`).
-    pub self_url: str
     /// The starter's project options (open projects, the filtered one picked).
     pub start_projects: Vec<(str, str, bool)>
 }
 
-/// The entries page's timer bar. Running: task, project, the ticking clock and Stop. Idle:
+/// The entries page's timer bar (`#starter`). Running: task, project, the ticking clock
+/// (`#starter-clock`), Pause/Resume (`#starter-toggle`) and Stop. Idle:
 /// "What are you working on?", a project and Start (`POST /timer/start` with `title` +
 /// `project_id` starts that project's open task of that title, creating it when there's none).
 pub fn starter(dock: Option<DockView>, projects: Vec<(str, str, bool)>, csrf: str) -> html.Html {
+    starter_at(dock, projects, csrf, false)
+}
+
+/// The whole starter as an out-of-band swap (its state or task changed).
+pub fn starter_oob(dock: DockView, projects: Vec<(str, str, bool)>, csrf: str) -> html.Html {
+    starter_at(.Some(dock.clone()), projects, csrf, true)
+}
+
+/// Just the running starter's clock and Pause/Resume, out of band (a pause or resume).
+pub fn starter_pause_oob(t: TimerBarView, csrf: str) -> html.Html {
+    html"${timer_clock_at(t, "led t-xl", "starter-clock", true)}${pause_toggle_at(t, csrf, "starter-toggle", true)}"
+}
+
+priv fn starter_at(dock: Option<DockView>, projects: Vec<(str, str, bool)>, csrf: str, oob: bool) -> html.Html {
     let timer: Option<TimerBarView> = match dock {
         .Some(d) => d.timer
         .None => .None
     }
     match timer {
         .Some(t) => {
-            let clock = match t.session {
-                .Some(s) => session_clock(s, t.task_title, t.now, "led t-xl")
-                .None => timer_clock(t, "led t-xl")
+            let (clock, toggle) = match t.session {
+                .Some(s) => (session_clock_at(s, t.task_title, t.now, "led t-xl", "starter-clock"), html.Html.empty())
+                .None => (timer_clock_at(t, "led t-xl", "starter-clock", false), pause_toggle_at(t, csrf, "starter-toggle", false))
             }
             html"""
-                <section id="starter" class="card row gap-3" aria-label="Timer">
+                <section class="card row gap-3" aria-label="Timer" ${id_attrs("starter", oob)}>
                 <span class="col grow min-0"><strong class="trunc">${t.task_title}</strong><a class="accent t-sm trunc" href="/projects/${t.project_id}">${t.project_name}</a></span>
                 $clock
-                ${dock_button("/timer/stop", "Stop", "stop", "danger", csrf)}
+                $toggle${dock_button("/timer/stop", "Stop", "stop", "danger", csrf)}
                 </section>
                 """
         }
         .None => {
-            if projects.len() <= 1 { return html.Html.empty() }
+            // No project to start on: an empty placeholder, so a later swap has a target.
+            if projects.len() <= 1 { return html"<div hidden ${id_attrs("starter", oob)}></div>" }
             html"""
-                <form id="starter" method="post" action="/timer/start" hx-post="/timer/start" hx-swap="none" class="card col md:row gap-3" aria-label="Start a timer">
+                <form method="post" action="/timer/start" hx-post="/timer/start" hx-swap="none" class="card col md:row gap-3" aria-label="Start a timer" ${id_attrs("starter", oob)}>
                 ${csrf_input(csrf)}<input type="hidden" name="back" value="/entries">
                 <input name="title" class="grow" maxlength="120" required autocomplete="off" placeholder="What are you working on?" aria-label="What are you working on?">
                 <span class="row gap-3 grow">
@@ -478,18 +603,18 @@ pub fn entries_page(v: EntriesView, nav: NavUser) -> html.Html {
         </div>
         """
     let list = if v.groups.is_empty() {
-        html"<p class=\"card fg-2\">No entries in this range.</p>"
+        days_empty()
     } else {
         entry_days(v.groups, v.more, nav.csrf, true)
     }
     let body = html"""
         <main>
         ${topbar("Entries", sheet_button("/entries/new", "Entry", "btn primary"))}
-        <div id="report" class="col gap-4" hx-get="${v.self_url}" hx-select="#report" hx-target="this" hx-swap="outerHTML transition:true" hx-trigger="timer-changed from:body" hx-disinherit="*">
+        <div id="report" class="col gap-4">
         ${starter(nav.dock.clone(), v.start_projects.clone(), nav.csrf)}
         ${range_seg("/entries", v.range, filters)}
         <h2 class="t-xs fw-6 upper fg-2">${ergane.domain.range_label(v.range)}</h2>
-        <div class="col gap-3">$list</div>
+        <div id="days" class="col gap-3">$list</div>
         </div>
         ${range_sheet("/entries", v.range)}
         </main>

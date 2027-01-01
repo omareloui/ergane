@@ -76,7 +76,8 @@ pub fn offline_page() -> html.Html {
         <span class="col grow min-0"><strong class="trunc" x-text="dockTitle"></strong><small class="fg-2 trunc" x-flow.text="runningCaption"></small></span>
         <span class="flow tnum fw-6" role="timer" x-show="hasRunning" x-flow="clock" x-bind:class="clockClass"></span></div>
         <button type="button" class="btn icon round bg-3" aria-label="Skip break" x-show="canSkip" x-on:click="skipBreak">${icon("chevron-right")}</button>
-        <button type="button" class="btn icon round bg-3" aria-label="Pause" x-show="canPause" x-on:click="stop">${icon("pause")}</button>
+        <button type="button" class="btn icon round bg-3" aria-label="Pause" x-show="canPause" x-on:click="pause">${icon("pause")}</button>
+        <button type="button" class="btn icon round primary" aria-label="Resume" x-show="paused" x-on:click="unpause">${icon("play")}</button>
         <button type="button" class="btn icon round danger" aria-label="Stop" x-show="hasRunning" x-on:click="stop">${icon("stop")}</button>
         <button type="button" class="btn icon round primary" aria-label="Resume" x-show="hasResume" x-on:click="resume">${icon("play")}</button>
         </div>

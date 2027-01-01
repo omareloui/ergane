@@ -1,0 +1,192 @@
+namespace ergane.web
+
+// Writes sent from `/entries` answer with out-of-band fragments of only what changed (live.blood):
+// never the `#report` region or the whole list. Helpers: app_tests, domain_tests, tracking_tests
+// (`to_day0`, `website`, `entry_ids`, `advance_min`), reports_tests (`manual`).
+
+const PAGE_URL: str = "http://127.0.0.1:3300/entries"
+
+/// An htmx POST sent from the page at `url` (`HX-Current-URL`).
+priv fn post_from(path: str, s: str, csrf: str, body: str, url: str) -> http.Response needs { http.App } {
+    http.call(.Post, path, "Cookie: $SESSION_COOKIE=$s\r\nOrigin: $ORIGIN\r\nHX-Request: true\r\nHX-Current-URL: $url\r\nContent-Type: application/x-www-form-urlencoded", "_csrf=$csrf&$body")
+}
+
+priv fn delete_from(path: str, s: str, csrf: str, url: str) -> http.Response needs { http.App } {
+    http.call(.Delete, path, "Cookie: $SESSION_COOKIE=$s\r\nOrigin: $ORIGIN\r\nHX-Request: true\r\nHX-Current-URL: $url\r\nX-CSRF-Token: $csrf")
+}
+
+priv fn get_from(path: str, s: str, url: str) -> http.Response needs { http.App } {
+    http.call(.Get, path, "Cookie: $SESSION_COOKIE=$s\r\nHX-Request: true\r\nHX-Current-URL: $url")
+}
+
+/// Nothing of the region or list re-render: no `#report`, no range control, no whole list.
+priv fn no_region(b: str) -> bool {
+    !b.contains("id=\"report\"") && !b.contains("id=\"days\"") && !b.contains("data-range-filter") && !b.contains("<main")
+}
+
+test "entries_query: only the /entries path, its query string" {
+    assert entries_query("http://h:3300/entries") == .Some("")
+    assert entries_query("https://h/entries?range=week&project=x#top") == .Some("range=week&project=x")
+    assert entries_query("/entries?x=1") == .Some("x=1")
+    assert entries_query("https://h/entries/new?x=1").is_none()
+    assert entries_query("https://h/entriesx").is_none()
+    assert entries_query("https://h/today?u=/entries").is_none()
+    assert entries_query("https://h").is_none()
+    assert entries_query("").is_none()
+}
+
+test "entries_query never traps" {
+    verify.property(seed: 11, trials: 500) { mut t =>
+        let s = t.utf8(120)
+        let a = entries_query(s)
+        let b = entries_query("https://h/entries?$s")
+        let c = entries_query("://$s/entries")
+        (a.is_none() || a.is_some()) && b.is_some() && (c.is_none() || c.is_some())
+    }
+}
+
+test "entries: timer writes answer only what changed, out of band" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (website, design, build) = website(s, csrf)?
+        manual(s, csrf, design, "2026-03-30", "07:00", "08:00")
+        let page = body_text(get_as("/entries", s))
+        let earlier = entry_ids(page).get_cloned(0) ?? fail std.NotFound {}
+        // The region doesn't re-fetch itself any more; days and totals have ids to swap.
+        assert !page.contains("hx-select=\"#report\" hx-target=\"this\"")
+        assert page.contains("id=\"days\"") && page.contains("id=\"day-2026-03-30\"") && page.contains("id=\"day-total-2026-03-30\"")
+
+        // Start (nothing was running): the dock and the starter, no rows.
+        let st = post_from("/timer/start", s, csrf, "title=Build&project_id=$website", PAGE_URL)
+        let sb = body_text(st)
+        assert st.status == 200 && st.header("HX-Trigger") == .Some("timer-saved")
+        assert sb.contains("hx-swap-oob=\"innerHTML:#dock\"") && sb.contains("aria-label=\"Timer\" id=\"starter\" hx-swap-oob=\"true\">")
+        assert no_region(sb) && !sb.contains("entry-") && !sb.contains("day-")
+
+        // Pause / resume: just the starter's clock and toggle, plus the dock.
+        advance_min(10)
+        let pa = post_from("/timer/pause", s, csrf, "", PAGE_URL)
+        let pb = body_text(pa)
+        assert pa.status == 200 && pa.header("HX-Trigger") == .Some("timer-saved")
+        assert pb.contains("id=\"starter-clock\" hx-swap-oob=\"true\"") && pb.contains("id=\"starter-toggle\" hx-swap-oob=\"true\"")
+        assert pb.contains("action=\"/timer/resume\"") && pb.contains("hx-swap-oob=\"innerHTML:#dock\"")
+        assert no_region(pb) && !pb.contains("id=\"starter\"") && !pb.contains("entry-") && !pb.contains("day-")
+        advance_min(5)
+        let rb = body_text(post_from("/timer/resume", s, csrf, "", PAGE_URL))
+        assert rb.contains("id=\"starter-toggle\" hx-swap-oob=\"true\"") && rb.contains("action=\"/timer/pause\"")
+        assert no_region(rb) && !rb.contains("id=\"starter\"") && !rb.contains("entry-")
+        advance_min(5)
+
+        // Stop: the idle starter, the finished row before the older one, the day's new total.
+        let sp = post_from("/timer/stop", s, csrf, "", PAGE_URL)
+        let spb = body_text(sp)
+        assert sp.status == 200 && sp.header("HX-Trigger") == .Some("timer-saved")
+        assert spb.contains("aria-label=\"Start a timer\" id=\"starter\" hx-swap-oob=\"true\">") && spb.contains("What are you working on?")
+        assert spb.contains("hx-swap-oob=\"beforebegin:#entry-$earlier\"") && spb.contains("<strong>Build</strong>")
+        // 1h manual + 15m worked (10 + 5, the pause doesn't count).
+        assert spb.contains("class=\"tnum fw-6 fg\" id=\"day-total-2026-03-30\" hx-swap-oob=\"true\">1h 15m</span>")
+        assert no_region(spb) && !spb.contains("<details")
+        // Nothing to pause: a 204, no fragments.
+        assert post_from("/timer/pause", s, csrf, "", PAGE_URL).status == 204
+        let listed = entry_ids(body_text(get_as("/entries", s)))
+        assert listed.len() == 2
+        let build_entry = listed.get_cloned(0) ?? fail std.NotFound {}
+        // It wasn't on the page (it was running): nothing to take out first.
+        assert spb.contains("id=\"entry-$build_entry\"") && !spb.contains("delete:")
+
+        // Start while one runs: that one's row joins the list (after the newer Build row).
+        advance_min(1)
+        assert post_from("/tasks/$design/start", s, csrf, "", PAGE_URL).status == 200
+        advance_min(20)
+        let sw = body_text(post_from("/tasks/$build/start", s, csrf, "", PAGE_URL))
+        assert sw.contains("aria-label=\"Timer\" id=\"starter\" hx-swap-oob=\"true\">") && sw.contains("<strong>Design</strong>")
+        assert sw.contains("hx-swap-oob=\"beforebegin:#entry-$build_entry\"") && sw.contains(">1h 35m</span>")
+        assert no_region(sw)
+
+        // Filtered out (another project, or another range): the row is never inserted.
+        advance_min(1)
+        let other = new_project(s, csrf, "name=Other&client_id=&category_id=&billing=hourly&currency=USD&hourly_rate=10&fixed_price=&rounding_min=0&notes=")?
+        let f = body_text(post_from("/timer/stop", s, csrf, "", "$PAGE_URL?project=$other"))
+        assert !f.contains("#day-") && !f.contains("entry-") && !f.contains("<strong>Build</strong>") && no_region(f)
+        assert f.contains("<option value=\"$other\" selected>")
+        advance_min(1)
+        assert post_from("/tasks/$build/start", s, csrf, "", PAGE_URL).status == 200
+        advance_min(1)
+        let old = body_text(post_from("/timer/stop", s, csrf, "", "$PAGE_URL?range=custom&from=2026-03-01&to=2026-03-02"))
+        assert !old.contains("entry-") && !old.contains("<strong>Build</strong>") && !old.contains("day-total")
+
+        // Other pages (and no page at all) keep `timer-changed` and an empty answer.
+        advance_min(1)
+        let today = post_from("/tasks/$build/start", s, csrf, "", "http://127.0.0.1:3300/today")
+        assert today.header("HX-Trigger") == .Some("timer-changed") && body_text(today).is_empty()
+        let bare = htmx_post("/timer/pause", s, csrf, "")
+        assert bare.header("HX-Trigger") == .Some("timer-changed") && body_text(bare).is_empty()
+        // Plain forms still redirect.
+        assert post_as("/timer/resume", s, csrf, "").status == 303
+
+        // Session writes from /entries answer the same way (the stopped timer's row, a starter).
+        advance_min(1)
+        let pomo = body_text(post_from("/tasks/$design/pomodoro", s, csrf, "", PAGE_URL))
+        assert pomo.contains("aria-label=\"Timer\" id=\"starter\" hx-swap-oob=\"true\">") && pomo.contains("x-data=\"countdown\"")
+        assert pomo.contains("hx-swap-oob=\"beforebegin:#entry-") && no_region(pomo)
+        // The dock's own refresh from /entries (a phase the scheduler ended): dock, starter and
+        // the last ended row, re-placed.
+        let bar = body_text(get_from("/timer/bar", s, PAGE_URL))
+        assert bar.contains("<div id=\"dock\" hx-get=\"/timer/bar\"") && bar.contains("aria-label=\"Timer\" id=\"starter\" hx-swap-oob=\"true\">")
+        assert bar.contains("hx-swap-oob=\"beforebegin:#entry-") && no_region(bar)
+        assert !body_text(get_from("/timer/bar", s, "http://127.0.0.1:3300/today")).contains("hx-swap-oob")
+    }
+}
+
+test "entries: delete and undo move one row and its day, out of band" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, _) = website(s, csrf)?
+        manual(s, csrf, design, "2026-03-30", "07:00", "08:00")
+        manual(s, csrf, design, "2026-03-30", "05:00", "05:30")
+        manual(s, csrf, design, "2026-03-27", "07:00", "08:00")
+        manual(s, csrf, design, "2026-03-20", "07:00", "08:00")
+        let ids = entry_ids(body_text(get_as("/entries", s)))
+        let newest = ids.get_cloned(0) ?? fail std.NotFound {}
+        let early = ids.get_cloned(1) ?? fail std.NotFound {}
+        let friday = ids.get_cloned(2) ?? fail std.NotFound {}
+
+        // A row of a day that keeps others: the toast, the row out, the day's total.
+        let d = delete_from("/entries/$newest", s, csrf, PAGE_URL)
+        let db = body_text(d)
+        assert d.status == 200 && d.header("HX-Trigger") == .Some("timer-saved")
+        assert db.contains("/entries/$newest/restore") && db.contains("hx-swap-oob=\"delete:#entry-$newest\"")
+        assert db.contains("class=\"tnum fw-6 fg\" id=\"day-total-2026-03-30\" hx-swap-oob=\"true\">30m</span>")
+        assert db.contains("hx-swap-oob=\"innerHTML:#dock\"") && no_region(db) && !db.contains("id=\"entry-")
+        // Undo: back before the older row of its day.
+        let r = post_from("/entries/$newest/restore", s, csrf, "", PAGE_URL)
+        let rb = body_text(r)
+        assert r.status == 200 && r.header("HX-Trigger") == .Some("timer-saved")
+        assert rb.contains("hx-swap-oob=\"beforebegin:#entry-$early\"") && rb.contains("id=\"entry-$newest\"")
+        assert rb.contains(">1h 30m</span>") && no_region(rb) && !rb.contains("<details")
+
+        // A day's only row: the whole day card goes, and comes back before the older day.
+        let gone = body_text(delete_from("/entries/$friday", s, csrf, PAGE_URL))
+        assert gone.contains("delete:#day-2026-03-27") && !gone.contains("days-empty") && no_region(gone)
+        let back = body_text(post_from("/entries/$friday/restore", s, csrf, "", PAGE_URL))
+        assert back.contains("hx-swap-oob=\"beforebegin:#day-2026-03-20\"") && back.contains("id=\"day-2026-03-27\"")
+        assert !back.contains("days-empty") && !back.contains("delete:") && no_region(back)
+
+        // The range's last entry: the empty note comes in; restoring takes it out again.
+        let week = "$PAGE_URL?range=custom&from=2026-03-27&to=2026-03-27"
+        let last = body_text(delete_from("/entries/$friday", s, csrf, week))
+        assert last.contains("delete:#day-2026-03-27") && last.contains("beforeend:#days") && last.contains("No entries in this range.")
+        let again = body_text(post_from("/entries/$friday/restore", s, csrf, "", week))
+        assert again.contains("hx-swap-oob=\"beforeend:#days\"") && again.contains("delete:#days-empty")
+
+        // Elsewhere the delete keeps `timer-changed`.
+        let t = delete_from("/entries/$friday", s, csrf, "http://127.0.0.1:3300/today")
+        assert t.header("HX-Trigger") == .Some("timer-changed") && !body_text(t).contains("hx-swap-oob")
+    }
+}

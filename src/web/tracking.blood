@@ -4,8 +4,9 @@ namespace ergane.web
 // with undo, review of forgotten timers) and a project's entries. Everything runs inside the
 // user's tenant scope, so another user's task or entry id is simply unknown (404).
 //
-// htmx actions answer `HX-Trigger: timer-changed`; the dock, /today's regions and the entries
-// list re-fetch themselves on it. Plain forms get a 303.
+// htmx actions answer `HX-Trigger: timer-changed`; the dock and /today's regions re-fetch
+// themselves on it. From `/entries` they answer out-of-band fragments instead (live.blood).
+// Plain forms get a 303.
 
 const ROUTE_TIMER_BAR: u32 = 40
 const ROUTE_TIMER_STOP: u32 = 41
@@ -22,6 +23,7 @@ const ROUTE_ENTRY_DELETE_POST: u32 = 50
 const ROUTE_ENTRY_RESTORE: u32 = 51
 const ROUTE_ENTRY_REVIEW: u32 = 52
 const ROUTE_TIMER_PAUSE: u32 = 53
+const ROUTE_TIMER_RESUME: u32 = 54
 
 /// Entries per page on a project's entries list.
 const ENTRIES_PAGE: i64 = 50
@@ -45,15 +47,17 @@ pub fn tracking_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/entries/{id}/restore", ROUTE_ENTRY_RESTORE)?
     b.add(.Post, "/entries/{id}/review", ROUTE_ENTRY_REVIEW)?
     b.add(.Post, "/timer/pause", ROUTE_TIMER_PAUSE)?
+    b.add(.Post, "/timer/resume", ROUTE_TIMER_RESUME)?
 }
 
-/// Routes that start or stop the plain timer (and so end any session).
+/// Routes that start, stop, pause or resume the plain timer (and so end any session).
 pub fn is_timer_route(id: u32) -> bool {
     id == ROUTE_TIMER_STOP || id == ROUTE_TIMER_START || id == ROUTE_TASK_START || id == ROUTE_TIMER_PAUSE
+        || id == ROUTE_TIMER_RESUME
 }
 
 pub fn is_tracking_route(id: u32) -> bool {
-    id >= ROUTE_TIMER_BAR && id <= ROUTE_TIMER_PAUSE
+    id >= ROUTE_TIMER_BAR && id <= ROUTE_TIMER_RESUME
 }
 
 /// Answers a tracking route inside the tenant scope.
@@ -62,6 +66,7 @@ pub fn tracking_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> 
         ROUTE_TIMER_BAR => page_response(200, dock_fragment(nav))
         ROUTE_TIMER_STOP => timer_stop(req, now)?
         ROUTE_TIMER_PAUSE => timer_pause(req, now)?
+        ROUTE_TIMER_RESUME => timer_resume(req, now)?
         ROUTE_TIMER_START => {
             let f = form_pairs(req)
             let id = opt_field(f, "task_id") ?? ""
@@ -77,7 +82,7 @@ pub fn tracking_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> 
         ROUTE_ENTRY_EDIT => entry_edit(req, nav)?
         ROUTE_ENTRY_UPDATE => entry_update(req, nav, now)?
         ROUTE_ENTRY_DELETE | ROUTE_ENTRY_DELETE_POST => entry_delete(req, nav, now)?
-        ROUTE_ENTRY_RESTORE => entry_restore(req, now)?
+        ROUTE_ENTRY_RESTORE => entry_restore(req, nav, now)?
         ROUTE_ENTRY_REVIEW => entry_review(req, now)?
         _ => not_found()
     }
@@ -128,6 +133,8 @@ pub fn bar_view(r: ergane.store.tenant.EntryRow, now: i64, cap: i64) -> ergane.v
         now,
         cap_ms: cap,
         session: .None,
+        paused_ms: r.paused_ms,
+        paused_at: r.paused_at,
     }
 }
 
@@ -233,7 +240,7 @@ priv fn dock_estimate(t: ergane.views.TimerBarView, day: str, from: i64, to: i64
 }
 
 priv fn span_of(r: ergane.store.tenant.EntryRow) -> ergane.domain.Span {
-    ergane.domain.Span { started_at: r.started_at, ended_at: r.ended_at, rate: r.rate }
+    r.span()
 }
 
 /// Entries as list items in `tz`, with overlap marks.
@@ -249,7 +256,7 @@ priv fn entry_items(rows: Vec<ergane.store.tenant.EntryRow>, tz: time.TimeZone, 
             .Some(e) => .Some(ergane.domain.format_clock(ergane.domain.local_parts(tz, e).1))
             .None => .None
         }
-        let raw = ergane.domain.effective_end(span_of(r), now) - r.started_at
+        let raw = ergane.domain.span_ms(span_of(r), now)
         let earnings: Option<str> = if r.billing == "hourly" {
             match r.rate {
                 .Some(rate) => match ergane.domain.entry_earnings(rate, ergane.domain.billable_ms(raw, r.rounding_min)) {
@@ -301,7 +308,7 @@ pub fn day_groups(rows: Vec<ergane.store.tenant.EntryRow>, tz: time.TimeZone, no
         }
         cur = .Some(d)
         if items.get_cloned(i) is .Some(it) { bucket.push(it) }
-        total = (try total.checked_add(ergane.domain.effective_end(span_of(r), now) - r.started_at)).ok() ?? total
+        total = (try total.checked_add(ergane.domain.span_ms(span_of(r), now))).ok() ?? total
         i = i + 1
     }
     if cur is .Some(c) { out.push(day_group(c, today, total, bucket)) }
@@ -406,17 +413,32 @@ priv fn timer_stop(req: http.Request, now: i64) -> http.Response needs { sql.Db 
     changed(req, "/today")
 }
 
-/// `POST /timer/pause`: stops the running plain-timer entry (a normal stop; Resume starts a new
-/// one). A pomodoro or countdown can't pause (409: use Stop). Nothing running is a no-op (204).
+/// `POST /timer/pause`: freezes the running plain-timer entry at `now` (`paused_at`); it stays
+/// running until Resume, Stop or another start. Already paused: unchanged (idempotent). A
+/// pomodoro or countdown can't pause (409: use Stop). Nothing running is a no-op (204).
 priv fn timer_pause(req: http.Request, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
     if ergane.store.tenant.active_session()?.is_some() {
         return refused(req, 409, "Can't pause", "A pomodoro or countdown can't pause. Stop it instead.")
     }
-    if ergane.store.tenant.running_entry()?.is_none() {
-        if !is_htmx(req) { return see_other("/today") }
-        return http.Response.status(204).with_header("Cache-Control", "no-store")
+    match ergane.store.tenant.pause_timer(now)? {
+        .NotRunning => nothing_to_do(req)
+        _ => changed(req, "/today")
     }
-    timer_stop(req, now)?
+}
+
+/// `POST /timer/resume`: continues the paused entry (the same one); the pause doesn't count.
+/// Nothing paused is a no-op (204).
+priv fn timer_resume(req: http.Request, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    match ergane.store.tenant.resume_timer(now)? {
+        .Changed => changed(req, "/today")
+        _ => nothing_to_do(req)
+    }
+}
+
+/// htmx: 204 (nothing to refresh). Plain forms: back to /today.
+priv fn nothing_to_do(req: http.Request) -> http.Response {
+    if !is_htmx(req) { return see_other("/today") }
+    http.Response.status(204).with_header("Cache-Control", "no-store")
 }
 
 // --- Shared with /today -------------------------------------------------------------------------
@@ -567,9 +589,14 @@ priv fn entry_edit(req: http.Request, nav: ergane.views.NavUser) -> http.Respons
     let (day, start_s) = ergane.domain.local_parts(ut.tz, e.started_at)
     // A day or longer can't be told apart from "ends tomorrow" with two clock times: show it as
     // start + duration instead.
+    // A paused-and-resumed entry shows its working time as the duration too (start + end still
+    // win when both are sent, and keep the pause while unchanged).
+    let worked = ergane.domain.span_ms(e.span(), 0)
     let (end, duration): (str, str) = match e.ended_at {
         .Some(x) => if x - e.started_at >= ergane.domain.MS_PER_DAY {
-            ("", duration_field(x - e.started_at))
+            ("", duration_field(worked))
+        } else if e.paused_ms > 0 {
+            (ergane.domain.format_clock(ergane.domain.local_parts(ut.tz, x).1), duration_field(worked))
         } else {
             (ergane.domain.format_clock(ergane.domain.local_parts(ut.tz, x).1), "")
         }
@@ -637,18 +664,39 @@ priv fn entry_update(req: http.Request, nav: ergane.views.NavUser, now: i64) -> 
 
 // --- Delete, undo, review ---------------------------------------------------------------------
 
-priv fn entry_delete(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+/// `DELETE /entries/{id}`: the undo toast. From `/entries` the row leaves out of band (with its
+/// day's total and the dock); elsewhere `timer-changed` refreshes the page's regions.
+priv fn entry_delete(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let .Some(e) = path_entry(req)? else { return not_found() }
+    let page = entries_page_of(req, now)?
+    let was_listed = match page {
+        .Some(p) => listed_on(p, e.id, e.started_at)?
+        .None => false
+    }
     if !ergane.store.tenant.delete_entry(e.id, now)? { return not_found() }
     if is_htmx(req) {
-        return page_response(200, ergane.views.deleted_toast(e.id, nav.csrf)).with_header("HX-Trigger", "timer-changed")
+        let toast = ergane.views.deleted_toast(e.id, nav.csrf)
+        if page is .Some(p) {
+            let dock = ergane.views.dock_oob(dock_view(now)?, nav.csrf)
+            return saved(html"$toast$dock${entry_oob(p, e.id, e.started_at, was_listed, nav.csrf, now)?}")
+        }
+        return page_response(200, toast).with_header("HX-Trigger", "timer-changed")
     }
     see_other("/today")
 }
 
-priv fn entry_restore(req: http.Request, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+/// `POST /entries/{id}/restore` (Undo). From `/entries` the row comes back out of band.
+priv fn entry_restore(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let .Some(id) = path_id(req) else { return not_found() }
     if !ergane.store.tenant.restore_entry(id, now)? { return not_found() }
+    if entries_page_of(req, now)? is .Some(p) {
+        if ergane.store.tenant.get_entry(id)? is .Some(e) {
+            let dock = dock_view(now)?
+            // Restored running (it was deleted while running): the starter shows it.
+            let starter = if e.ended_at.is_none() { ergane.views.starter_oob(dock, start_projects(p.project)?, nav.csrf) } else { html.Html.empty() }
+            return saved(html"${ergane.views.dock_oob(dock, nav.csrf)}$starter${entry_oob(p, e.id, e.started_at, false, nav.csrf, now)?}")
+        }
+    }
     changed(req, "/today")
 }
 

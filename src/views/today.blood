@@ -34,6 +34,8 @@ pub struct PlanBlockView {
     pub muted: bool
     /// Its task is the one running now.
     pub running: bool
+    /// ... and that timer is paused (its sliver doesn't grow).
+    pub paused: bool = false
     pub first: bool
     pub last: bool
     /// `08` when the rail shows this hour next to the block, else `""`.
@@ -202,7 +204,7 @@ pub fn block(b: PlanBlockView, i: u64, now_label: str, csrf: str) -> html.Html {
     let title = if b.done { html"<strong class=\"strike\">${b.task_title}</strong>" } else { html"<strong>${b.task_title}</strong>" }
     let guess = if b.estimated { html.Html.empty() } else { html"<span class=\"chip\" title=\"No estimate: 30 min assumed\">no estimate</span>" }
     let initial = first_char(b.project_name)
-    let run: i64 = if b.running { 1 } else { 0 }
+    let run: i64 = if b.running && !b.paused { 1 } else { 0 }
     let sliver = if b.state == "active" || b.state == "overrun" {
         html"<i data-act=\"${b.actual_ms}\" data-est=\"${b.estimate_ms}\" data-run=\"$run\"></i>"
     } else { html.Html.empty() }

@@ -28,12 +28,15 @@ priv struct PVSpan {
     task_id: str
     start: i64
     end: Option<i64>
+    paused_at: Option<i64> = .None
+    paused_ms: i64 = 0
 }
 
 @derive(std.Json, Eq, Show)
 priv struct PVRunning {
     task_id: str
     started_at: i64
+    paused: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -85,10 +88,10 @@ priv fn run_case(c: PVCase) -> DayLayout {
     }
     let spans: Vec<TrackedSpan> = []
     for s in c.spans {
-        spans.push(TrackedSpan { task_id: s.task_id.clone(), start: s.start, end: s.end })
+        spans.push(TrackedSpan { task_id: s.task_id.clone(), start: s.start, end: s.end, paused_at: s.paused_at, paused_ms: s.paused_ms })
     }
     let running: Option<Running> = match c.running {
-        .Some(r) => .Some(Running { task_id: r.task_id.clone(), started_at: r.started_at })
+        .Some(r) => .Some(Running { task_id: r.task_id.clone(), started_at: r.started_at, paused: r.paused })
         .None => .None
     }
     let b = DayBounds { day_from: c.bounds.day_from, day_to: c.bounds.day_to, start: c.bounds.start, end: c.bounds.end }

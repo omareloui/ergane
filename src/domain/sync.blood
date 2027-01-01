@@ -38,6 +38,8 @@ pub struct RawOp {
     /// `plan_carry`: the new item ids, one per carried task, and those tasks, in order.
     pub item_ids: Option<Vec<str>> = .None
     pub task_ids: Option<Vec<str>> = .None
+    /// `pause`/`resume`: when the user pressed it.
+    pub at: Option<i64> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -60,6 +62,10 @@ pub enum OpKind {
     UpdateEntry
     /// Delete an entry (last write wins).
     DeleteEntry
+    /// Pause the running entry `entry_id` at `at` (its clock freezes there).
+    Pause
+    /// Resume the paused entry `entry_id` at `at` (the pause is folded into `paused_ms`).
+    Resume
     /// Plan `task_id` on `day` as item `item_id` (a task planned already moves instead).
     PlanAdd
     /// Move item `item_id` right after `after_id` (empty = to the top).
@@ -88,6 +94,8 @@ pub fn parse_op_kind(s: str) -> Option<OpKind> {
     if s == "create_entry" { return .Some(.CreateEntry) }
     if s == "update_entry" { return .Some(.UpdateEntry) }
     if s == "delete_entry" { return .Some(.DeleteEntry) }
+    if s == "pause" { return .Some(.Pause) }
+    if s == "resume" { return .Some(.Resume) }
     if s == "plan_add" { return .Some(.PlanAdd) }
     if s == "plan_move" { return .Some(.PlanMove) }
     if s == "plan_estimate" { return .Some(.PlanEstimate) }
@@ -125,6 +133,8 @@ pub struct SyncOp {
     pub done: bool = false
     /// `PlanCarry`: (new item id, task id) pairs, in order.
     pub carry: Vec<(str, str)> = []
+    /// `Pause`/`Resume`: when.
+    pub at: i64 = 0
 }
 
 /// One op of a batch after checking.
@@ -225,6 +235,11 @@ pub fn check_op(r: RawOp, now: i64) -> Checked {
             .Good(SyncOp { op_id: id, kind, client_ts: r.client_ts, entry_id, task_id, started_at: s, ended_at: r.ended_at, note, source })
         }
         .DeleteEntry => .Good(SyncOp { op_id: id, kind, client_ts: r.client_ts, entry_id, task_id: "", started_at: 0, ended_at: .None, note: .None, source: "" })
+        .Pause | .Resume => {
+            let .Some(at) = r.at else { return bad(id, "no time") }
+            if !time_ok(at, now) { return bad(id, "bad time") }
+            .Good(SyncOp { op_id: id, kind, client_ts: r.client_ts, entry_id, task_id: "", started_at: 0, ended_at: .None, note: .None, source: "", at })
+        }
         _ => bad(id, "unknown kind")
     }
 }

@@ -215,3 +215,60 @@ test "concurrent starts on two connections to the same file leave one running" {
         }
     }
 }
+
+test "pause freezes, resume folds the pause, stop ends at the pause; reports count working time" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed()?
+        assert pause_timer(0)? == .NotRunning
+        assert resume_timer(0)? == .NotRunning
+        assert start_timer("e1", "t1", 0, CAP)? == .Started
+        assert resume_timer(HOUR / 2)? == .Unchanged
+        assert pause_timer(HOUR)? == .Changed
+        assert pause_timer(HOUR + 60_000)? == .Unchanged
+        let p = entry("e1")?
+        assert p.paused_at == .Some(HOUR) && p.ended_at.is_none() && p.effective_ms.is_none()
+        assert ergane.domain.span_ms(p.span(), 5 * HOUR) == HOUR
+        // Paused for an hour, then 30 more minutes of work.
+        assert resume_timer(2 * HOUR)? == .Changed
+        let r = entry("e1")?
+        assert r.paused_at.is_none() && r.paused_ms == HOUR
+        assert pause_timer(2 * HOUR + HOUR / 2)? == .Changed
+        // Stop while paused: at the pause, not at now.
+        let s = stop_timer(4 * HOUR, CAP)? ?? fail std.NotFound {}
+        assert s.id == "e1" && !s.flagged
+        let done = entry("e1")?
+        assert done.ended_at == .Some(2 * HOUR + HOUR / 2) && done.paused_at.is_none() && done.effective_ms == .Some(HOUR + HOUR / 2)
+        // Reports earn 1.5 h at 25.00, not 2.5 h.
+        let rows = report_entries(0, 10 * HOUR)?
+        let proj = report_project("p1")? ?? fail std.NotFound {}
+        let e = rows.get_cloned(0) ?? fail std.NotFound {}
+        let t = ergane.domain.entry_tally(e, proj, 10 * HOUR)
+        assert t.raw_ms == HOUR + HOUR / 2 && t.earned == 3750
+        assert project_spans("p1", 0, 10 * HOUR)?.len() == 1
+        assert ergane.domain.sum_spans(project_spans("p1", 0, 10 * HOUR)?, 0, 10 * HOUR).raw_ms == HOUR + HOUR / 2
+    }
+}
+
+test "starting another timer ends a paused one at its pause; the cap counts working time" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed()?
+        assert start_timer("e1", "t1", 0, CAP)? == .Started
+        assert pause_timer(HOUR)? == .Changed
+        assert start_timer("e2", "t2", 3 * HOUR, CAP)? == .Started
+        let a = entry("e1")?
+        assert a.ended_at == .Some(HOUR) && a.paused_at.is_none() && a.effective_ms == .Some(HOUR)
+        assert running_count()? == 1
+        // 11 h wall clock with 2 h paused: 9 h worked, under the 10 h cap.
+        assert pause_timer(4 * HOUR)? == .Changed
+        assert resume_timer(6 * HOUR)? == .Changed
+        let s = stop_timer(14 * HOUR, CAP)? ?? fail std.NotFound {}
+        assert !s.flagged && entry("e2")?.flagged == 0 && entry("e2")?.effective_ms == .Some(9 * HOUR)
+        // Editing the times drops the pause (typed times win); editing only the note keeps it.
+        let f = EntryFields { task_id: "t2", started_at: 3 * HOUR, ended_at: .Some(14 * HOUR), rate: .Some(4000), note: .Some("n") }
+        assert update_entry("e2", f, 15 * HOUR)?
+        assert entry("e2")?.paused_ms == 2 * HOUR
+        let g = EntryFields { task_id: "t2", started_at: 3 * HOUR, ended_at: .Some(13 * HOUR), rate: .Some(4000), note: .None }
+        assert update_entry("e2", g, 16 * HOUR)?
+        assert entry("e2")?.paused_ms == 0 && entry("e2")?.effective_ms == .Some(10 * HOUR)
+    }
+}

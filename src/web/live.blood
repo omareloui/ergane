@@ -1,0 +1,204 @@
+namespace ergane.web
+
+// Minimal updates of `/entries`. A timer, session or entry write sent from that page (htmx tells
+// us with `HX-Current-URL`) answers with out-of-band fragments of just what changed — the dock,
+// the starter (or only its clock and Pause/Resume), the one entry row that finished or went away
+// and its day's total — instead of `timer-changed`, which would re-fetch whole regions and make
+// the page jump. It answers `HX-Trigger: timer-saved` instead, so the offline snapshot still
+// refreshes. Other pages keep `timer-changed`.
+
+/// Longest `HX-Current-URL` we look at.
+const MAX_CURRENT_URL: u64 = 4096
+
+/// The `/entries` page an htmx request came from: its range and filters, in the user's zone.
+pub struct EntriesPage {
+    pub range: ergane.domain.Range
+    pub project: str
+    pub client: str
+    pub ut: UserTime
+}
+
+/// The query string of `url` when its path is exactly `/entries` (`""` without one), else
+/// `None`. `url` is absolute (`https://host/entries?…`) or a path.
+pub fn entries_query(url: str) -> Option<str> {
+    if url.len() > MAX_CURRENT_URL { return .None }
+    // Every separator is ASCII, so each slice starts and ends on a char boundary.
+    let rest: str = match (try url.find("://")).ok() {
+        .Some(i) => url[i + 3..].clone()
+        .None => url.clone()
+    }
+    let slash = rest.find("/") ?? return .None
+    let path_q = rest[slash..].clone()
+    let hash = path_q.find("#") ?? path_q.len()
+    let pq = path_q[..hash].clone()
+    let qm = pq.find("?") ?? pq.len()
+    if pq[..qm].clone() != "/entries" { return .None }
+    if qm >= pq.len() { return .Some("") }
+    .Some(pq[qm + 1..].clone())
+}
+
+/// The `/entries` page `req` (htmx) was sent from, else `None`.
+pub fn entries_page_of(req: http.Request, now: i64) -> Option<EntriesPage> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if !is_htmx(req) { return .None }
+    let url = req.header("HX-Current-URL") ?? return .None
+    let q = entries_query(url) ?? return .None
+    let pairs = http.Form.parse(q)
+    let ut = user_time()?
+    let range = ergane.domain.read_range(ut.tz, ut.week_start, field(pairs, "range"), field(pairs, "from"), field(pairs, "to"), field(pairs, "at"), .All, now)
+    let project = field(pairs, "project")
+    let client = field(pairs, "client")
+    .Some(EntriesPage {
+        range,
+        project: if ergane.store.valid_id(project) { project } else { "" },
+        client: if ergane.store.valid_id(client) { client } else { "" },
+        ut,
+    })
+}
+
+/// The starter's project options: open projects, `project` picked.
+pub fn start_projects(project: str) -> Vec<(str, str, bool)> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<(str, str, bool)> = [("", "Project", project.is_empty())]
+    for p in ergane.store.tenant.list_projects(false)? {
+        out.push((p.id.clone(), p.name.clone(), p.id == project))
+    }
+    out
+}
+
+/// Session writes that start, stop or skip (they answer `timer-changed`).
+priv fn is_live_write(req: http.Request) -> bool {
+    is_htmx(req) && req.method() is .Post && (is_timer_route(req.route_id) || is_session_write(req.route_id))
+}
+
+/// Runs a tracking or session route. From `/entries`, a successful timer write (and the dock's
+/// own refresh) answers with out-of-band fragments instead of `timer-changed`.
+pub fn timer_routes(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let tracking = is_tracking_route(req.route_id)
+    let write = is_live_write(req)
+    let bar = req.route_id == ROUTE_TIMER_BAR && is_htmx(req)
+    let pg: Option<EntriesPage> = if write || bar { entries_page_of(req, now)? } else { .None }
+    if bar {
+        if pg is .Some(p) { return bar_answer(p, nav, now)? }
+    }
+    let before: Option<ergane.store.tenant.EntryRow> = if write && pg.is_some() { ergane.store.tenant.running_entry()? } else { .None }
+    let res = if tracking { tracking_page(req, nav, now)? } else { session_page(req, nav, now)? }
+    let .Some(p) = pg else { return res }
+    // Refusals, no-ops (204) and the review redirect stay as they are.
+    if res.status != 200 || res.header("HX-Trigger") != .Some("timer-changed") { return res }
+    let dock = dock_view(now)?
+    let after = ergane.store.tenant.running_entry()?
+    let same = match (before, after) {
+        (.Some(b), .Some(a)) => b.id == a.id
+        _ => false
+    }
+    let parts: Vec<html.Html> = [ergane.views.dock_oob(dock, nav.csrf)]
+    let pause = req.route_id == ROUTE_TIMER_PAUSE || req.route_id == ROUTE_TIMER_RESUME
+    match dock.timer {
+        .Some(t) => if pause && same && t.session.is_none() {
+            parts.push(ergane.views.starter_pause_oob(t, nav.csrf))
+        } else {
+            parts.push(ergane.views.starter_oob(dock, start_projects(p.project)?, nav.csrf))
+        }
+        .None => parts.push(ergane.views.starter_oob(dock, start_projects(p.project)?, nav.csrf))
+    }
+    // The entry that was running and no longer is: its row joins the list.
+    if before is .Some(b) {
+        if !same { parts.push(entry_oob(p, b.id, b.started_at, false, nav.csrf, now)?) }
+    }
+    saved(html"$parts")
+}
+
+/// `GET /timer/bar` from `/entries` (a phase the scheduler ended, offline changes that landed):
+/// the dock, the starter out of band, and the last ended entry's row (app.js replaces it when
+/// it's already on the page).
+priv fn bar_answer(p: EntriesPage, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let dock = nav.dock ?? dock_view(now)?
+    let starter = ergane.views.starter_oob(dock, start_projects(p.project)?, nav.csrf)
+    let row = match ergane.store.tenant.last_ended_entry(now)? {
+        .Some(e) => entry_oob(p, e.id, e.started_at, false, nav.csrf, now)?
+        .None => html.Html.empty()
+    }
+    page_response(200, html"${ergane.views.dock(dock, nav.csrf)}$starter$row")
+}
+
+/// A 200 of out-of-band fragments; `timer-saved` tells the offline snapshot to refresh.
+pub fn saved(move h: html.Html) -> http.Response {
+    page_response(200, move h).with_header("HX-Trigger", "timer-saved")
+}
+
+/// Local day bounds of `started_at` inside the page's range: (day, lo, hi).
+priv fn page_day(p: EntriesPage, started_at: i64) -> (std.time.Date, i64, i64) {
+    let day = ergane.domain.local_date(p.ut.tz, started_at)
+    let lo = std.num.max(p.range.from_ms, ergane.domain.day_start_ms(p.ut.tz, day))
+    let hi = std.num.min(p.range.to_ms, ergane.domain.day_start_ms(p.ut.tz, ergane.domain.add_days(day, 1)))
+    (day, lo, hi)
+}
+
+/// Whether `/entries` (`p`) lists entry `id` (matches the range and filters, finished).
+pub fn listed_on(p: EntriesPage, id: str, started_at: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if started_at < p.range.from_ms || started_at >= p.range.to_ms { return false }
+    let (_, lo, hi) = page_day(p, started_at)
+    for r in ergane.store.tenant.filtered_entries(lo, hi, p.project, p.client, ENTRIES_DAY_MAX)? {
+        if r.id == id { return true }
+    }
+    false
+}
+
+/// Fragments that put entry `id` (started at `started_at`) where `/entries` (`p`) lists it and
+/// refresh its day's total; `was_listed` = its row is on the page now (it's taken out first, and
+/// its day card when the day is left empty). A day that gains its first entry gets a new card
+/// before the next older day's card (or at the end of `#days`). Only targets that exist are
+/// named (htmx logs an error for a missing one); app.js turns an insert of an id already on the
+/// page into a replace, so re-sending a row never doubles it.
+pub fn entry_oob(p: EntriesPage, id: str, started_at: i64, was_listed: bool, csrf: str, now: i64) -> html.Html needs { sql.Db } fails { sql.Error } {
+    let out: Vec<html.Html> = []
+    if was_listed { out.push(ergane.views.oob_delete("#entry-$id")) }
+    if started_at < p.range.from_ms || started_at >= p.range.to_ms { return html"$out" }
+    let tz = p.ut.tz
+    let (day, lo, hi) = page_day(p, started_at)
+    let key = ergane.domain.format_date(day)
+    let rows = ergane.store.tenant.filtered_entries(lo, hi, p.project, p.client, ENTRIES_DAY_MAX)?
+    let .Some(g) = day_groups(rows, tz, now).get_cloned(0) else {
+        if was_listed {
+            out.push(ergane.views.oob_delete("#day-$key"))
+            if ergane.store.tenant.filtered_entries(p.range.from_ms, p.range.to_ms, p.project, p.client, 1)?.is_empty() {
+                out.push(ergane.views.oob_days_empty())
+            }
+        }
+        return html"$out"
+    }
+    let at: Option<u64> = .None
+    let i: u64 = 0
+    for e in g.items {
+        if e.id == id { at = .Some(i) }
+        i = i + 1
+    }
+    let .Some(pos) = at else {
+        // Not listed (any more): the total drops when its row just left.
+        if was_listed { out.push(ergane.views.oob_day_total(g)) }
+        return html"$out"
+    }
+    let .Some(item) = g.items.get_cloned(pos) else { return html"$out" }
+    if g.items.len() == 1 {
+        // The day's first entry: a new card, in day order; the range's first drops the note.
+        if ergane.store.tenant.filtered_entries(p.range.from_ms, p.range.to_ms, p.project, p.client, 2)?.len() == 1 {
+            out.push(ergane.views.oob_delete("#days-empty"))
+        }
+        let older = ergane.store.tenant.filtered_entries(p.range.from_ms, lo, p.project, p.client, 1)?
+        let place = match older.get_view(0) {
+            .Some(o) => "beforebegin:#day-${ergane.domain.format_date(ergane.domain.local_date(tz, o.started_at))}"
+            .None => "beforeend:#days"
+        }
+        out.push(ergane.views.oob_day(g, csrf, place))
+        return html"$out"
+    }
+    // Newest first: before the next older row, else after the newer one (the day has ≥ 2).
+    let prev_pos = if pos > 0 { pos - 1 } else { pos }
+    let place = match (g.items.get_view(pos + 1), g.items.get_view(prev_pos)) {
+        (.Some(next), _) => "beforebegin:#entry-${next.id}"
+        (.None, .Some(prev)) => "afterend:#entry-${prev.id}"
+        _ => "beforeend:#day-$key ul"
+    }
+    out.push(ergane.views.oob_row(item, csrf, place))
+    out.push(ergane.views.oob_day_total(g))
+    html"$out"
+}

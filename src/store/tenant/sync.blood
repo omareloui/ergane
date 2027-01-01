@@ -39,11 +39,12 @@ priv struct EntryState {
     rate: Option<i64>
     updated_at: i64
     deleted_at: Option<i64>
+    paused_at: Option<i64>
 }
 
 priv fn entry_state(tx: sql.Tx, id: str) -> Option<EntryState> needs { sql.Db } fails { sql.Error } {
     tx.query_opt<EntryState>(sql"""
-        SELECT id, task_id, started_at, ended_at, rate, updated_at, deleted_at
+        SELECT id, task_id, started_at, ended_at, rate, updated_at, deleted_at, paused_at
         FROM time_entries WHERE id = $id
         """)?
 }
@@ -51,7 +52,7 @@ priv fn entry_state(tx: sql.Tx, id: str) -> Option<EntryState> needs { sql.Db } 
 /// The live running entry, if any.
 priv fn running_state(tx: sql.Tx) -> Option<EntryState> needs { sql.Db } fails { sql.Error } {
     tx.query_opt<EntryState>(sql"""
-        SELECT id, task_id, started_at, ended_at, rate, updated_at, deleted_at
+        SELECT id, task_id, started_at, ended_at, rate, updated_at, deleted_at, paused_at
         FROM time_entries WHERE ended_at IS NULL AND deleted_at IS NULL
         ORDER BY started_at DESC, rowid DESC LIMIT 1
         """)?
@@ -154,6 +155,8 @@ priv fn apply_one(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64, cap: i64) -> O
         .CreateEntry => apply_create(tx, op, now)?
         .UpdateEntry => apply_update(tx, op, now)?
         .DeleteEntry => apply_delete(tx, op, now)?
+        .Pause => apply_pause(tx, op, now)?
+        .Resume => apply_resume(tx, op, now)?
         _ => apply_plan_op(tx, op, now)?
     }
 }
@@ -183,9 +186,12 @@ priv fn apply_start(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64, cap: i64) ->
     let end: Option<i64> = next_start_after(tx, at)?
     if end.is_none() {
         let _ = cut_sessions_at(tx, at, now)?
+        // A paused entry ends at its pause (when that's before `at`).
         let _ = tx.exec(sql"""
-            UPDATE time_entries SET ended_at = $at, updated_at = $now,
-              flagged = CASE WHEN $at - started_at > $cap THEN 1 ELSE flagged END
+            UPDATE time_entries
+            SET ended_at = CASE WHEN paused_at IS NOT NULL AND paused_at < $at THEN paused_at ELSE $at END,
+              flagged = CASE WHEN (CASE WHEN paused_at IS NOT NULL AND paused_at < $at THEN paused_at ELSE $at END) - started_at - paused_ms > $cap THEN 1 ELSE flagged END,
+              paused_at = NULL, updated_at = $now
             WHERE ended_at IS NULL AND deleted_at IS NULL AND started_at <= $at
             """)?
     }
@@ -195,6 +201,7 @@ priv fn apply_start(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64, cap: i64) ->
     let rate = info.rate()
     let ts = op.client_ts
     let flagged: i64 = match end {
+        // A new entry has no pause: wall-clock time is its working time.
         .Some(e) => if ergane.domain.over_cap(at, e, cap) { 1 } else { 0 }
         .None => 0
     }
@@ -214,12 +221,7 @@ priv fn apply_stop(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64, cap: i64) -> 
         let none = if cut > 0 { "applied" } else { "ignored" }
         let .Some(r) = running_state(tx)? else { return result(op.op_id, none, "") }
         if r.started_at > at { return result(op.op_id, none, "") }
-        let rid = r.id.clone()
-        let _ = tx.exec(sql"""
-            UPDATE time_entries SET ended_at = $at, updated_at = $ts,
-              flagged = CASE WHEN $at - started_at > $cap THEN 1 ELSE flagged END
-            WHERE id = $rid
-            """)?
+        let _ = end_entry_at(tx, r.id, at, ts, cap)?
         return result(op.op_id, "applied", "")
     }
     let .Some(e) = entry_state(tx, op.entry_id)? else { return result(op.op_id, "rejected", "unknown entry") }
@@ -229,10 +231,50 @@ priv fn apply_stop(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64, cap: i64) -> 
     if e.ended_at is .Some(prev) {
         if prev <= at { return result(op.op_id, "ignored", "already stopped") }
     }
+    let _ = end_entry_at(tx, e.id, at, ts, cap)?
+    result(op.op_id, "applied", "")
+}
+
+/// Ends entry `id` at `at`, or at its pause when it is paused before `at` (no trailing pause is
+/// stored); flags it when its working time is past `cap`.
+priv fn end_entry_at(tx: sql.Tx, id: str, at: i64, ts: i64, cap: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.exec(sql"""
+        UPDATE time_entries
+        SET ended_at = CASE WHEN paused_at IS NOT NULL AND paused_at < $at THEN paused_at ELSE $at END,
+          flagged = CASE WHEN (CASE WHEN paused_at IS NOT NULL AND paused_at < $at THEN paused_at ELSE $at END) - started_at - paused_ms > $cap THEN 1 ELSE flagged END,
+          paused_at = NULL, updated_at = $ts
+        WHERE id = $id
+        """)?
+}
+
+/// Pauses running entry `entry_id` at `at`. Ignored when it isn't running, is paused already or
+/// started after `at` (idempotent, like a stop of a stopped entry).
+priv fn apply_pause(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64) -> OpResult needs { sql.Db } fails { sql.Error } {
+    let .Some(e) = entry_state(tx, op.entry_id)? else { return result(op.op_id, "rejected", "unknown entry") }
+    if e.deleted_at.is_some() { return result(op.op_id, "ignored", "entry deleted") }
+    if e.ended_at.is_some() { return result(op.op_id, "ignored", "already stopped") }
+    if e.paused_at.is_some() { return result(op.op_id, "ignored", "already paused") }
+    let at = op.at
+    if at < e.started_at { return result(op.op_id, "ignored", "before the start") }
     let eid = e.id.clone()
+    let ts = op.client_ts
+    let _ = tx.exec(sql"UPDATE time_entries SET paused_at = $at, updated_at = $ts WHERE id = $eid")?
+    result(op.op_id, "applied", "")
+}
+
+/// Resumes paused entry `entry_id` at `at`: the pause is folded into `paused_ms`. Ignored when it
+/// isn't paused (or was paused after `at`).
+priv fn apply_resume(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64) -> OpResult needs { sql.Db } fails { sql.Error } {
+    let .Some(e) = entry_state(tx, op.entry_id)? else { return result(op.op_id, "rejected", "unknown entry") }
+    if e.deleted_at.is_some() { return result(op.op_id, "ignored", "entry deleted") }
+    if e.ended_at.is_some() { return result(op.op_id, "ignored", "already stopped") }
+    let .Some(p) = e.paused_at else { return result(op.op_id, "ignored", "not paused") }
+    let at = op.at
+    if at < p { return result(op.op_id, "ignored", "before the pause") }
+    let eid = e.id.clone()
+    let ts = op.client_ts
     let _ = tx.exec(sql"""
-        UPDATE time_entries SET ended_at = $at, updated_at = $ts,
-          flagged = CASE WHEN $at - started_at > $cap THEN 1 ELSE flagged END
+        UPDATE time_entries SET paused_ms = paused_ms + ($at - paused_at), paused_at = NULL, updated_at = $ts
         WHERE id = $eid
         """)?
     result(op.op_id, "applied", "")
@@ -281,8 +323,10 @@ priv fn apply_update(tx: sql.Tx, op: ergane.domain.SyncOp, now: i64) -> OpResult
     let note = op.note.clone()
     let ts = op.client_ts
     let _ = tx.exec(sql"""
-        UPDATE time_entries SET task_id = $task, started_at = $start, ended_at = $end, rate = $rate,
-          note = $note, flagged = 0, updated_at = $ts
+        UPDATE time_entries SET task_id = $task, rate = $rate, note = $note, flagged = 0, updated_at = $ts,
+          paused_ms = CASE WHEN started_at = $start AND ended_at IS $end THEN paused_ms ELSE 0 END,
+          paused_at = CASE WHEN $end IS NULL AND started_at = $start THEN paused_at ELSE NULL END,
+          started_at = $start, ended_at = $end
         WHERE id = $eid
         """)?
     result(op.op_id, "applied", "")
@@ -334,6 +378,10 @@ pub struct OfflineEntry {
     pub note: Option<str>
     pub flagged: i64
     pub updated_at: i64
+    /// Set while the running entry is paused.
+    pub paused_at: Option<i64> = .None
+    /// Paused time folded in by resumes.
+    pub paused_ms: i64 = 0
 }
 
 /// The active pomodoro/countdown, for the offline page's clock.
@@ -380,7 +428,7 @@ pub fn offline_tasks() -> Vec<OfflineTask> needs { sql.Db } fails { sql.Error } 
 /// Live entries started at or after `from`, plus the running one, newest first.
 pub fn offline_entries(from: i64) -> Vec<OfflineEntry> needs { sql.Db } fails { sql.Error } {
     sql"""
-        SELECT id, task_id, started_at, ended_at, source, note, flagged, updated_at
+        SELECT id, task_id, started_at, ended_at, source, note, flagged, updated_at, paused_at, paused_ms
         FROM time_entries
         WHERE deleted_at IS NULL AND (started_at >= $from OR ended_at IS NULL)
         ORDER BY started_at DESC, rowid DESC

@@ -195,3 +195,22 @@ test "well-formed plan batches with arbitrary values never trap" {
         true
     }
 }
+
+test "pause and resume ops need an entry and a time" {
+    let p = good(check_op(RawOp { at: .Some(NOW - 1000), ..raw("pause", NOW) }, NOW)) ?? fail std.NotFound {}
+    assert p.kind == .Pause && p.entry_id == ID_B && p.at == NOW - 1000
+    let r = good(check_op(RawOp { at: .Some(NOW), ..raw("resume", NOW) }, NOW)) ?? fail std.NotFound {}
+    assert r.kind == .Resume && r.at == NOW
+    assert reason(check_op(raw("pause", NOW), NOW)) == "no time"
+    assert reason(check_op(RawOp { at: .Some(0), ..raw("pause", NOW) }, NOW)) == "bad time"
+    assert reason(check_op(RawOp { at: .Some(NOW + FUTURE_SLACK_MS + 1), ..raw("resume", NOW) }, NOW)) == "bad time"
+    assert reason(check_op(RawOp { at: .Some(NOW), entry_id: .None, ..raw("pause", NOW) }, NOW)) == "bad entry id"
+    // An op without `at` (an older client never sends pause) still decodes.
+    let body = "{\"account\":\"x\",\"ops\":[{\"op_id\":\"$ID_A\",\"kind\":\"pause\",\"client_ts\":$NOW,\"entry_id\":\"$ID_B\",\"task_id\":null,\"started_at\":null,\"ended_at\":null,\"note\":null,\"source\":null,\"at\":$NOW}]}"
+    let b = match read_sync_batch(std.bytes.of_str(body)) {
+        .Ok(b) => b
+        .Err(_) => fail std.NotFound {}
+    }
+    let op = b.ops.get_cloned(0) ?? fail std.NotFound {}
+    assert op.at == .Some(NOW) && good(check_op(op, NOW)).is_some()
+}

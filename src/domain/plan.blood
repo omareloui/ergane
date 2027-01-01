@@ -105,12 +105,15 @@ pub struct PlanItemIn {
     pub done: bool
 }
 
-/// One entry of the day (`end` `None` = running, counted up to `now`).
+/// One entry of the day (`end` `None` = running, counted up to `now`, or up to `paused_at`
+/// while paused). `paused_ms` (folded pauses) doesn't count.
 @derive(Eq, Show)
 pub struct TrackedSpan {
     pub task_id: str
     pub start: i64
     pub end: Option<i64>
+    pub paused_at: Option<i64> = .None
+    pub paused_ms: i64 = 0
 }
 
 /// A task's time that day: first start, last end and the total.
@@ -122,11 +125,12 @@ pub struct TaskTime {
     pub total_ms: i64
 }
 
-/// The running entry.
+/// The running entry. A paused one doesn't stretch its block to `now`.
 @derive(Eq, Show)
 pub struct Running {
     pub task_id: str
     pub started_at: i64
+    pub paused: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -180,13 +184,13 @@ pub struct DayLayout {
 }
 
 /// Per-task totals of the day's entries, in order of first appearance. Each entry counts at most
-/// a day; a running one up to `now`.
+/// a day; a running one up to `now` (a paused one up to `paused_at`); paused time doesn't count.
 pub fn task_times(spans: Vec<TrackedSpan>, now: i64) -> Vec<TaskTime> {
     let out: Vec<TaskTime> = []
     for s in spans {
-        let end0 = s.end ?? now
+        let end0 = s.end ?? (s.paused_at ?? now)
         let end = if end0 < s.start { s.start } else { end0 }
-        let d = std.num.clamp(minus(end, s.start), 0, MS_PER_DAY)
+        let d = std.num.clamp(minus(minus(end, s.start), s.paused_ms), 0, MS_PER_DAY)
         if time_of(out, s.task_id).is_none() {
             out.push(TaskTime { task_id: s.task_id.clone(), first_start: s.start, last_end: end, total_ms: d })
             continue
@@ -222,7 +226,7 @@ priv fn max(a: i64, b: i64) -> i64 {
 ///
 /// - **done**: at its tracked time (first start → last end), else at the cursor for its estimate;
 /// - **active** (its task is running): from its first start that day to `max(start + estimate,
-///   now)`; **overrun** once its time passes the estimate;
+///   now)` (paused: the pause instead of now); **overrun** once its time passes the estimate;
 /// - **upcoming**: packed from `max(cursor, now)`; with some time already on it, for what's left
 ///   of the estimate (at least 5 min);
 /// - **missed** (past days only, not done): at its tracked time, else at the cursor.
@@ -257,7 +261,10 @@ pub fn layout(items: Vec<PlanItemIn>, tracked: Vec<TaskTime>, running: Option<Ru
                 .None => match running { .Some(r) => r.started_at, .None => now }
             }
             let st: BlockState = if actual > est { .Overrun } else { .Active }
-            (started, max(plus(started, est), now), st)
+            let paused = match running { .Some(r) => r.paused, .None => false }
+            // Paused: the block ends at the pause (the tracked last end), not at now.
+            let live_end = if paused { match tt { .Some(t) => t.last_end, .None => started } } else { now }
+            (started, max(plus(started, est), live_end), st)
         } else if past {
             match tt {
                 .Some(t) => (t.first_start, t.last_end, .Missed)

@@ -226,12 +226,12 @@
     const item = op.item_id ? state.plan.find((i) => i.id === op.item_id) : null;
     const task = state.tasks.find((t) => t.id === (op.task_id || (item && item.task_id)));
     const what = {
-      start: "Start", stop: "Stop", create_entry: "New entry", update_entry: "Edit", delete_entry: "Delete",
+      start: "Start", stop: "Stop", pause: "Pause", resume: "Resume", create_entry: "New entry", update_entry: "Edit", delete_entry: "Delete",
       plan_add: "Plan", plan_move: "Reorder plan", plan_estimate: "Estimate", plan_remove: "Remove from plan",
       plan_check: op.done ? "Check off" : "Uncheck", plan_carry: "Carry over",
     }[op.kind] || op.kind;
     const tz = (state.meta.settings && state.meta.settings.tz) || "UTC";
-    const at = op.started_at || op.ended_at || op.client_ts;
+    const at = op.started_at || op.ended_at || op.at || op.client_ts;
     return `${what}${task ? " · " + task.title : ""} (${C.localDate(tz, at)} ${C.localClock(tz, at)})`;
   }
 
@@ -440,6 +440,8 @@
     refreshTimer = setTimeout(() => refresh(), 1000);
   }
   document.addEventListener("timer-changed", refreshSoon);
+  // Writes from /entries answer out-of-band fragments and this instead of timer-changed.
+  document.addEventListener("timer-saved", refreshSoon);
   document.addEventListener("plan-changed", refreshSoon);
   let refreshTimer = null;
 
@@ -523,9 +525,9 @@
     const spans = state.entries
       .filter((e) => C.localDate(zone, e.started_at) === day)
       .sort((a, b) => a.started_at - b.started_at)
-      .map((e) => ({ task_id: e.task_id, start: e.started_at, end: e.ended_at }));
+      .map((e) => ({ task_id: e.task_id, start: e.started_at, end: e.ended_at, paused_at: e.paused_at, paused_ms: e.paused_ms || 0 }));
     const run = state.entries.find((e) => e.ended_at == null);
-    const running = run ? { task_id: run.task_id, started_at: run.started_at } : null;
+    const running = run ? { task_id: run.task_id, started_at: run.started_at, paused: run.paused_at != null } : null;
     const lay = C.layout(
       items.map((i) => {
         const tk = task(i.task_id);
@@ -800,11 +802,11 @@
           const day = C.localDate(zone, this.t);
           let ms = 0;
           for (const e of state.entries) {
-            if (e.task_id === r.task_id && C.localDate(zone, e.started_at) === day) ms += Math.max(0, e.ended_at - e.started_at);
+            if (e.task_id === r.task_id && C.localDate(zone, e.started_at) === day) ms += C.entryMs(e, this.t);
           }
           return `${taskInfo(r.task_id).project} · today ${C.formatDuration(ms)}`;
         }
-        if (!s) return this.runningProject;
+        if (!s) return this.paused ? `${this.runningProject} · Paused` : this.runningProject;
         const st = this.sessionState;
         const label = C.phaseLabel(s.kind, st.phase);
         return s.kind === "pomodoro" && st.phase === "work" ? `${label} · cycle ${st.cycle}` : label;
@@ -813,14 +815,29 @@
         const s = this.session;
         if (s) return C.formatLeft(this.sessionState.ends_at - this.t);
         const r = this.running;
-        return r ? C.formatElapsed(this.t - r.started_at) : "";
+        return r ? C.formatElapsed(C.entryMs(r, this.t)) : "";
       },
       get clockClass() {
         const r = this.running;
-        return { warn: !this.session && !!r && this.t - r.started_at > capMs() };
+        return { warn: !this.session && !!r && C.entryMs(r, this.t) > capMs() };
+      },
+      /** The plain timer is paused (its clock frozen). */
+      get paused() {
+        const r = this.running;
+        return !!r && !this.session && r.paused_at != null;
       },
       get canPause() {
-        return !!this.running && !this.session;
+        return !!this.running && !this.session && !this.paused;
+      },
+      async pause() {
+        const r = this.running;
+        if (!r || this.session || r.paused_at != null) return;
+        await queue([{ kind: "pause", entry_id: r.id, at: now() }]);
+      },
+      async unpause() {
+        const r = this.running;
+        if (!r || this.session || r.paused_at == null) return;
+        await queue([{ kind: "resume", entry_id: r.id, at: now() }]);
       },
       /** The entry stopped last today (≤ 12 h ago) while nothing runs: the dock's Resume row. */
       get resumable() {
@@ -1006,13 +1023,12 @@
           .sort((a, b) => b.started_at - a.started_at)
           .map((e) => {
             const info = taskInfo(e.task_id);
-            const end = e.ended_at == null ? this.t : e.ended_at;
             return {
               id: e.id,
               title: info.title,
               project: info.project,
               span: `${C.localClock(zone, e.started_at)}–${e.ended_at == null ? "now" : C.localClock(zone, e.ended_at)}`,
-              duration: C.formatDuration(end - e.started_at),
+              duration: C.formatDuration(C.entryMs(e, this.t)),
               running: e.ended_at == null,
               pending: pendingIds.has(e.id),
               note: e.note || "",
@@ -1031,7 +1047,7 @@
         let ms = 0;
         for (const e of state.entries) {
           if (C.localDate(zone, e.started_at) !== day) continue;
-          ms += Math.max(0, (e.ended_at == null ? this.t : e.ended_at) - e.started_at);
+          ms += C.entryMs(e, this.t);
         }
         return C.formatDuration(ms);
       },

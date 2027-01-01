@@ -90,6 +90,39 @@ test "cap: over only past max_timer_min" {
     assert cap == 10 * H
     assert !over_cap(0, 10 * H, cap)
     assert over_cap(0, 10 * H + 1, cap)
+    assert !over_cap_ms(10 * H, cap)
+    assert over_cap_ms(10 * H + 1, cap)
+}
+
+test "span_ms: running, paused and finished entries count working time only" {
+    // Running, never paused: up to now.
+    assert span_ms(Span { started_at: 0, ended_at: .None, rate: .None }, 2 * H) == 2 * H
+    // Running with 30 min already paused and resumed.
+    assert span_ms(Span { started_at: 0, ended_at: .None, rate: .None, paused_ms: 30 * M }, 2 * H) == 90 * M
+    // Paused at 1h: frozen there, whatever now is.
+    let paused = Span { started_at: 0, ended_at: .None, rate: .None, paused_at: .Some(H), paused_ms: 10 * M }
+    assert span_ms(paused, 5 * H) == 50 * M
+    assert effective_end(paused, 5 * H) == H
+    // Finished: the stored effective_ms wins.
+    assert span_ms(Span { started_at: 0, ended_at: .Some(2 * H), rate: .None, paused_ms: 30 * M, effective_ms: .Some(90 * M) }, 9 * H) == 90 * M
+    // Finished without the column (built in code): computed the same way.
+    assert span_ms(Span { started_at: 0, ended_at: .Some(2 * H), rate: .None, paused_ms: 30 * M }, 9 * H) == 90 * M
+    // Totals earn only working time.
+    let t = sum_spans([Span { started_at: 0, ended_at: .Some(2 * H), rate: .Some(6000), paused_ms: H, effective_ms: .Some(H) }], 0, 9 * H)
+    assert t.raw_ms == H
+    assert t.earnings == .Some(6000)
+    assert raw_total([paused], 5 * H) == 50 * M
+}
+
+test "span_ms is never negative and never traps" {
+    verify.property(seed: 43, trials: 1500) { mut t =>
+        let start = t.int_span(-4_000_000_000_000, 4_000_000_000_000)
+        let ended: Option<i64> = if t.pick(2) == 0 { .None } else { .Some(t.int_span(-4_000_000_000_000, 4_000_000_000_000)) }
+        let paused_at: Option<i64> = if t.pick(2) == 0 { .None } else { .Some(t.int_span(-4_000_000_000_000, 4_000_000_000_000)) }
+        let eff: Option<i64> = if t.pick(2) == 0 { .None } else { .Some(t.int_span(-4_000_000_000_000, 4_000_000_000_000)) }
+        let s = Span { started_at: start, ended_at: ended, rate: .None, paused_at, paused_ms: t.int_span(-4_000_000_000_000, 4_000_000_000_000), effective_ms: eff }
+        span_ms(s, t.int_span(-4_000_000_000_000, 4_000_000_000_000)) >= 0
+    }
 }
 
 test "clock and duration parsing" {

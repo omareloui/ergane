@@ -100,20 +100,21 @@ priv fn day_timeline(c: DayCtx, entries: Vec<ergane.store.tenant.EntryRow>, has_
     let rows = ergane.store.tenant.list_day(c.day)?
     let spans: Vec<ergane.domain.TrackedSpan> = []
     for e in entries {
-        spans.push(ergane.domain.TrackedSpan { task_id: e.task_id.clone(), start: e.started_at, end: e.ended_at })
+        spans.push(ergane.domain.TrackedSpan { task_id: e.task_id.clone(), start: e.started_at, end: e.ended_at, paused_at: e.paused_at, paused_ms: e.paused_ms })
     }
     let items: Vec<ergane.domain.PlanItemIn> = []
     for r in rows {
         items.push(ergane.domain.PlanItemIn { item_id: r.id.clone(), task_id: r.task_id.clone(), estimate_min: r.estimate(), done: r.done_at.is_some() })
     }
     let running: Option<ergane.domain.Running> = match ergane.store.tenant.running_entry()? {
-        .Some(e) => .Some(ergane.domain.Running { task_id: e.task_id.clone(), started_at: e.started_at })
+        .Some(e) => .Some(ergane.domain.Running { task_id: e.task_id.clone(), started_at: e.started_at, paused: e.paused_at.is_some() })
         .None => .None
     }
     let running_task: Option<str> = match running {
         .Some(r) => .Some(r.task_id.clone())
         .None => .None
     }
+    let paused = match running { .Some(r) => r.paused, .None => false }
     let lay = ergane.domain.layout(items, ergane.domain.task_times(spans, now), running, now, c.bounds)
     let is_today = c.date == c.today
     // The now-line: across the running block, else the next upcoming one (today only).
@@ -162,6 +163,7 @@ priv fn day_timeline(c: DayCtx, entries: Vec<ergane.store.tenant.EntryRow>, has_
             done: r.done_at.is_some(),
             muted: r.project_archived_at.is_some(),
             running: running_task == .Some(r.task_id.clone()),
+            paused: paused && running_task == .Some(r.task_id.clone()),
             first: i == 0,
             last: i + 1 == n,
             hour: label,

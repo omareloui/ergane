@@ -71,10 +71,51 @@ test("the earliest stop wins; edits and deletes are last-write-wins", () => {
   assert.equal(C.applyOp(e, op({ kind: "delete_entry", entry_id: "a" }, T0 + 70 * M)).length, 0);
 });
 
+test("pause freezes the entry, resume continues the same entry without the pause", () => {
+  let e = C.applyOp([], op({ kind: "start", entry_id: "a", task_id: "t1", started_at: T0 }, T0));
+  e = C.applyOp(e, op({ kind: "pause", entry_id: "a", at: T0 + 10 * M }, T0 + 10 * M));
+  assert.equal(e.length, 1);
+  assert.equal(e[0].ended_at, null);
+  assert.equal(e[0].paused_at, T0 + 10 * M);
+  assert.equal(C.entryMs(e[0], T0 + 50 * M), 10 * M);
+  // A second pause is a no-op.
+  assert.deepEqual(C.applyOp(e, op({ kind: "pause", entry_id: "a", at: T0 + 20 * M }, T0 + 20 * M)), e);
+  e = C.applyOp(e, op({ kind: "resume", entry_id: "a", at: T0 + 30 * M }, T0 + 30 * M));
+  assert.equal(e.length, 1);
+  assert.equal(e[0].paused_at, null);
+  assert.equal(e[0].paused_ms, 20 * M);
+  assert.equal(C.entryMs(e[0], T0 + 40 * M), 20 * M);
+  // Resuming again (nothing paused) is a no-op; so is a resume before the pause.
+  assert.deepEqual(C.applyOp(e, op({ kind: "resume", entry_id: "a", at: T0 + 35 * M }, T0 + 35 * M)), e);
+  let p = C.applyOp(e, op({ kind: "pause", entry_id: "a", at: T0 + 40 * M }, T0 + 40 * M));
+  assert.deepEqual(C.applyOp(p, op({ kind: "resume", entry_id: "a", at: T0 + 39 * M }, T0 + 41 * M)), p);
+  // A pause before the start is ignored.
+  assert.deepEqual(C.applyOp(e, op({ kind: "pause", entry_id: "a", at: T0 - M }, T0 + 45 * M)), e);
+});
+
+test("stopping a paused entry ends it at the pause; so does starting another", () => {
+  let e = C.applyOp([], op({ kind: "start", entry_id: "a", task_id: "t1", started_at: T0 }, T0));
+  e = C.applyOp(e, op({ kind: "pause", entry_id: "a", at: T0 + 10 * M }, T0 + 10 * M));
+  const stopped = C.applyOp(e, op({ kind: "stop", entry_id: "a", ended_at: T0 + 30 * M }, T0 + 30 * M));
+  assert.equal(stopped[0].ended_at, T0 + 10 * M);
+  assert.equal(stopped[0].paused_at, null);
+  assert.equal(C.entryMs(stopped[0], T0 + 60 * M), 10 * M);
+  const started = C.applyOp(e, op({ kind: "start", entry_id: "b", task_id: "t2", started_at: T0 + 30 * M }, T0 + 30 * M));
+  const a = started.find((x) => x.id === "a");
+  assert.equal(a.ended_at, T0 + 10 * M);
+  assert.equal(a.paused_at, null);
+  assert.equal(started.find((x) => x.id === "b").ended_at, null);
+  // A stop earlier than the pause ends at the stop.
+  const early = C.applyOp(e, op({ kind: "stop", entry_id: "a", ended_at: T0 + 5 * M }, T0 + 30 * M));
+  assert.equal(early[0].ended_at, T0 + 5 * M);
+  // Pausing a stopped entry does nothing.
+  assert.deepEqual(C.applyOp(stopped, op({ kind: "pause", entry_id: "a", at: T0 + 40 * M }, T0 + 40 * M)), stopped);
+});
+
 test("ops carry every field the server decodes", () => {
   const o = C.makeOp({ kind: "stop", ended_at: T0 }, T0, "x");
   assert.deepEqual(Object.keys(o).sort(), [
-    "after_id", "client_ts", "day", "done", "ended_at", "entry_id", "estimate_min", "item_id", "item_ids", "kind",
+    "after_id", "at", "client_ts", "day", "done", "ended_at", "entry_id", "estimate_min", "item_id", "item_ids", "kind",
     "note", "op_id", "position", "source", "started_at", "task_id", "task_ids",
   ]);
   assert.equal(o.entry_id, null);

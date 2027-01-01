@@ -628,6 +628,17 @@ document.addEventListener("htmx:beforeSwap", (ev) => {
   for (const d of ev.detail.target.querySelectorAll("details[data-open-key][open]")) openBlocks.add(d.dataset.openKey);
 });
 
+// Out-of-band inserts are upserts: an element already on the page with the id of one being
+// inserted (a row or day card the server sent again) goes first, so it never doubles.
+document.addEventListener("htmx:oobBeforeSwap", (ev) => {
+  const d = ev.detail;
+  if (!d || !d.fragment || !d.fragment.children || !d.target) return;
+  for (const el of [...d.fragment.children]) {
+    const old = el.id ? document.getElementById(el.id) : null;
+    if (old && old !== d.target && !old.contains(d.target)) old.remove();
+  }
+});
+
 // Reports (Phase 15): when #report is swapped (range control, a neighbour period), every
 // [data-roll] number rolls from its old value to the new one.
 const rollFrom = new Map();
@@ -882,11 +893,14 @@ document.addEventListener("alpine:init", () => {
   }));
 
   // A clock from a start timestamp (data-started), corrected by the server clock sent with the
-  // page (data-now), so it stays right after sleep or in a background tab.
+  // page (data-now), so it stays right after sleep or in a background tab. Paused time
+  // (data-paused-ms) doesn't count; a paused clock (data-paused-at) is frozen and doesn't tick.
   const clock = {
     started: 0,
     cap: 0,
     skew: 0,
+    pausedMs: 0,
+    pausedAt: null,
     now: Date.now(),
     handle: null,
     startClock() {
@@ -894,14 +908,22 @@ document.addEventListener("alpine:init", () => {
       this.started = Number(d.started) || 0;
       this.cap = Number(d.cap) || 0;
       this.skew = (Number(d.now) || Date.now()) - Date.now();
+      this.pausedMs = Number(d.pausedMs) || 0;
+      this.pausedAt = d.pausedAt ? Number(d.pausedAt) : null;
       this.tick();
-      this.handle = setInterval(() => this.tick(), 1000);
+      if (this.pausedAt == null) this.handle = setInterval(() => this.tick(), 1000);
     },
     destroy() {
       clearInterval(this.handle);
     },
     tick() {
       this.now = Date.now() + this.skew;
+    },
+    // Working time: up to the pause (or now), minus earlier pauses. A method, not a getter:
+    // object spread would copy a getter's value once.
+    worked() {
+      const end = this.pausedAt == null ? this.now : this.pausedAt;
+      return Math.max(0, end - this.started - this.pausedMs);
     },
   };
 
@@ -912,7 +934,7 @@ document.addEventListener("alpine:init", () => {
       this.startClock();
     },
     get ms() {
-      return Math.max(0, this.now - this.started);
+      return this.worked();
     },
     get over() {
       return this.cap > 0 && this.ms > this.cap;
@@ -947,7 +969,7 @@ document.addEventListener("alpine:init", () => {
     get label() {
       const C = window.ErganeCore;
       if (!C) return this.$el.textContent;
-      const m = C.earnings(this.rate, C.billableMs(Math.max(0, this.now - this.started), this.round));
+      const m = C.earnings(this.rate, C.billableMs(this.worked(), this.round));
       return m == null ? "" : C.formatMoney(m, this.minor, this.currency);
     },
   }));
@@ -977,7 +999,9 @@ document.addEventListener("alpine:init", () => {
         else if (dy > 30) this.set(false);
       }, { passive: true });
       this.paint();
-      if (root.querySelector(".est, [data-ring-start]")) this.handle = setInterval(() => this.paint(), 1000);
+      const est = root.querySelector(".est");
+      const frozen = est && est.dataset.pausedAt && !root.querySelector("[data-ring-start]");
+      if (!frozen && root.querySelector(".est, [data-ring-start]")) this.handle = setInterval(() => this.paint(), 1000);
     },
     destroy() {
       clearInterval(this.handle);
@@ -1007,7 +1031,9 @@ document.addEventListener("alpine:init", () => {
       const est = root.querySelector(".est");
       if (est) {
         const d = est.dataset;
-        const p = (Number(d.spent) + now - Number(d.started)) / Number(d.est);
+        // Paused: frozen at the pause; earlier pauses don't count.
+        const end = d.pausedAt ? Number(d.pausedAt) : now;
+        const p = (Number(d.spent) + end - Number(d.started) - (Number(d.pausedMs) || 0)) / Number(d.est);
         est.style.setProperty("--p", String(Math.max(0, Math.min(1, p || 0))));
       }
       const ring = root.querySelector("[data-ring-start]");

@@ -97,6 +97,9 @@ Tests are `*_tests.blood` beside the code.
   components with `Alpine.data` in `static/app.js`; inline expressions are limited.
 - Every non-GET route needs a session CSRF token (`X-CSRF-Token` from `<body hx-headers>`, or a
   `_csrf` hidden field) and a same-origin `Origin`/`Sec-Fetch-Site`.
+- htmx updates must be minimal: swap only what changed, via `hx-swap-oob` fragments in the write
+  response; never re-fetch or re-render whole lists/regions for a single-item change (it makes
+  the page jump).
 
 ## Timers and push (Phase 5)
 
@@ -136,6 +139,11 @@ Tests are `*_tests.blood` beside the code.
   `(client_ts, index)`, start auto-stops (or ends at a later server start), earliest stop wins,
   edits/deletes last-write-wins with `updated_at = client_ts`, stops cut server sessions.
   Bad ops are rejected one by one; bad batches 400; another account's queue 409.
+  `pause`/`resume` ops (`{entry_id, at}`; `RawOp.at` defaults to null) pause a running entry /
+  fold its pause; anything else (stopped, already paused, before the start/pause) is ignored;
+  they don't count toward the entry cap. An offline stop or start ends a paused entry at
+  `min(paused_at, at)`. The snapshot's entries carry `paused_at`/`paused_ms`; `offline-core.js`
+  mirrors it (`applyOp` pause/resume, `entryMs`).
   The client sends at most 200 ops per batch (`SYNC_BATCH`) and follows up at once; on 400/409
   only that batch goes to the error list; on 429 it retries in 5 s.
 - Phase math exists twice: `src/domain/pomodoro.blood` and `static/offline-core.js`. Both run
@@ -219,8 +227,8 @@ Tests are `*_tests.blood` beside the code.
 - Numbers: `.tnum`; LED digits `.led`. Page titles (`h1`) also use Doto. Doto subset = printable
   ASCII + `· – — ‘ ’ “ ” … −`; other glyphs fall back to `--font` via `unicode-range`.
 - Entry rows go in `entry_list` (carries `hx-target="#toast"` for every row's delete).
-- htmx inherits `hx-select`: a region that re-fetches itself with `hx-select` (`#report`,
-  `#entries`, `#hero`, `#side`) carries `hx-disinherit="*"`, else its rows' deletes lose the toast.
+- htmx inherits `hx-select`: a region that re-fetches itself with `hx-select` (`#entries`,
+  `#hero`, `#side`) carries `hx-disinherit="*"`, else its rows' deletes lose the toast.
 - Previews: `scripts/blood test --tag spike src/web/payload_tests.blood` writes seeded pages to
   `target/preview/` and prints fragment sizes (see `.plans/notes/phase-9-foundations.md`).
 
@@ -244,13 +252,25 @@ Tests are `*_tests.blood` beside the code.
 ## Timer dock (Phase 11)
 
 - `ergane.views.dock(DockView)` = `#dock` on every signed-in page (after the footer, `/today`
-  too), re-fetched from `/timer/bar` (and `/sessions/current`) on `timer-changed`. Built by
+  too), re-fetched from `/timer/bar` (and `/sessions/current`) on `timer-changed`; writes from
+  `/entries` send its content out of band instead (`dock_oob`, `innerHTML:#dock`). Built by
   `dock_view(now)` in `src/web/tracking.blood` for GETs and plain-form writes (htmx writes skip it).
-  States: running timer (money for hourly, Pause/Stop), session (tick ring around Stop, Skip on
-  breaks), Resume row (`last_stopped_today`: started today, ended ≤ 12 h ago, nothing running),
+  States: running timer (money for hourly, Pause or Resume, Stop), session (tick ring around
+  Stop, Skip on breaks), Resume row (`last_stopped_today`: started today, ended ≤ 12 h ago, nothing running),
   else an empty `#dock` (no chrome).
-- `POST /timer/pause` = a normal stop of the plain timer (204 when nothing runs, 409 during a
-  session). Resume is `POST /tasks/{id}/start`. No pause state in the schema.
+- Pause (tenant v8): `time_entries.paused_at` (set while paused: the clock is frozen there, the
+  entry still runs), `paused_ms` (pauses folded in by resumes) and the VIRTUAL generated
+  `effective_ms` (`ended_at - started_at - paused_ms`, NULL while running; bsqlite refuses
+  STORED via ALTER). Earnings, reports, totals and the cap use working time:
+  `ergane.domain.span_ms` (stored `effective_ms`, else live `(paused_at ?? now) - started_at -
+  paused_ms`) and `over_cap_ms`; `effective_end` (overlaps, display) stays wall-clock.
+- `POST /timer/pause` freezes the plain timer (idempotent; 204 when nothing runs, 409 during a
+  session); `POST /timer/resume` continues the same entry (204 when nothing is paused). A paused
+  timer stays paused until Stop or another start, which end it at `paused_at` (no trailing pause
+  is stored). Editing an entry's times resets `paused_ms` (typed times win). The dock and the
+  `/entries` starter show Pause/Resume (`pause_toggle`); `timer_clock`/`earn`/the estimate bar
+  carry `data-paused-ms`/`data-paused-at` and freeze while paused. The dock's Resume row
+  (`POST /tasks/{id}/start`) still starts a new entry after a stop.
 - Live money: Alpine `earn` + `ErganeCore.earnings/billableMs/formatMoney` (offline-core.js), same
   integer math and text as `entry_earnings`/`format_money`; `tests/fixtures/earnings_vectors.json`
   runs in Blood and node. Change both sides together.
@@ -328,11 +348,20 @@ Tests are `*_tests.blood` beside the code.
   `day_groups(rows, tz, now)` in `src/web/tracking.blood`; collapsed days in localStorage
   (`ergane.days.closed`). `EntryRow` carries the category. Only finished entries are listed
   (`filtered_entries`, and `project_entries`/`project_spans` on a project's entries page:
-  `ended_at IS NOT NULL`); the running one shows in the starter / dock. `#report` re-fetches its own URL on
-  `timer-changed` (`hx-disinherit="*"` so its `hx-select` doesn't leak into row deletes / Load
-  more). On top, `starter(nav.dock, ..)`: running = task, clock, Stop; idle = "What are you
+  `ended_at IS NOT NULL`); the running one shows in the starter / dock. On top,
+  `starter(nav.dock, ..)`: running = task, clock, Pause/Resume, Stop; idle = "What are you
   working on?" + project → `POST /timer/start` with `title` + `project_id` (no `task_id`), which
   reuses the project's open task of that title (NOCASE) or creates it.
+- `/entries` never re-fetches a region (`src/web/live.blood`): timer and session writes, entry
+  delete and restore sent from it (`HX-Current-URL` path `/entries`, its query = the filters)
+  answer out-of-band fragments + `HX-Trigger: timer-saved` (offline.js refreshes its snapshot on
+  it) instead of `timer-changed`. Pause/resume: `#starter-clock` + `#starter-toggle` + the dock.
+  Start/stop/sessions: `#starter` + the dock + `entry_oob` for the entry that stopped (delete
+  `#entry-ID`, re-insert next to its neighbour row, or a new `#day-KEY` card before the next
+  older day / at the end of `#days`; `#day-total-KEY`; an emptied day card goes, an empty range
+  gets `#days-empty`). `GET /timer/bar` from `/entries` adds the starter + the last ended entry
+  (scheduler phase ends). Other pages keep `timer-changed`. Edit/new entry still post as plain
+  forms (full page).
 - Overflow menus: a `popovertarget` button + `<div popover class="csel-pop" data-menu>` of
   `.csel-opt` items (icon + label; `.bad` = danger). app.js places it under the button and
   closes it on a pick or scroll. `.btn` is `user-select: none`.

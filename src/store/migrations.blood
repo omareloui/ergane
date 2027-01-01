@@ -22,6 +22,7 @@ pub fn tenant_migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 5, name: "tenant_entries_created", up: TENANT_0005_ENTRIES_CREATED },
         sql.Migration { version: 6, name: "tenant_profile_theme", up: TENANT_0006_PROFILE_THEME },
         sql.Migration { version: 7, name: "tenant_estimates_plan", up: TENANT_0007_ESTIMATES_PLAN },
+        sql.Migration { version: 8, name: "tenant_entry_pause", up: TENANT_0008_ENTRY_PAUSE },
     ]
 }
 
@@ -224,4 +225,15 @@ const TENANT_0007_ESTIMATES_PLAN: str = """
     );
     CREATE INDEX plan_items_day ON plan_items(day, position);
     CREATE INDEX plan_items_task ON plan_items(task_id);
+    """
+
+/// Timer pause: a running entry is paused while `paused_at` is set (the clock is frozen there);
+/// `paused_ms` is the paused time already folded in by resumes. `effective_ms` = the working time
+/// of a finished entry (NULL while running), what earnings and reports count. VIRTUAL because
+/// bsqlite refuses STORED through ALTER.
+const TENANT_0008_ENTRY_PAUSE: str = """
+    ALTER TABLE time_entries ADD COLUMN paused_at INTEGER;
+    ALTER TABLE time_entries ADD COLUMN paused_ms INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE time_entries ADD COLUMN effective_ms INTEGER GENERATED ALWAYS AS
+      (CASE WHEN ended_at IS NULL THEN NULL ELSE ended_at - started_at - paused_ms END) VIRTUAL;
     """

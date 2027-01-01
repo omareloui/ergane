@@ -23,6 +23,20 @@ pub struct EntryRow {
     pub flagged: i64
     pub category_name: Option<str>
     pub category_color: Option<str>
+    /// Set while the running entry is paused (its clock frozen there).
+    pub paused_at: Option<i64>
+    /// Paused time folded in by resumes (not working time).
+    pub paused_ms: i64
+    /// Working time of a finished entry (virtual column); `None` while running.
+    pub effective_ms: Option<i64>
+}
+
+/// The entry as a `Span` (for `span_ms`).
+pub fn EntryRow.span(r: EntryRow) -> ergane.domain.Span {
+    ergane.domain.Span {
+        started_at: r.started_at, ended_at: r.ended_at, rate: r.rate,
+        paused_at: r.paused_at, paused_ms: r.paused_ms, effective_ms: r.effective_ms,
+    }
 }
 
 const ENTRY_SELECT: str = """
@@ -30,7 +44,8 @@ const ENTRY_SELECT: str = """
       p.name AS project_name, p.billing AS billing, p.currency AS currency,
       p.rounding_min AS rounding_min, e.started_at AS started_at, e.ended_at AS ended_at,
       e.source AS source, e.rate AS rate, e.note AS note, e.flagged AS flagged,
-      g.name AS category_name, g.color AS category_color
+      g.name AS category_name, g.color AS category_color,
+      e.paused_at AS paused_at, e.paused_ms AS paused_ms, e.effective_ms AS effective_ms
     FROM time_entries e
     JOIN tasks t ON t.id = e.task_id
     JOIN projects p ON p.id = t.project_id
@@ -94,13 +109,52 @@ pub enum StartResult {
     Archived
 }
 
-/// Stops every running entry at `now` (flagging those past `cap`) inside `tx`; how many.
+/// Stops every running entry at `now` (a paused one at its pause, dropping the trailing pause)
+/// inside `tx`, flagging those whose working time is past `cap`; how many.
 pub fn stop_running_in(tx: sql.Tx, now: i64, cap: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     tx.exec(sql"""
-        UPDATE time_entries SET ended_at = $now, updated_at = $now,
-          flagged = CASE WHEN $now - started_at > $cap THEN 1 ELSE flagged END
+        UPDATE time_entries SET ended_at = COALESCE(paused_at, $now), paused_at = NULL, updated_at = $now,
+          flagged = CASE WHEN COALESCE(paused_at, $now) - started_at - paused_ms > $cap THEN 1 ELSE flagged END
         WHERE ended_at IS NULL AND deleted_at IS NULL
         """)?
+}
+
+/// What `pause_timer` / `resume_timer` did.
+@derive(Copy, Eq, Show)
+pub enum PauseResult {
+    /// Paused (or resumed) now.
+    Changed
+    /// Already in that state: nothing changed.
+    Unchanged
+    /// Nothing runs.
+    NotRunning
+}
+
+/// Freezes the running entry at `now` (`paused_at`). Idempotent.
+pub fn pause_timer(now: i64) -> PauseResult needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> PauseResult {
+        let n = tx.exec(sql"""
+            UPDATE time_entries SET paused_at = $now, updated_at = $now
+            WHERE ended_at IS NULL AND deleted_at IS NULL AND paused_at IS NULL AND started_at <= $now
+            """)?
+        if n > 0 { return .Changed }
+        let running = tx.scalar<i64>(sql"SELECT COUNT(*) FROM time_entries WHERE ended_at IS NULL AND deleted_at IS NULL")?
+        if running > 0 { .Unchanged } else { .NotRunning }
+    })?
+}
+
+/// Resumes the paused running entry at `now`: the pause is folded into `paused_ms`. Idempotent.
+pub fn resume_timer(now: i64) -> PauseResult needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> PauseResult {
+        let n = tx.exec(sql"""
+            UPDATE time_entries
+            SET paused_ms = paused_ms + CASE WHEN $now > paused_at THEN $now - paused_at ELSE 0 END, paused_at = NULL, updated_at = $now
+            WHERE paused_at IS NOT NULL AND ended_at IS NULL AND deleted_at IS NULL
+            """)?
+        if n > 0 { return .Changed }
+        let running = tx.scalar<i64>(sql"SELECT COUNT(*) FROM time_entries WHERE ended_at IS NULL AND deleted_at IS NULL")?
+        if running > 0 { .Unchanged } else { .NotRunning }
+    })?
 }
 
 /// Starts a timer on `task_id`: in one write transaction, ends the active pomodoro/countdown
@@ -142,7 +196,8 @@ pub fn stop_timer(now: i64, cap: i64) -> Option<Stopped> needs { sql.Db } fails 
             """)?
         let .Some(r) = running else { return .None }
         let _ = stop_running_in(tx, now, cap)?
-        .Some(Stopped { id: r.id.clone(), flagged: ergane.domain.over_cap(r.started_at, now, cap) })
+        let end = r.paused_at ?? now
+        .Some(Stopped { id: r.id.clone(), flagged: ergane.domain.over_cap_ms(ergane.domain.live_ms(r.started_at, end, r.paused_ms), cap) })
     })?
 }
 
@@ -177,9 +232,12 @@ pub fn update_entry(id: str, f: EntryFields, now: i64) -> bool needs { sql.Db } 
     let end = f.ended_at
     let rate = f.rate
     let note = f.note.clone()
+    // Paused time stays only while the times are unchanged: typed times win.
     sql"""
-        UPDATE time_entries SET task_id = $task_id, started_at = $start, ended_at = $end, rate = $rate,
-          note = $note, flagged = 0, updated_at = $now
+        UPDATE time_entries SET task_id = $task_id, rate = $rate, note = $note, flagged = 0, updated_at = $now,
+          paused_ms = CASE WHEN started_at = $start AND ended_at IS $end THEN paused_ms ELSE 0 END,
+          paused_at = CASE WHEN $end IS NULL AND started_at = $start THEN paused_at ELSE NULL END,
+          started_at = $start, ended_at = $end
         WHERE id = $id AND deleted_at IS NULL
         """.exec()? > 0
 }
@@ -193,12 +251,15 @@ pub fn delete_entry(id: str, now: i64) -> bool needs { sql.Db } fails { sql.Erro
 /// another one is running by now (one running entry at most).
 pub fn restore_entry(id: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> bool {
-        let n = tx.exec(sql"UPDATE time_entries SET ended_at = COALESCE(ended_at, deleted_at), deleted_at = NULL, updated_at = $now WHERE id = $id AND deleted_at IS NOT NULL AND ended_at IS NULL")?
+        let n = tx.exec(sql"UPDATE time_entries SET ended_at = COALESCE(ended_at, paused_at, deleted_at), deleted_at = NULL, updated_at = $now WHERE id = $id AND deleted_at IS NOT NULL AND ended_at IS NULL")?
         if n > 0 {
             // It was running: reopen it only when nothing else runs.
             let others = tx.scalar<i64>(sql"SELECT COUNT(*) FROM time_entries WHERE ended_at IS NULL AND deleted_at IS NULL")?
             if others == 0 {
+                // Reopened as it was (a paused one stays paused).
                 let _ = tx.exec(sql"UPDATE time_entries SET ended_at = NULL WHERE id = $id")?
+            } else {
+                let _ = tx.exec(sql"UPDATE time_entries SET paused_at = NULL WHERE id = $id")?
             }
             return true
         }
@@ -211,7 +272,7 @@ pub fn restore_entry(id: str, now: i64) -> bool needs { sql.Db } fails { sql.Err
 pub fn review_entry(id: str, trim_to: Option<i64>, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
     match trim_to {
         .Some(cap) => sql"""
-            UPDATE time_entries SET ended_at = started_at + $cap, flagged = 0, updated_at = $now
+            UPDATE time_entries SET ended_at = started_at + $cap + paused_ms, flagged = 0, updated_at = $now
             WHERE id = $id AND deleted_at IS NULL AND ended_at IS NOT NULL AND flagged = 1
             """.exec()? > 0
         .None => sql"""
@@ -263,24 +324,31 @@ pub fn filtered_entries(from: i64, to: i64, project: str, client: str, limit: i6
         """.query_as<EntryRow>()?
 }
 
-/// Start, end and rate of every live entry of a project in `[from, to)`, for totals.
-@derive(sql.Row, Eq, Show, Copy)
+/// Start, end, rate and pause of every live entry of a project in `[from, to)`, for totals.
+@derive(sql.Row, Eq, Show)
 pub struct SpanRow {
     pub started_at: i64
     pub ended_at: Option<i64>
     pub rate: Option<i64>
+    pub paused_at: Option<i64>
+    pub paused_ms: i64
+    pub effective_ms: Option<i64>
 }
 
 /// Totals of the project's entries page: the same finished entries it lists.
 pub fn project_spans(project_id: str, from: i64, to: i64) -> Vec<ergane.domain.Span> needs { sql.Db } fails { sql.Error } {
     let rows = sql"""
-        SELECT e.started_at AS started_at, e.ended_at AS ended_at, e.rate AS rate
+        SELECT e.started_at AS started_at, e.ended_at AS ended_at, e.rate AS rate,
+          e.paused_at AS paused_at, e.paused_ms AS paused_ms, e.effective_ms AS effective_ms
         FROM time_entries e JOIN tasks t ON t.id = e.task_id
         WHERE t.project_id = $project_id AND e.deleted_at IS NULL AND e.ended_at IS NOT NULL AND e.started_at >= $from AND e.started_at < $to
         """.query_as<SpanRow>()?
     let out: Vec<ergane.domain.Span> = []
     for r in rows {
-        out.push(ergane.domain.Span { started_at: r.started_at, ended_at: r.ended_at, rate: r.rate })
+        out.push(ergane.domain.Span {
+            started_at: r.started_at, ended_at: r.ended_at, rate: r.rate,
+            paused_at: r.paused_at, paused_ms: r.paused_ms, effective_ms: r.effective_ms,
+        })
     }
     out
 }
@@ -400,6 +468,16 @@ pub fn last_stopped_today(day_start: i64, now: i64) -> Option<EntryRow> needs { 
         ${sql.frag(ENTRY_SELECT)}
         WHERE e.deleted_at IS NULL AND e.ended_at IS NOT NULL AND e.started_at >= $day_start
           AND e.ended_at >= $since AND t.status != 'archived' AND p.archived_at IS NULL
+        ORDER BY e.ended_at DESC, e.rowid DESC LIMIT 1
+        """.query_opt<EntryRow>()?
+}
+
+/// The live entry that ended last (at or before `now`), e.g. a pomodoro's work phase the
+/// scheduler just ended.
+pub fn last_ended_entry(now: i64) -> Option<EntryRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        ${sql.frag(ENTRY_SELECT)}
+        WHERE e.deleted_at IS NULL AND e.ended_at IS NOT NULL AND e.ended_at <= $now
         ORDER BY e.ended_at DESC, e.rowid DESC LIMIT 1
         """.query_opt<EntryRow>()?
 }

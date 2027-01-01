@@ -564,6 +564,73 @@
     "tracked_ms": 3600000,
     "remaining_ms": 1800000
    }
+  },
+  {
+   "name": "paused running task: its block ends at the pause, not at now; paused time doesn't count",
+   "now": 43200000,
+   "bounds": {
+    "day_from": 0,
+    "day_to": 86400000,
+    "start": 28800000,
+    "end": 79200000
+   },
+   "items": [
+    {
+     "item_id": "a",
+     "task_id": "t1",
+     "estimate_min": 30,
+     "done": false
+    },
+    {
+     "item_id": "b",
+     "task_id": "t2",
+     "estimate_min": 30,
+     "done": false
+    }
+   ],
+   "spans": [
+    {
+     "task_id": "t1",
+     "start": 36000000,
+     "end": null,
+     "paused_at": 39600000,
+     "paused_ms": 600000
+    }
+   ],
+   "running": {
+    "task_id": "t1",
+    "started_at": 36000000,
+    "paused": true
+   },
+   "expect": {
+    "blocks": [
+     {
+      "item_id": "a",
+      "task_id": "t1",
+      "start": 36000000,
+      "end": 39600000,
+      "estimate_ms": 1800000,
+      "actual_ms": 3000000,
+      "state": "overrun",
+      "estimated": true
+     },
+     {
+      "item_id": "b",
+      "task_id": "t2",
+      "start": 43200000,
+      "end": 45000000,
+      "estimate_ms": 1800000,
+      "actual_ms": 0,
+      "state": "upcoming",
+      "estimated": true
+     }
+    ],
+    "unplanned": [],
+    "end_of_day_ms": 36000000,
+    "planned_ms": 3600000,
+    "tracked_ms": 3000000,
+    "remaining_ms": 1800000
+   }
   }
  ]
 }
