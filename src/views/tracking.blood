@@ -442,7 +442,7 @@ pub fn entries_page(v: EntriesView, nav: NavUser) -> html.Html {
     }
     let body = html"""
         <main>
-        ${topbar("Entries", html"<a class=\"btn\" href=\"/entries/new\" hx-get=\"/entries/new\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\">${icon("plus")}Entry</a>")}
+        ${topbar("Entries", sheet_button("/entries/new", "Entry", "btn primary"))}
         <div id="report" class="col gap-4">
         ${range_seg("/entries", v.range, filters)}
         <h2 class="t-xs fw-6 upper fg-2">${ergane.domain.range_label(v.range)}</h2>
@@ -625,7 +625,7 @@ pub fn project_entries_page(v: ProjectEntriesView, nav: NavUser) -> html.Html {
     let body = html"""
         <main>
         ${back_link("/projects/${v.project_id}", v.project_name)}
-        ${topbar("Entries", html"<a class=\"btn\" href=\"/entries/new\" hx-get=\"/entries/new\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\">${icon("plus")}Entry</a>")}
+        ${topbar("Entries", sheet_button("/entries/new", "Entry", "btn primary"))}
         <form method="get" action="/projects/${v.project_id}/entries" class="g-2 md:g-3 gap-2 ai-e mb-4">
         <label class="field"><span>From</span><input type="date" name="from" value="${v.from}"></label>
         <label class="field"><span>To</span><input type="date" name="to" value="${v.to}"></label>

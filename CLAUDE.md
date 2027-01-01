@@ -309,8 +309,11 @@ Tests are `*_tests.blood` beside the code.
   (`ergane.days.closed`). `EntryRow` carries the category.
 - Form sheet: every signed-in page has `#form-sheet` (`#sheet-body`). List links carry
   `hx-get=<form url> hx-target="#sheet-body" data-sheet="form-sheet"`; the GET handlers of
-  project new/edit, task edit, entry new/edit, client/category edit answer htmx with
-  `sheet_form(title, <form>)` only. The forms still post as plain forms (full page after).
+  project new/edit, task edit, entry new/edit, client/category new/edit answer htmx with
+  `sheet_form(title, <form>)` only (its header carries the title + close; a `.card` form loses
+  its chrome inside `#sheet-body`). New-item top bar actions: `sheet_button(href, label,
+  "btn primary")` (`+ Project`, `+ Entry`, `+ Client`, `+ Category`). The forms still post as
+  plain forms (full page after; a failed create re-renders the form page with a 400).
 
 ## Upgrading Blood
 

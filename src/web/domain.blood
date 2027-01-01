@@ -34,6 +34,8 @@ const ROUTE_SETTINGS: u32 = 37
 const ROUTE_SETTINGS_SAVE: u32 = 38
 /// No-JS fallback for `DELETE /tasks/{id}` (route ids must be unique).
 const ROUTE_TASK_DELETE_POST: u32 = 39
+const ROUTE_CLIENT_NEW: u32 = 140
+const ROUTE_CATEGORY_NEW: u32 = 141
 
 /// Registers the domain routes.
 pub fn domain_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -52,12 +54,14 @@ pub fn domain_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Delete, "/tasks/{id}", ROUTE_TASK_DELETE)?
     b.add(.Post, "/tasks/{id}/delete", ROUTE_TASK_DELETE_POST)?
     b.add(.Get, "/clients", ROUTE_CLIENTS)?
+    b.add(.Get, "/clients/new", ROUTE_CLIENT_NEW)?
     b.add(.Post, "/clients", ROUTE_CLIENT_CREATE)?
     b.add(.Get, "/clients/{id}/edit", ROUTE_CLIENT_EDIT)?
     b.add(.Post, "/clients/{id}/edit", ROUTE_CLIENT_UPDATE)?
     b.add(.Post, "/clients/{id}/archive", ROUTE_CLIENT_ARCHIVE)?
     b.add(.Post, "/clients/{id}/unarchive", ROUTE_CLIENT_UNARCHIVE)?
     b.add(.Get, "/categories", ROUTE_CATEGORIES)?
+    b.add(.Get, "/categories/new", ROUTE_CATEGORY_NEW)?
     b.add(.Post, "/categories", ROUTE_CATEGORY_CREATE)?
     b.add(.Get, "/categories/{id}/edit", ROUTE_CATEGORY_EDIT)?
     b.add(.Post, "/categories/{id}/edit", ROUTE_CATEGORY_UPDATE)?
@@ -69,7 +73,7 @@ pub fn domain_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 
 /// Whether `id` is one of the routes above.
 pub fn is_domain_route(id: u32) -> bool {
-    id >= ROUTE_PROJECTS && id <= ROUTE_TASK_DELETE_POST
+    (id >= ROUTE_PROJECTS && id <= ROUTE_TASK_DELETE_POST) || id == ROUTE_CLIENT_NEW || id == ROUTE_CATEGORY_NEW
 }
 
 /// Answers a domain route inside the tenant scope.
@@ -88,13 +92,15 @@ pub fn domain_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> ht
         ROUTE_TASK_UPDATE => task_update(req, nav, now)?
         ROUTE_TASK_STATUS => task_status(req, nav, now)?
         ROUTE_TASK_DELETE | ROUTE_TASK_DELETE_POST => task_delete(req, nav, now)?
-        ROUTE_CLIENTS => clients_list(req, nav, blank_client(), 200)?
+        ROUTE_CLIENTS => clients_list(req, nav)?
+        ROUTE_CLIENT_NEW => client_form_response(req, blank_client(), nav)
         ROUTE_CLIENT_CREATE => client_create(req, nav, now)?
         ROUTE_CLIENT_EDIT => client_edit(req, nav)?
         ROUTE_CLIENT_UPDATE => client_update(req, nav)?
         ROUTE_CLIENT_ARCHIVE => client_archive(req, .Some(now))?
         ROUTE_CLIENT_UNARCHIVE => client_archive(req, .None)?
-        ROUTE_CATEGORIES => categories_list(req, nav, blank_category(), 200)?
+        ROUTE_CATEGORIES => categories_list(req, nav)?
+        ROUTE_CATEGORY_NEW => category_form_response(req, blank_category(), nav)
         ROUTE_CATEGORY_CREATE => category_create(req, nav, now)?
         ROUTE_CATEGORY_EDIT => category_edit(req, nav)?
         ROUTE_CATEGORY_UPDATE => category_update(req, nav)?
@@ -178,10 +184,16 @@ priv fn blank_category() -> ergane.views.CategoryFormView {
     ergane.views.CategoryFormView { id: .None, name: "", color: "blue", error: .None }
 }
 
-priv fn categories_list(req: http.Request, nav: ergane.views.NavUser, form: ergane.views.CategoryFormView, status: u16) -> http.Response needs { sql.Db } fails { sql.Error } {
+priv fn categories_list(req: http.Request, nav: ergane.views.NavUser) -> http.Response needs { sql.Db } fails { sql.Error } {
     let archived = query_flag(req, "archived")
     let list = ergane.store.tenant.list_categories(archived)?
-    page_response(status, ergane.views.categories_page(list, archived, form, nav))
+    page_response(200, ergane.views.categories_page(list, archived, nav))
+}
+
+/// The category form (new or edit): alone for the form sheet (htmx), else the page.
+priv fn category_form_response(req: http.Request, form: ergane.views.CategoryFormView, nav: ergane.views.NavUser) -> http.Response {
+    if is_htmx(req) { return page_response(200, ergane.views.sheet_form(ergane.views.category_form_title(form), ergane.views.category_form(form, nav.csrf))) }
+    page_response(200, ergane.views.category_form_page(form, nav))
 }
 
 /// The form's name and color, or the form to show again with the problem.
@@ -207,7 +219,7 @@ priv fn read_category(f: Vec<(str, str)>, id: Option<str>) -> Result<(str, str),
 priv fn category_create(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let (name, color) = match read_category(form_pairs(req), .None) {
         .Ok(v) => v
-        .Err(view) => return categories_list(req, nav, view, 400)?
+        .Err(view) => return page_response(400, ergane.views.category_form_page(view, nav))
     }
     let .Some(id) = fresh_id() else { return server_error() }
     ergane.store.tenant.create_category(id, name, color, now)?
@@ -218,8 +230,7 @@ priv fn category_edit(req: http.Request, nav: ergane.views.NavUser) -> http.Resp
     let .Some(id) = path_id(req) else { return not_found() }
     let .Some(c) = ergane.store.tenant.get_category(id)? else { return not_found() }
     let form = ergane.views.CategoryFormView { id: .Some(c.id.clone()), name: c.name.clone(), color: c.color.clone(), error: .None }
-    if is_htmx(req) { return page_response(200, ergane.views.sheet_form("Edit category", ergane.views.category_form(form, nav.csrf))) }
-    page_response(200, ergane.views.category_edit_page(form, nav))
+    category_form_response(req, form, nav)
 }
 
 priv fn category_update(req: http.Request, nav: ergane.views.NavUser) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -227,7 +238,7 @@ priv fn category_update(req: http.Request, nav: ergane.views.NavUser) -> http.Re
     if ergane.store.tenant.get_category(id)?.is_none() { return not_found() }
     let (name, color) = match read_category(form_pairs(req), .Some(id.clone())) {
         .Ok(v) => v
-        .Err(view) => return page_response(400, ergane.views.category_edit_page(view, nav))
+        .Err(view) => return page_response(400, ergane.views.category_form_page(view, nav))
     }
     if !ergane.store.tenant.update_category(id, name, color)? { return not_found() }
     see_other("/categories")
@@ -245,10 +256,16 @@ priv fn blank_client() -> ergane.views.ClientFormView {
     ergane.views.ClientFormView { id: .None, name: "", notes: "", error: .None }
 }
 
-priv fn clients_list(req: http.Request, nav: ergane.views.NavUser, form: ergane.views.ClientFormView, status: u16) -> http.Response needs { sql.Db } fails { sql.Error } {
+priv fn clients_list(req: http.Request, nav: ergane.views.NavUser) -> http.Response needs { sql.Db } fails { sql.Error } {
     let archived = query_flag(req, "archived")
     let list = ergane.store.tenant.list_clients(archived)?
-    page_response(status, ergane.views.clients_page(list, archived, form, nav))
+    page_response(200, ergane.views.clients_page(list, archived, nav))
+}
+
+/// The client form (new or edit): alone for the form sheet (htmx), else the page.
+priv fn client_form_response(req: http.Request, form: ergane.views.ClientFormView, nav: ergane.views.NavUser) -> http.Response {
+    if is_htmx(req) { return page_response(200, ergane.views.sheet_form(ergane.views.client_form_title(form), ergane.views.client_form(form, nav.csrf))) }
+    page_response(200, ergane.views.client_form_page(form, nav))
 }
 
 priv fn read_client(f: Vec<(str, str)>, id: Option<str>) -> Result<(str, Option<str>), ergane.views.ClientFormView> {
@@ -269,7 +286,7 @@ priv fn read_client(f: Vec<(str, str)>, id: Option<str>) -> Result<(str, Option<
 priv fn client_create(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let (name, notes) = match read_client(form_pairs(req), .None) {
         .Ok(v) => v
-        .Err(view) => return clients_list(req, nav, view, 400)?
+        .Err(view) => return page_response(400, ergane.views.client_form_page(view, nav))
     }
     let .Some(id) = fresh_id() else { return server_error() }
     ergane.store.tenant.create_client(id, name, notes, now)?
@@ -280,8 +297,7 @@ priv fn client_edit(req: http.Request, nav: ergane.views.NavUser) -> http.Respon
     let .Some(id) = path_id(req) else { return not_found() }
     let .Some(c) = ergane.store.tenant.get_client(id)? else { return not_found() }
     let form = ergane.views.ClientFormView { id: .Some(c.id.clone()), name: c.name.clone(), notes: c.notes.clone() ?? "", error: .None }
-    if is_htmx(req) { return page_response(200, ergane.views.sheet_form("Edit client", ergane.views.client_form(form, nav.csrf))) }
-    page_response(200, ergane.views.client_edit_page(form, nav))
+    client_form_response(req, form, nav)
 }
 
 priv fn client_update(req: http.Request, nav: ergane.views.NavUser) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -289,7 +305,7 @@ priv fn client_update(req: http.Request, nav: ergane.views.NavUser) -> http.Resp
     if ergane.store.tenant.get_client(id)?.is_none() { return not_found() }
     let (name, notes) = match read_client(form_pairs(req), .Some(id.clone())) {
         .Ok(v) => v
-        .Err(view) => return page_response(400, ergane.views.client_edit_page(view, nav))
+        .Err(view) => return page_response(400, ergane.views.client_form_page(view, nav))
     }
     if !ergane.store.tenant.update_client(id, name, notes)? { return not_found() }
     see_other("/clients")

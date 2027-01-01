@@ -263,6 +263,7 @@
   .now b { position: absolute; translate: 0 -50%; padding: 0 var(--s-1); border-radius: var(--r-pill); background: var(--danger); color: #fff; font: 600 var(--t-xs); }
   .sheet { width: 100%; max-width: var(--content); max-height: 85dvh; margin: auto auto 0; padding: var(--s-4); border: 1px solid var(--line); border-radius: var(--r-xl) var(--r-xl) 0 0; background: var(--surface-2); color: var(--fg); box-shadow: var(--sh-dock); }
   .sheet::backdrop { background: rgb(0 0 0 / 0.5); }
+  #sheet-body > form.card { padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
   @media (min-width: 48rem) { .sheet { margin: auto; border-radius: var(--r-xl); } }
 
   .prose { max-width: 40rem; }

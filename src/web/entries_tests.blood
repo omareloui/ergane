@@ -156,12 +156,15 @@ test "sheet forms: htmx gets the form alone, a plain GET the page" {
             ("/entries/$entry/edit", "Edit entry"),
             ("/clients/$acme/edit", "Edit client"),
             ("/categories/$cat/edit", "Edit category"),
+            ("/clients/new", "New client"),
+            ("/categories/new", "New category"),
         ]
         for (path, title) in forms {
             let hx = http.call(.Get, path, "Cookie: $SESSION_COOKIE=$s\r\nHX-Request: true")
             let frag = body_text(hx)
             assert hx.status == 200
-            assert frag.contains("<h2 class=\"mb-3\">$title</h2>") && frag.contains("<form method=\"post\"")
+            assert frag.contains("<h2 class=\"grow\" id=\"form-sheet-title\">$title</h2>") && frag.contains("<form method=\"post\"")
+            assert frag.contains("<form method=\"dialog\"")
             assert !frag.contains("<!DOCTYPE") && !frag.contains("class=\"topbar\"") && !frag.contains("id=\"form-sheet\"")
             let full = body_text(get_as(path, s))
             assert full.contains("<!DOCTYPE") && full.contains("<h1 class=\"vt-title\">$title</h1>")
@@ -170,6 +173,17 @@ test "sheet forms: htmx gets the form alone, a plain GET the page" {
         let list = body_text(get_as("/projects", s))
         assert list.contains("hx-get=\"/projects/new\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\"")
         assert list.split("id=\"form-sheet\"").len() == 2
+        assert list.contains("data-sheet=\"form-sheet\">") && list.contains("Project</a>") && !list.contains("New</a>")
+        // Clients and categories open their new forms in the sheet too (no inline form).
+        let clients = body_text(get_as("/clients", s))
+        assert clients.contains("<a class=\"btn primary\" href=\"/clients/new\" hx-get=\"/clients/new\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\">")
+        assert !clients.contains("action=\"/clients\"")
+        let cats = body_text(get_as("/categories", s))
+        assert cats.contains("<a class=\"btn primary\" href=\"/categories/new\" hx-get=\"/categories/new\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\">")
+        assert !cats.contains("action=\"/categories\"")
+        // Today's and the entries page's new entry both use the sheet; Entry is accented.
+        assert body_text(get_as("/today", s)).contains("<a class=\"btn primary icon\" href=\"/entries/new?date=")
+        assert body_text(get_as("/entries", s)).contains("<a class=\"btn primary\" href=\"/entries/new\" hx-get=\"/entries/new\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\">")
         assert body_text(get_as("/projects/$p", s)).contains("hx-get=\"/tasks/$design/edit\" hx-target=\"#sheet-body\"")
         // A sheet form still posts as a plain form.
         assert post_as("/clients/$acme/edit", s, csrf, "name=Acme%20Ltd&notes=").status == 303

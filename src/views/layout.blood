@@ -110,11 +110,10 @@ pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
 
 /// The sheet list links open forms in (Phase 15): `[data-sheet=form-sheet]` + `hx-get` into
 /// `#sheet-body` (the handler answers an htmx GET with the form alone). Without JS the same
-/// links open the full form page.
+/// links open the full form page. The close button comes with the form (`sheet_form`).
 priv fn form_sheet() -> html.Html {
     html"""
-        <dialog class="sheet" id="form-sheet" aria-label="Form">
-        <form method="dialog" class="row jc-sb"><span></span><button class="btn ghost icon" aria-label="Close">${icon("close")}</button></form>
+        <dialog class="sheet" id="form-sheet" aria-labelledby="form-sheet-title">
         <div id="sheet-body"></div>
         </dialog>
         """

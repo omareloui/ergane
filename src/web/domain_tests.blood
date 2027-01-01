@@ -31,19 +31,17 @@ priv fn new_category(s: str, csrf: str, name: str, color: str) -> str needs { ht
     let page = body_text(get_as("/categories", s))
     // Newest isn't necessarily first (sorted by name): find the row with this name.
     let at = page.find(">$name</span>") ?? fail std.NotFound {}
-    let before = page[..at].clone()
-    let marker = "/categories/"
-    let last = loop (from: u64 = 0, found: u64 = 0) {
-        let i = before.find_from(marker, from) ?? break found
-        continue(i + 1, i)
-    }
-    id_after(page[last..].clone(), marker)?
+    // The row's edit link comes after its name (`/categories/new` sits in the top bar).
+    id_after(page[at..].clone(), "/categories/")?
 }
 
 priv fn new_client(s: str, csrf: str, name: str) -> str needs { http.App } fails { std.NotFound } {
     let r = post_as("/clients", s, csrf, "name=$name&notes=")
     assert r.status == 303
-    id_after(body_text(get_as("/clients", s)), "/clients/")?
+    // The row's edit link comes after its name (`/clients/new` sits in the top bar).
+    let page = body_text(get_as("/clients", s))
+    let at = page.find(">$name") ?? fail std.NotFound {}
+    id_after(page[at..].clone(), "/clients/")?
 }
 
 priv fn new_project(s: str, csrf: str, body: str) -> str needs { http.App } fails { std.NotFound } {

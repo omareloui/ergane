@@ -134,7 +134,7 @@ pub fn projects_page(v: ProjectsView, nav: NavUser) -> html.Html {
     let title = if filter.archived { "Archived projects" } else { "Projects" }
     let body = html"""
         <main>
-        ${topbar(title, html"<a class=\"btn primary\" href=\"/projects/new\" hx-get=\"/projects/new\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\">${icon("plus")}New</a>")}
+        ${topbar(title, sheet_button("/projects/new", "Project", "btn primary"))}
         <form method="get" action="/projects" class="g-2 md:g-3 gap-2 ai-c mb-4">
         <select name="category" aria-label="Category">${Options { items: cat_opts }}</select>
         <select name="client" aria-label="Client">${Options { items: client_opts }}</select>

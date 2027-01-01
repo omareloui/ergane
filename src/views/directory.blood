@@ -1,6 +1,6 @@
 namespace ergane.views
 
-// Categories and clients: list + inline create form, edit page, archive/restore.
+// Categories and clients: list, new/edit form (sheet or page), archive/restore.
 
 /// Hidden CSRF field for plain forms.
 pub fn csrf_input(csrf: str) -> html.Html {
@@ -34,9 +34,19 @@ impl html.Render for Options {
     }
 }
 
-/// A form opened in the form sheet (`#sheet-body`): its title and the form, no page chrome.
+/// A form opened in the form sheet (`#sheet-body`): a header (title + close, as `today`'s
+/// sheets) and the form, no page chrome.
 pub fn sheet_form(title: str, form: html.Html) -> html.Html {
-    html"<h2 class=\"mb-3\">$title</h2>$form"
+    html"""
+        <div class="row gap-2 mb-3"><h2 class="grow" id="form-sheet-title">$title</h2>
+        <form method="dialog" class="inline"><button type="submit" class="btn ghost icon" aria-label="Close">${icon("close")}</button></form></div>
+        $form
+        """
+}
+
+/// A top bar action that opens `href`'s form in the form sheet (the page without JS).
+pub fn sheet_button(href: str, label: str, class: str) -> html.Html {
+    html"<a class=\"$class\" href=\"$href\" hx-get=\"$href\" hx-target=\"#sheet-body\" data-sheet=\"form-sheet\">${icon("plus")}$label</a>"
 }
 
 /// A colored dot for a palette key (`ergane.domain.category_colors`).
@@ -95,7 +105,7 @@ pub fn category_form(f: CategoryFormView, csrf: str) -> html.Html {
         .None => ("/categories", "Add category")
     }
     html"""
-        <form method="post" action="$action" class="card col gap-4 mb-4">
+        <form method="post" action="$action" class="card col gap-4 max-w">
         ${csrf_input(csrf)}
         ${error_box(f.error)}
         <label class="field"><span>Name</span><input name="name" value="${f.name}" maxlength="120" required autocomplete="off"></label>
@@ -105,8 +115,8 @@ pub fn category_form(f: CategoryFormView, csrf: str) -> html.Html {
         """
 }
 
-/// `/categories`: active (or archived) categories and the add form.
-pub fn categories_page(list: Vec<ergane.store.tenant.Category>, archived: bool, form: CategoryFormView, nav: NavUser) -> html.Html {
+/// `/categories`: active (or archived) categories; `+ Category` opens the new form in the sheet.
+pub fn categories_page(list: Vec<ergane.store.tenant.Category>, archived: bool, nav: NavUser) -> html.Html {
     let csrf = nav.csrf.clone()
     let rows: Vec<html.Html> = []
     for c in list {
@@ -124,12 +134,11 @@ pub fn categories_page(list: Vec<ergane.store.tenant.Category>, archived: bool, 
     } else {
         html.Html.empty()
     }
-    let add = if archived { html.Html.empty() } else { category_form(form, csrf) }
+    let add = if archived { html.Html.empty() } else { sheet_button("/categories/new", "Category", "btn primary") }
     let title = if archived { "Archived categories" } else { "Categories" }
     let body = html"""
         <main>
-        ${topbar(title, html.Html.empty())}
-        $add
+        ${topbar(title, add)}
         $empty
         ${row_list(rows)}
         ${archived_toggle("/categories", archived)}
@@ -138,16 +147,22 @@ pub fn categories_page(list: Vec<ergane.store.tenant.Category>, archived: bool, 
     page(title, body, .Some(nav.clone()))
 }
 
-/// `/categories/{id}/edit`.
-pub fn category_edit_page(form: CategoryFormView, nav: NavUser) -> html.Html {
+/// The form's title: "New category" or "Edit category".
+pub fn category_form_title(f: CategoryFormView) -> str {
+    if f.id.is_some() { "Edit category" } else { "New category" }
+}
+
+/// `/categories/new` and `/categories/{id}/edit` (and a create/update that failed validation).
+pub fn category_form_page(form: CategoryFormView, nav: NavUser) -> html.Html {
+    let title = category_form_title(form)
     let body = html"""
         <main>
         ${back_link("/categories", "Categories")}
-        ${topbar("Edit category", html.Html.empty())}
+        ${topbar(title, html.Html.empty())}
         ${category_form(form, nav.csrf)}
         </main>
         """
-    page("Edit category", body, .Some(nav.clone()))
+    page(title, body, .Some(nav.clone()))
 }
 
 // --- Clients ----------------------------------------------------------------------------------
@@ -166,7 +181,7 @@ pub fn client_form(f: ClientFormView, csrf: str) -> html.Html {
         .None => ("/clients", "Add client")
     }
     html"""
-        <form method="post" action="$action" class="card col gap-4 mb-4">
+        <form method="post" action="$action" class="card col gap-4 max-w">
         ${csrf_input(csrf)}
         ${error_box(f.error)}
         <label class="field"><span>Name</span><input name="name" value="${f.name}" maxlength="120" required autocomplete="off"></label>
@@ -176,8 +191,8 @@ pub fn client_form(f: ClientFormView, csrf: str) -> html.Html {
         """
 }
 
-/// `/clients`: active (or archived) clients and the add form.
-pub fn clients_page(list: Vec<ergane.store.tenant.Client>, archived: bool, form: ClientFormView, nav: NavUser) -> html.Html {
+/// `/clients`: active (or archived) clients; `+ Client` opens the new form in the sheet.
+pub fn clients_page(list: Vec<ergane.store.tenant.Client>, archived: bool, nav: NavUser) -> html.Html {
     let csrf = nav.csrf.clone()
     let rows: Vec<html.Html> = []
     for c in list {
@@ -199,12 +214,11 @@ pub fn clients_page(list: Vec<ergane.store.tenant.Client>, archived: bool, form:
     } else {
         html.Html.empty()
     }
-    let add = if archived { html.Html.empty() } else { client_form(form, csrf) }
+    let add = if archived { html.Html.empty() } else { sheet_button("/clients/new", "Client", "btn primary") }
     let title = if archived { "Archived clients" } else { "Clients" }
     let body = html"""
         <main>
-        ${topbar(title, html.Html.empty())}
-        $add
+        ${topbar(title, add)}
         $empty
         ${row_list(rows)}
         ${archived_toggle("/clients", archived)}
@@ -213,14 +227,20 @@ pub fn clients_page(list: Vec<ergane.store.tenant.Client>, archived: bool, form:
     page(title, body, .Some(nav.clone()))
 }
 
-/// `/clients/{id}/edit`.
-pub fn client_edit_page(form: ClientFormView, nav: NavUser) -> html.Html {
+/// The form's title: "New client" or "Edit client".
+pub fn client_form_title(f: ClientFormView) -> str {
+    if f.id.is_some() { "Edit client" } else { "New client" }
+}
+
+/// `/clients/new` and `/clients/{id}/edit` (and a create/update that failed validation).
+pub fn client_form_page(form: ClientFormView, nav: NavUser) -> html.Html {
+    let title = client_form_title(form)
     let body = html"""
         <main>
         ${back_link("/clients", "Clients")}
-        ${topbar("Edit client", html.Html.empty())}
+        ${topbar(title, html.Html.empty())}
         ${client_form(form, nav.csrf)}
         </main>
         """
-    page("Edit client", body, .Some(nav.clone()))
+    page(title, body, .Some(nav.clone()))
 }

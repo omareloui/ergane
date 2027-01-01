@@ -396,7 +396,7 @@ pub fn today_page(v: TodayView, nav: NavUser) -> html.Html {
     let actions = html"""
         <a class="btn ghost icon" href="/today?day=${v.prev}" aria-label="Day before">←</a>
         <a class="btn ghost icon" href="/today?day=${v.next}" aria-label="Day after">→</a>
-        <a class="btn icon" href="/entries/new?date=${v.day}" aria-label="New entry">${icon("plus")}</a>
+        <a class="btn primary icon" href="/entries/new?date=${v.day}" hx-get="/entries/new?date=${v.day}" hx-target="#sheet-body" data-sheet="form-sheet" aria-label="New entry">${icon("plus")}</a>
         """
     let start = if v.is_today { start_sheet(v.tasks, csrf) } else { html.Html.empty() }
     let pick = html"<div id=\"pick\" hx-get=\"/today/pick?day=${v.day}\" hx-trigger=\"open from:closest dialog\"><p class=\"fg-2 py-3\">Loading…</p></div>"
