@@ -4,7 +4,9 @@ test "page loads htmx, flow.js, app.js and the Alpine CSP build" {
     let out = page("T", html.Html.empty(), .None).into_str()
     assert out.contains("<script src=\"/static/vendor/htmx-2.0.11.min.js\" defer>")
     assert out.contains("<script src=\"/static/vendor/alpine-csp-3.17.6.min.js\" defer>")
-    assert out.contains("<script src=\"/static/flow.js\" defer>")
+    // Blocking, right after the stylesheet: holds the body until app.css applies (no FOUC).
+    assert out.contains("<link rel=\"stylesheet\" href=\"/static/app.css\">")
+    assert out.contains("<script src=\"/static/flow.js\"></script>")
     assert out.contains("<script src=\"/static/app.js\" defer>")
     assert !out.contains("hx-headers")
 }

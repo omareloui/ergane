@@ -212,8 +212,8 @@ Tests are `*_tests.blood` beside the code.
 
 ## Motion (Phase 10)
 
-- `static/flow.js` (`window.erganeFlow`: `mount`, `set`, `text`, `rollFrom`; loaded before
-  `app.js`, precached): digit roll + label crossfade, WAAPI on transform/opacity, width animated
+- `static/flow.js` (`window.erganeFlow`: `mount`, `set`, `text`, `rollFrom`; the one non-`defer`
+  script, right after `app.css`, so Gecko can't paint an unstyled body (FOUC); precached): digit roll + label crossfade, WAAPI on transform/opacity, width animated
   only when the length changes; reduced motion or a hidden tab = plain swap. Its pure diff
   (`plan`, `direction`, `textLike`) runs in `tests/js/flow.test.js`.
 - Clocks use the Alpine directive `x-flow="prop"` (or `x-flow.text` for labels), never `x-text`.

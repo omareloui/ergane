@@ -45,6 +45,9 @@ priv fn theme_color(theme: str) -> html.Html {
 
 /// Wraps `body` in the HTML shell: meta, stylesheet, vendored htmx + Alpine (CSP build), and,
 /// when someone is signed in, the app shell (icon rail on md+, bottom tab bar on phones).
+/// flow.js is the one parser-blocking script, on purpose: the parser must wait for app.css before
+/// running it, so Gecko (Firefox, Zen) can't paint an unstyled body on navigation. It only
+/// defines `window.erganeFlow`; everything else stays `defer`.
 pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
     let theme = match user {
         .Some(u) => theme_attr(u.theme)
@@ -65,8 +68,8 @@ pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
         ${theme_color(theme)}
         <meta name="apple-mobile-web-app-capable" content="yes">
         <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+        <script src="/static/flow.js"></script>
         <script src="/static/vendor/htmx-2.0.11.min.js" defer></script>
-        <script src="/static/flow.js" defer></script>
         <script src="/static/app.js" defer></script>
         <script src="/static/offline-core.js" defer></script>
         <script src="/static/offline.js" defer></script>
