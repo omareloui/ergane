@@ -36,6 +36,25 @@ test "settings: the theme is saved, unknown values store system" {
     }
 }
 
+test "settings: the theme saves on its own (htmx 204, plain form back to settings)" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let page = body_text(get_as("/settings", s))
+        assert page.contains("hx-post=\"/settings/theme\"")
+        let hx = http.call(.Post, "/settings/theme", "Cookie: $SESSION_COOKIE=$s\r\nOrigin: $ORIGIN\r\nHX-Request: true\r\nContent-Type: application/x-www-form-urlencoded", "_csrf=$csrf&theme=dark")
+        assert hx.status == 204
+        assert body_text(get_as("/today", s)).contains("data-theme=\"dark\"")
+        assert post_as("/settings/theme", s, csrf, "theme=light").status == 303
+        assert body_text(get_as("/today", s)).contains("data-theme=\"light\"")
+        assert post_as("/settings/theme", s, csrf, "theme=%3Cscript%3E").status == 303
+        assert body_text(get_as("/today", s)).contains("data-theme=\"system\"")
+        // The other settings stay as they were.
+        assert body_text(get_as("/settings", s)).contains("name=\"pomo_work_min\" value=\"25\"")
+    }
+}
+
 test "cross-tenant: user B's theme save doesn't touch user A" {
     provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
         let _ = ergane.store.migrate_shared()?

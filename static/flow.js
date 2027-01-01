@@ -71,7 +71,6 @@
     tokens = {
       roll: ms("--d-4", 520),
       fade: ms("--d-3", 320),
-      spring: cs.getPropertyValue("--ease-spring").trim() || "ease-out",
       out: cs.getPropertyValue("--ease-out").trim() || "ease-out",
     };
     return tokens;
@@ -86,7 +85,7 @@
     }
   }
 
-  const shift = (v) => `translateY(${(-v * LINE).toFixed(3)}em)`;
+  const shift = (v) => `translateY(${(-v * LINE).toFixed(4)}em)`;
 
   function charNode(c) {
     const span = document.createElement("span");
@@ -236,12 +235,34 @@
   }
 
   // Up: from `a` to `b`, or to b + 10 when it wraps (9 → 0). Down: from a, or a + 10, to b.
+  // Ease-out with no overshoot: the digit glides into its cell and stops there. A roll that
+  // interrupts another starts from where the column is right now, so it never jumps back.
   function roll(col, a, b, dir, t) {
-    for (const anim of col.getAnimations()) anim.cancel();
-    const from = dir > 0 || b <= a ? a : a + 10;
-    const to = dir > 0 && b < a ? b + 10 : b;
+    const running = col.getAnimations();
+    let p = a;
+    if (running.length) {
+      const at = cellNow(col);
+      if (at != null) p = ((at % 10) + 10) % 10;
+      for (const anim of running) anim.cancel();
+    }
+    const up = dir > 0;
+    const f = up ? p : p < b ? p + 10 : p;
+    const to = up ? (b < f ? b + 10 : b) : b;
     col.style.setProperty("--v", String(b));
-    col.animate([{ transform: shift(from) }, { transform: shift(to) }], { duration: t.roll, easing: t.spring });
+    if (Math.abs(to - f) < 0.01) return;
+    col.animate([{ transform: shift(f) }, { transform: shift(to) }], { duration: t.roll, easing: t.out });
+  }
+
+  // The cell (fractional) a column shows right now, from its live transform.
+  function cellNow(col) {
+    try {
+      const cs = getComputedStyle(col);
+      const m = new DOMMatrixReadOnly(cs.transform);
+      const em = parseFloat(cs.fontSize) || 16;
+      return -m.m42 / (em * LINE);
+    } catch (_) {
+      return null;
+    }
   }
 
   /** Mounts `el` showing `from`, then rolls to its current text (swapped-in fragments). */

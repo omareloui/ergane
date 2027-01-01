@@ -194,14 +194,24 @@ Tests are `*_tests.blood` beside the code.
 
 - Reference: `.plans/10-design-system.md`. `static/app.css` = `@layer reset, tokens, base,
   components, utilities, motion` (utilities win). Closed utility vocabulary: compose utilities, no
-  per-page CSS; add a class to the design doc's table before using it. Budget 26 KB raw.
+  per-page CSS; add a class to the design doc's table before using it. Budget 31 KB raw.
 - Theme: tenant `profile.theme` (`system|dark|light`, `ergane.domain.clean_theme` on save) →
   `NavUser.theme` → `<html data-theme>`. Tokens switch on `[data-theme=light]` and, for `system`,
-  `prefers-color-scheme`. `/offline` gets it from IndexedDB (`ErganeCore.applyTheme`).
+  `prefers-color-scheme`. `/offline` gets it from IndexedDB (`ErganeCore.applyTheme`). On
+  `/settings` a theme pick applies at once (app.js sets `data-theme` + `theme-color`) and saves
+  alone via htmx `POST /settings/theme` (204; plain form → 303).
+- Privacy/terms links: footer on signed-out pages only (Google's consent screen links the home
+  page); signed in, they're at the foot of `/settings` (`legal_links`).
+- Selects: app.js `erganeSelect` enhances every `<select>` (skip with `data-native`) into a
+  button + listbox popover (`.csel`). The native select stays inside, hidden, and owns the value:
+  a pick fires `input` + `change`, and script writes to `.value`/`.selectedIndex` (x-model,
+  Detect) update the button. Search shows with `data-search` or ≥ 9 options (`data-search="off"`
+  never). The popover lives in the nearest `<dialog>` (modals make the rest inert) else `<body>`.
 - Shell (`src/views/layout.blood`): `.app` = `.rail` (md+) + `.page` + `.tabbar` (phones).
   `NavUser.section` (set by `nav_section` in `src/web/app.blood` from the route id) drives
   `aria-current`; clients/categories/settings show as More (`/settings` lists them on phones).
-  Dashboard and projects pages get the wide column on md+.
+  Dashboard, entries, projects, clients and categories get the wide column on md+. On md+ the
+  bottom padding sits on `.page`, not `.app`, so the sticky rail's grid row spans the full scroll.
 - Page headers: `topbar(title, actions)` (it also holds the sync chip); `back_link` above it.
 - Icons: `icon(name)` → `<svg class="ic"><use href="/static/icons/sprite.svg#i-NAME">` built with
   `html.Buffer`; names from `icon_names()`, unknown → empty. Icon-only buttons need `aria-label`.
@@ -213,11 +223,14 @@ Tests are `*_tests.blood` beside the code.
 ## Motion (Phase 10)
 
 - `static/flow.js` (`window.erganeFlow`: `mount`, `set`, `text`, `rollFrom`; the one non-`defer`
-  script, right after `app.css`, so Gecko can't paint an unstyled body (FOUC); precached): digit roll + label crossfade, WAAPI on transform/opacity, width animated
+  script, right after `app.css`, so Gecko can't paint an unstyled body (FOUC); precached): digit roll
+  (`--ease-out`, no overshoot; an interrupted roll continues from the column's live position) +
+  label crossfade, WAAPI on transform/opacity, width animated
   only when the length changes; reduced motion or a hidden tab = plain swap. Its pure diff
   (`plan`, `direction`, `textLike`) runs in `tests/js/flow.test.js`.
 - Clocks use the Alpine directive `x-flow="prop"` (or `x-flow.text` for labels), never `x-text`.
   Server-rendered text inside stays as the no-JS fallback; the `.sr` copy is what screen readers get.
+  `.led` and `.flow` are `user-select: none`.
 - `@layer motion` holds every keyframe and the reduced-motion block; tune `--d-*`/`--ease-*`
   tokens, not code. Hooks: `data-stagger`, `data-i`, `data-vt`, `data-flow-from`, `data-done`
   (see the design doc's motion catalog). View Transitions: MPA via `@view-transition`, htmx via
@@ -240,6 +253,9 @@ Tests are `*_tests.blood` beside the code.
 - Alpine `dock`: expand (localStorage `ergane.dock.open`), Escape/outside tap/swipe, estimate bar
   `--p`, ring ticks. Content padding is CSS (`body:has(.dock)` sets `--dock-h`), not a class.
 - The dock is dark in both themes because `.dock` shares the `:root` dark token block.
+- `.card.glow` = two blurred flame pseudo-elements flickering like fire (`flame`/`flame-tip`
+  keyframes; `.live` burns faster). The card clips them (`overflow: hidden`), so hero LED digits
+  size to the card: `.card.hero` is an inline-size container and `--t-3xl` uses `cqi`.
 - `led_hero(HeroView)` (`.card.glow.hero`, LED elapsed or today's total) renders the plain timer or
   the idle total on `/today`. `ring(on, total)` is in `src/views/charts.blood`.
 

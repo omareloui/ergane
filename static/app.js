@@ -13,6 +13,315 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 });
 
+// Custom select: every <select> (not [multiple], not [data-native]) gets a button + a listbox
+// popover that match the UI. The native select stays in the form (hidden) and keeps the value, so
+// forms, htmx (hx-trigger=change, hx-include) and Alpine x-model work unchanged: a pick sets
+// select.value and fires input + change. Search shows with [data-search] or over 8 options
+// ([data-search=off] never). The popover sits in the nearest <dialog> (a modal makes everything
+// else inert) or <body> (never inside a <label>, whose clicks would reach the button), in the top
+// layer, positioned by CSSOM under its button. Options are rebuilt on open (Alpine x-for fills
+// some late); the button label follows the select (change, mutations, form reset).
+const erganeSelect = (() => {
+  const SEARCH_MIN = 9;
+  let seq = 0;
+  const chevron = () => {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", "ic");
+    svg.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS(ns, "use");
+    use.setAttribute("href", "/static/icons/sprite.svg#i-chevron-down");
+    svg.append(use);
+    return svg;
+  };
+  const norm = (s) => s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+
+  function enhance(select) {
+    if (select._csel || select.multiple || select.hasAttribute("data-native") || select.closest("[data-native]")) return;
+    const id = "csel-" + ++seq;
+    const wrap = document.createElement("div");
+    wrap.className = ("csel " + select.className).trim();
+    select.className = "";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "csel-btn";
+    btn.setAttribute("aria-haspopup", "listbox");
+    btn.setAttribute("aria-expanded", "false");
+    btn.setAttribute("aria-controls", id);
+    const label = document.createElement("span");
+    label.className = "trunc grow";
+    btn.append(label, chevron());
+    const named = select.getAttribute("aria-label");
+    if (named) btn.setAttribute("aria-label", named);
+    select.replaceWith(wrap);
+    wrap.append(btn, select);
+    select.tabIndex = -1;
+    select.setAttribute("aria-hidden", "true");
+    select.classList.add("csel-native");
+
+    const pop = document.createElement("div");
+    pop.id = id;
+    pop.className = "csel-pop";
+    pop.popover = "auto";
+    const q = document.createElement("input");
+    q.type = "search";
+    q.className = "csel-q";
+    q.placeholder = "Search…";
+    q.setAttribute("aria-label", "Search " + (named || "options"));
+    q.autocomplete = "off";
+    const list = document.createElement("div");
+    list.className = "csel-list";
+    list.setAttribute("role", "listbox");
+    list.tabIndex = -1;
+    if (named) list.setAttribute("aria-label", named);
+    pop.append(q, list);
+    (select.closest("dialog") || document.body).append(pop);
+
+    const s = { select, wrap, btn, label, pop, q, list, items: [], active: -1 };
+    select._csel = s;
+    sync(s);
+    // Script writes (Alpine x-model, the Detect button) fire no event: follow them too.
+    for (const prop of ["value", "selectedIndex"]) {
+      const d = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, prop);
+      Object.defineProperty(select, prop, {
+        configurable: true,
+        get() {
+          return d.get.call(this);
+        },
+        set(v) {
+          d.set.call(this, v);
+          sync(s);
+        },
+      });
+    }
+
+    // The button is the popover's invoker: it toggles it, and light dismiss leaves it alone.
+    btn.popoverTargetElement = pop;
+    pop.addEventListener("beforetoggle", (ev) => {
+      if (ev.newState !== "open") return;
+      if (select.disabled) return ev.preventDefault();
+      build(s);
+      place(s);
+    });
+    btn.addEventListener("keydown", (ev) => onButtonKey(s, ev));
+    q.addEventListener("input", () => filter(s));
+    pop.addEventListener("keydown", (ev) => onListKey(s, ev));
+    list.addEventListener("click", (ev) => {
+      const o = ev.target.closest("[role=option]");
+      if (o && o.getAttribute("aria-disabled") !== "true") choose(s, Number(o.dataset.i), true);
+    });
+    list.addEventListener("pointermove", (ev) => {
+      const o = ev.target.closest("[role=option]");
+      if (o && !o.hidden) setActive(s, s.items.indexOf(o), false);
+    });
+    pop.addEventListener("toggle", (ev) => {
+      const on = ev.newState === "open";
+      btn.setAttribute("aria-expanded", on ? "true" : "false");
+      wrap.classList.toggle("open", on);
+      if (on) {
+        place(s);
+        setActive(s, select.selectedIndex, true);
+        (q.hidden ? list : q).focus({ preventScroll: true });
+        window.addEventListener("resize", s.place);
+        window.addEventListener("scroll", s.onScroll, true);
+      } else {
+        window.removeEventListener("resize", s.place);
+        window.removeEventListener("scroll", s.onScroll, true);
+      }
+    });
+    s.place = () => place(s);
+    s.onScroll = (ev) => {
+      if (!pop.contains(ev.target)) place(s);
+    };
+    select.addEventListener("change", () => sync(s));
+    const form = select.form;
+    if (form) form.addEventListener("reset", () => setTimeout(() => sync(s)));
+    new MutationObserver(() => sync(s)).observe(select, { childList: true, subtree: true, attributes: true, characterData: true });
+  }
+
+  // Button label + disabled state from the native select.
+  function sync(s) {
+    const o = s.select.selectedOptions[0];
+    s.label.textContent = o ? o.textContent.trim() : "";
+    s.btn.disabled = s.select.disabled;
+    s.wrap.classList.toggle("empty", !o || o.value === "");
+  }
+
+  function build(s) {
+    const opts = Array.from(s.select.options);
+    s.items = opts.map((o, i) => {
+      const el = document.createElement("div");
+      el.setAttribute("role", "option");
+      el.id = s.pop.id + "-" + i;
+      el.className = "csel-opt";
+      el.dataset.i = String(i);
+      el.dataset.q = norm(o.textContent || "");
+      el.textContent = o.textContent.trim() || " ";
+      el.setAttribute("aria-selected", o.selected ? "true" : "false");
+      if (o.disabled) el.setAttribute("aria-disabled", "true");
+      if (o.value === "") el.classList.add("fg-2");
+      return el;
+    });
+    s.list.replaceChildren(...s.items);
+    const mode = s.select.dataset.search;
+    s.q.hidden = mode === "off" || (mode === undefined && opts.length < SEARCH_MIN);
+    s.q.value = "";
+  }
+
+  function open(s) {
+    if (!s.pop.matches(":popover-open")) s.pop.showPopover();
+  }
+
+  // Under the button (above it when there's more room there), as wide as it, kept on screen.
+  function place(s) {
+    const r = s.btn.getBoundingClientRect();
+    const vh = window.innerHeight;
+    const vw = document.documentElement.clientWidth;
+    const below = vh - r.bottom - 8;
+    const above = r.top - 8;
+    const up = below < 240 && above > below;
+    const room = Math.max(120, Math.min(360, up ? above : below));
+    const w = Math.min(Math.max(r.width, 200), vw - 16);
+    const st = s.pop.style;
+    st.setProperty("--csel-max", room - 4 + "px");
+    st.width = w + "px";
+    st.left = Math.max(8, Math.min(r.left, vw - w - 8)) + "px";
+    if (up) {
+      st.top = "auto";
+      st.bottom = vh - r.top + 4 + "px";
+    } else {
+      st.bottom = "auto";
+      st.top = r.bottom + 4 + "px";
+    }
+    s.pop.classList.toggle("up", up);
+  }
+
+  function visible(s) {
+    return s.items.filter((el) => !el.hidden && el.getAttribute("aria-disabled") !== "true");
+  }
+
+  function setActive(s, i, scroll) {
+    const prev = s.items[s.active];
+    if (prev) prev.classList.remove("active");
+    s.active = i;
+    const el = s.items[i];
+    if (!el) {
+      s.list.removeAttribute("aria-activedescendant");
+      s.q.removeAttribute("aria-activedescendant");
+      return;
+    }
+    el.classList.add("active");
+    s.list.setAttribute("aria-activedescendant", el.id);
+    s.q.setAttribute("aria-activedescendant", el.id);
+    if (scroll) el.scrollIntoView({ block: "nearest" });
+  }
+
+  function move(s, step) {
+    const vis = visible(s);
+    if (!vis.length) return;
+    const at = vis.indexOf(s.items[s.active]);
+    const next = at < 0 ? (step > 0 ? 0 : vis.length - 1) : Math.max(0, Math.min(vis.length - 1, at + step));
+    setActive(s, s.items.indexOf(vis[next]), true);
+  }
+
+  function filter(s) {
+    const q = norm(s.q.value.trim());
+    for (const el of s.items) el.hidden = q !== "" && !el.dataset.q.includes(q);
+    const cur = s.items[s.active];
+    if (!cur || cur.hidden) {
+      const first = visible(s)[0];
+      setActive(s, first ? s.items.indexOf(first) : -1, true);
+    }
+  }
+
+  function choose(s, i, close) {
+    const sel = s.select;
+    const o = sel.options[i];
+    if (!o || o.disabled) return;
+    const changed = sel.selectedIndex !== i;
+    sel.selectedIndex = i;
+    sync(s);
+    if (close) {
+      s.pop.hidePopover();
+      s.btn.focus({ preventScroll: true });
+    }
+    if (changed) {
+      sel.dispatchEvent(new Event("input", { bubbles: true }));
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  }
+
+  // Closed: arrows/Enter/Space open it; letters jump to the next match (like the native one).
+  let typed = "";
+  let typedAt = 0;
+  function onButtonKey(s, ev) {
+    if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      open(s);
+    } else if (ev.key.length === 1) {
+      const now = Date.now();
+      typed = now - typedAt > 700 ? ev.key : typed + ev.key;
+      typedAt = now;
+      const opts = Array.from(s.select.options);
+      const start = typed.length === 1 ? s.select.selectedIndex + 1 : s.select.selectedIndex;
+      const q = norm(typed);
+      for (let k = 0; k < opts.length; k++) {
+        const i = (start + k) % opts.length;
+        if (!opts[i].disabled && norm(opts[i].textContent.trim()).startsWith(q)) {
+          choose(s, i, false);
+          break;
+        }
+      }
+    }
+  }
+
+  function onListKey(s, ev) {
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      move(s, ev.key === "ArrowDown" ? 1 : -1);
+    } else if (ev.key === "Home" || ev.key === "End") {
+      if (ev.target === s.q) return;
+      ev.preventDefault();
+      const vis = visible(s);
+      const el = ev.key === "Home" ? vis[0] : vis[vis.length - 1];
+      if (el) setActive(s, s.items.indexOf(el), true);
+    } else if (ev.key === "PageDown" || ev.key === "PageUp") {
+      ev.preventDefault();
+      move(s, ev.key === "PageDown" ? 8 : -8);
+    } else if (ev.key === "Enter") {
+      ev.preventDefault();
+      if (s.active >= 0 && !s.items[s.active].hidden) choose(s, s.active, true);
+    } else if (ev.key === "Tab") {
+      s.pop.hidePopover();
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation(); // not the sheet's dialog too
+      s.pop.hidePopover();
+      s.btn.focus({ preventScroll: true });
+    } else if (ev.target === s.list && ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !s.q.hidden) {
+      s.q.focus();
+    }
+  }
+
+  function scan(scope) {
+    if (!scope || !scope.querySelectorAll) return;
+    if (scope.matches && scope.matches("select")) enhance(scope);
+    for (const sel of scope.querySelectorAll("select")) enhance(sel);
+  }
+  // Popovers of selects that left the page (htmx swapped their form out) go too.
+  function prune() {
+    for (const pop of document.querySelectorAll(".csel-pop")) {
+      const btn = document.querySelector('[aria-controls="' + pop.id + '"]');
+      if (!btn) pop.remove();
+    }
+  }
+  return { scan, prune, sync: (sel) => sel && sel._csel && sync(sel._csel) };
+})();
+document.addEventListener("DOMContentLoaded", () => erganeSelect.scan(document.body));
+document.addEventListener("htmx:load", (ev) => erganeSelect.scan(ev.target));
+document.addEventListener("htmx:afterSettle", () => erganeSelect.prune());
+
 // Settings: "Detect" fills the time zone select with the browser's zone (adding it if missing).
 document.addEventListener("click", (ev) => {
   const btn = ev.target.closest("button[data-detect-tz]");
@@ -27,6 +336,24 @@ document.addEventListener("click", (ev) => {
     select.add(new Option(tz, tz), 0);
   }
   select.value = tz;
+});
+
+// Settings: a theme pick applies at once (htmx saves it in the background, POST /settings/theme).
+// Mirrors layout.blood: <html data-theme> plus the browser chrome color(s).
+document.addEventListener("change", (ev) => {
+  const input = ev.target;
+  if (!(input instanceof HTMLInputElement) || input.name !== "theme" || !input.checked) return;
+  const theme = input.value === "dark" || input.value === "light" ? input.value : "system";
+  document.documentElement.dataset.theme = theme;
+  for (const m of document.querySelectorAll('meta[name="theme-color"]')) m.remove();
+  const colors = theme === "system" ? [["#f6f6f8", "light"], ["#0b0b0f", "dark"]] : [[theme === "light" ? "#f6f6f8" : "#0b0b0f", ""]];
+  for (const [content, scheme] of colors) {
+    const m = document.createElement("meta");
+    m.name = "theme-color";
+    m.content = content;
+    if (scheme) m.media = "(prefers-color-scheme: " + scheme + ")";
+    document.head.append(m);
+  }
 });
 
 // Service worker (offline shell + push). Root scope via /sw.js. Registered from signed-in pages

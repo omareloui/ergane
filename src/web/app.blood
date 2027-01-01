@@ -499,7 +499,7 @@ priv fn nav_section(id: u32) -> str {
     if is_report_route(id) { return "dashboard" }
     if (id >= ROUTE_CLIENTS && id <= ROUTE_CLIENT_UNARCHIVE) || id == ROUTE_CLIENT_NEW { return "clients" }
     if (id >= ROUTE_CATEGORIES && id <= ROUTE_CATEGORY_UNARCHIVE) || id == ROUTE_CATEGORY_NEW { return "categories" }
-    if id == ROUTE_SETTINGS || id == ROUTE_SETTINGS_SAVE || id == ROUTE_ACCOUNT || id == ROUTE_ACCOUNT_DELETE { return "settings" }
+    if id == ROUTE_SETTINGS || id == ROUTE_SETTINGS_SAVE || id == ROUTE_SETTINGS_THEME || id == ROUTE_ACCOUNT || id == ROUTE_ACCOUNT_DELETE { return "settings" }
     if is_domain_route(id) || id == ROUTE_PROJECT_ENTRIES { return "projects" }
     ""
 }

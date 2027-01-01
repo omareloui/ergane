@@ -36,6 +36,8 @@ const ROUTE_SETTINGS_SAVE: u32 = 38
 const ROUTE_TASK_DELETE_POST: u32 = 39
 const ROUTE_CLIENT_NEW: u32 = 140
 const ROUTE_CATEGORY_NEW: u32 = 141
+/// `POST /settings/theme`: the theme alone (the settings page saves it on change).
+const ROUTE_SETTINGS_THEME: u32 = 142
 
 /// Registers the domain routes.
 pub fn domain_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -69,11 +71,12 @@ pub fn domain_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/categories/{id}/unarchive", ROUTE_CATEGORY_UNARCHIVE)?
     b.add(.Get, "/settings", ROUTE_SETTINGS)?
     b.add(.Post, "/settings", ROUTE_SETTINGS_SAVE)?
+    b.add(.Post, "/settings/theme", ROUTE_SETTINGS_THEME)?
 }
 
 /// Whether `id` is one of the routes above.
 pub fn is_domain_route(id: u32) -> bool {
-    (id >= ROUTE_PROJECTS && id <= ROUTE_TASK_DELETE_POST) || id == ROUTE_CLIENT_NEW || id == ROUTE_CATEGORY_NEW
+    (id >= ROUTE_PROJECTS && id <= ROUTE_TASK_DELETE_POST) || id == ROUTE_CLIENT_NEW || id == ROUTE_CATEGORY_NEW || id == ROUTE_SETTINGS_THEME
 }
 
 /// Answers a domain route inside the tenant scope.
@@ -108,6 +111,7 @@ pub fn domain_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> ht
         ROUTE_CATEGORY_UNARCHIVE => category_archive(req, .None)?
         ROUTE_SETTINGS => settings_show(req, nav)?
         ROUTE_SETTINGS_SAVE => settings_save(req, nav, now)?
+        ROUTE_SETTINGS_THEME => settings_theme(req, now)?
         _ => not_found()
     }
 }
@@ -828,6 +832,14 @@ priv fn day_end_text(min: i64) -> str {
 /// A real IANA zone: one of the offered ones, or any the server's tzdata has.
 priv fn zone_ok(name: str) -> bool needs { std.sys.Fs } {
     ergane.domain.is_common_zone(name) || clean_tz(.Some(name.clone())) == name
+}
+
+/// Saves the theme alone, so picking one never waits on (or fails with) the rest of the form.
+/// htmx: 204 (the page already switched); plain form: back to the settings.
+priv fn settings_theme(req: http.Request, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let theme = ergane.domain.clean_theme(field(form_pairs(req), "theme"))
+    if !ergane.store.tenant.set_theme(theme, now)? { return not_found() }
+    if is_htmx(req) { http.Response.empty(204).with_header("Cache-Control", "no-store") } else { see_other("/settings?saved=1") }
 }
 
 priv fn settings_save(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {

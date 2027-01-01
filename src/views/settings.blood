@@ -24,12 +24,13 @@ priv fn number_field(name: str, label: str, value: str, min: i64, max: i64) -> h
     html"<label class=\"field\"><span>$label</span><input type=\"number\" name=\"$name\" value=\"$value\" min=\"$min\" max=\"$max\" inputmode=\"numeric\" required></label>"
 }
 
-/// The theme segmented control (radio group).
+/// The theme segmented control (radio group). A pick applies at once (app.js) and saves on its
+/// own (`POST /settings/theme`); the Save button sends it too, for pages without JS.
 priv fn theme_seg(theme: str) -> html.Html {
     let items: Vec<html.Html> = []
     let choices: Vec<(str, str, str)> = [("system", "System", "sync"), ("dark", "Dark", "moon"), ("light", "Light", "sun")]
     for (value, label, ic) in choices {
-        items.push(html"<label><input type=\"radio\" name=\"theme\" value=\"$value\" ${html.flag("checked", value == theme)}><span>${icon(ic)}$label</span></label>")
+        items.push(html"<label><input type=\"radio\" hx-post=\"/settings/theme\" hx-trigger=\"change\" hx-swap=\"none\" hx-params=\"theme\" name=\"theme\" value=\"$value\" ${html.flag("checked", value == theme)}><span>${icon(ic)}$label</span></label>")
     }
     html"<fieldset><legend>Theme</legend><div class=\"seg\" role=\"radiogroup\" aria-label=\"Theme\">$items</div></fieldset>"
 }
@@ -102,6 +103,7 @@ pub fn settings_page(s: SettingsView, nav: NavUser) -> html.Html {
         </form>
         ${notifications_card(nav.csrf, s.push)}
         <p class="mt-4"><a href="/settings/account">Account and data</a></p>
+        <p class="mt-6 py-4 b-t t-sm fg-2">${legal_links()}</p>
         </main>
         """
     page("Settings", body, .Some(nav.clone()))

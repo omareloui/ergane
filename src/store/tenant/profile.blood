@@ -87,6 +87,11 @@ pub fn update_settings(s: Settings, now: i64) -> bool needs { sql.Db } fails { s
         """.exec()? > 0
 }
 
+/// Writes the theme alone (validated by the caller); false when the profile row doesn't exist.
+pub fn set_theme(theme: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE profile SET theme = $theme, updated_at = $now WHERE id = 1".exec()? > 0
+}
+
 /// The local day (`YYYY-MM-DD`) the carry-over prompt was dismissed for, if any.
 pub fn carry_dismissed_day() -> Option<str> needs { sql.Db } fails { sql.Error } {
     let rows = sql"SELECT carry_dismissed_day FROM profile WHERE id = 1".query_as<DismissedDay>()?

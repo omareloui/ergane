@@ -83,7 +83,6 @@ pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
             ${rail(u)}
             <div class="${page_class(u)}">
             $body
-            ${footer()}
             ${dock_slot(u)}
             </div>
             </div>
@@ -127,9 +126,11 @@ priv fn dock_slot(u: NavUser) -> html.Html {
     }
 }
 
-/// The content column: wide on md+ for the dashboard and projects (grids of cards) and `/today`.
+/// The content column: wide on md+ for the dashboard, projects, entries, clients, categories and
+/// `/today`.
 priv fn page_class(u: NavUser) -> str {
-    if u.wide || u.section == "dashboard" || u.section == "projects" || u.section == "entries" { "page wide min-0" } else { "page min-0" }
+    let wide: Vec<str> = ["dashboard", "projects", "entries", "clients", "categories"]
+    if u.wide || wide.contains(u.section) { "page wide min-0" } else { "page min-0" }
 }
 
 /// `aria-current="page"` when `section` is `item`.
@@ -212,10 +213,17 @@ priv fn sync_chip() -> html.Html {
         """
 }
 
+/// Privacy and terms on signed-out pages (the Google consent screen links the home page); signed
+/// in, they sit on `/settings` only (`legal_links`).
 priv fn footer() -> html.Html {
     html"""
-        <footer class="mt-6 py-4 b-t t-sm fg-2"><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></footer>
+        <footer class="mt-6 py-4 b-t t-sm fg-2">${legal_links()}</footer>
         """
+}
+
+/// The privacy and terms links.
+pub fn legal_links() -> html.Html {
+    html"<a href=\"/privacy\">Privacy</a> · <a href=\"/terms\">Terms</a>"
 }
 
 // --- Icons ------------------------------------------------------------------------------------
