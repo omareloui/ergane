@@ -201,6 +201,93 @@ pub fn stop_timer(now: i64, cap: i64) -> Option<Stopped> needs { sql.Db } fails 
     })?
 }
 
+/// What `edit_running` did.
+@derive(Copy, Eq, Show)
+pub enum EditRunning {
+    /// The running entry's task or project changed.
+    Changed
+    /// It already was that task in that project.
+    Unchanged
+    /// Nothing runs.
+    NotRunning
+    /// No such project.
+    Missing
+    /// The project is archived.
+    Archived
+    /// The project has `MAX_TASKS_PER_PROJECT` tasks and a new one was needed.
+    TaskLimit
+}
+
+/// Puts the running entry on the task `title` of `project_id`, in one write transaction. An
+/// open task of the project with that title (any case) is reused; otherwise the running task
+/// itself is renamed (and moved to the project) when no other entry uses it, else a new task
+/// `new_task_id` is created. Moving to another task moves the active session with it, and the
+/// entry takes the task's current rate.
+pub fn edit_running(title: str, project_id: str, new_task_id: str, now: i64) -> EditRunning needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> EditRunning {
+        let running = tx.query_opt<EntryRow>(sql"""
+            ${sql.frag(ENTRY_SELECT)}
+            WHERE e.ended_at IS NULL AND e.deleted_at IS NULL
+            ORDER BY e.started_at DESC, e.rowid DESC LIMIT 1
+            """)?
+        let .Some(p) = tx.query_opt<Project>(sql"SELECT ${sql.frag(PROJECT_COLS)} FROM projects WHERE id = $project_id")? else {
+            return .Missing
+        }
+        if p.archived_at.is_some() { return .Archived }
+        let .Some(r) = running else { return .NotRunning }
+        let old = r.task_id.clone()
+        let entry_id = r.id.clone()
+        let found = tx.query_opt<IdRow>(sql"""
+            SELECT id FROM tasks WHERE project_id = $project_id AND status = 'open' AND title = $title COLLATE NOCASE
+            ORDER BY created_at, rowid LIMIT 1
+            """)?
+        let others = tx.scalar<i64>(sql"SELECT COUNT(*) FROM time_entries WHERE task_id = $old AND id != $entry_id")?
+        let target: str = match found {
+            .Some(f) => if f.id != old {
+                f.id.clone()
+            } else if r.task_title == title || others > 0 {
+                return .Unchanged
+            } else {
+                // Only the case differs: fix the running task's title.
+                let _ = tx.exec(sql"UPDATE tasks SET title = $title, updated_at = $now WHERE id = $old")?
+                return .Changed
+            }
+            .None => if others == 0 {
+                // The task is this entry's alone: rename it (and move it) instead of leaving
+                // an empty task behind.
+                if project_id == r.project_id {
+                    let _ = tx.exec(sql"UPDATE tasks SET title = $title, updated_at = $now WHERE id = $old")?
+                    return .Changed
+                }
+                // A rate override only means something on an hourly project.
+                if p.billing == "hourly" {
+                    let _ = tx.exec(sql"UPDATE tasks SET title = $title, project_id = $project_id, updated_at = $now WHERE id = $old")?
+                } else {
+                    let _ = tx.exec(sql"UPDATE tasks SET title = $title, project_id = $project_id, rate_override = NULL, updated_at = $now WHERE id = $old")?
+                }
+                old.clone()
+            } else {
+                let n = tx.scalar<i64>(sql"SELECT COUNT(*) FROM tasks WHERE project_id = $project_id")?
+                if n >= MAX_TASKS_PER_PROJECT { return .TaskLimit }
+                let _ = tx.exec(sql"""
+                    INSERT INTO tasks(id, project_id, title, status, rate_override, created_at, updated_at)
+                    VALUES($new_task_id, $project_id, $title, 'open', NULL, $now, $now)
+                    """)?
+                new_task_id.clone()
+            }
+        }
+        let rate = match tx.query_opt<TaskRateInfo>(sql"${sql.frag(TASK_RATE_SELECT)} WHERE t.id = $target")? {
+            .Some(i) => i.rate()
+            .None => r.rate
+        }
+        let _ = tx.exec(sql"UPDATE time_entries SET task_id = $target, rate = $rate, updated_at = $now WHERE id = $entry_id")?
+        if target != old {
+            let _ = tx.exec(sql"UPDATE timer_sessions SET task_id = $target WHERE task_id = $old AND ended_at IS NULL")?
+        }
+        .Changed
+    })?
+}
+
 /// A manual entry's fields.
 @derive(Eq, Show)
 pub struct EntryFields {

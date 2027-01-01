@@ -101,7 +101,9 @@ pub fn timer_routes(req: http.Request, nav: ergane.views.NavUser, now: i64) -> h
     let parts: Vec<html.Html> = [ergane.views.dock_oob(dock, nav.csrf)]
     let pause = req.route_id == ROUTE_TIMER_PAUSE || req.route_id == ROUTE_TIMER_RESUME
     match dock.timer {
-        .Some(t) => if pause && same && t.session.is_none() {
+        .Some(t) => if req.route_id == ROUTE_TIMER_EDIT && same {
+            parts.push(ergane.views.starter_task_oob(t, start_projects(p.project)?))
+        } else if pause && same && t.session.is_none() {
             parts.push(ergane.views.starter_pause_oob(t, nav.csrf))
         } else {
             parts.push(ergane.views.starter_oob(dock, start_projects(p.project)?, nav.csrf))

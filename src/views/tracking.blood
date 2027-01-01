@@ -612,6 +612,41 @@ pub fn starter_pause_oob(t: TimerBarView, csrf: str) -> html.Html {
     html"${timer_clock_at(t, "led t-xl", "starter-clock", true)}${pause_toggle_at(t, csrf, "starter-toggle", true)}"
 }
 
+/// Just the running starter's title and project (`#starter-title`, `#starter-project`), out of
+/// band (they changed).
+pub fn starter_task_oob(t: TimerBarView, projects: Vec<(str, str, bool)>) -> html.Html {
+    html"${starter_title(t, true)}${starter_project(t, projects, true)}"
+}
+
+/// The running starter's edit form (`#starter-task`), empty: the title and project join it with
+/// `form=` so the running bar keeps the idle starter's layout. A change anywhere in `#starter`
+/// (or Enter) posts `POST /timer/edit`, which moves the running entry to that project's task of
+/// that title.
+priv fn starter_form(csrf: str) -> html.Html {
+    html"""
+        <form method="post" action="/timer/edit" hx-post="/timer/edit" hx-trigger="submit, change from:closest section" hx-sync="this:replace" hx-swap="none" hidden id="starter-task">
+        ${csrf_input(csrf)}<input type="hidden" name="back" value="/entries">
+        </form>
+        """
+}
+
+priv fn starter_title(t: TimerBarView, oob: bool) -> html.Html {
+    html"<input form=\"starter-task\" name=\"title\" class=\"grow\" maxlength=\"120\" required autocomplete=\"off\" value=\"${t.task_title}\" aria-label=\"Task\" ${id_attrs("starter-title", oob)}>"
+}
+
+priv fn starter_project(t: TimerBarView, projects: Vec<(str, str, bool)>, oob: bool) -> html.Html {
+    // The running project picked; listed even when it's archived (or the list is filtered).
+    let items: Vec<(str, str, bool)> = []
+    let seen = false
+    for (id, label, _) in projects {
+        if id.is_empty() { continue }
+        if id == t.project_id { seen = true }
+        items.push((id.clone(), label.clone(), id == t.project_id))
+    }
+    if !seen { items.push((t.project_id.clone(), t.project_name.clone(), true)) }
+    html"<span class=\"grow min-0\" ${id_attrs("starter-project", oob)}><select form=\"starter-task\" name=\"project_id\" required aria-label=\"Project\">${Options { items: items.clone() }}</select></span>"
+}
+
 priv fn starter_at(dock: Option<DockView>, projects: Vec<(str, str, bool)>, csrf: str, oob: bool) -> html.Html {
     let timer: Option<TimerBarView> = match dock {
         .Some(d) => d.timer
@@ -624,10 +659,13 @@ priv fn starter_at(dock: Option<DockView>, projects: Vec<(str, str, bool)>, csrf
                 .None => (timer_clock_at(t, "led t-xl", "starter-clock", false), pause_toggle_at(t, csrf, "starter-toggle", false))
             }
             html"""
-                <section class="card row gap-3" aria-label="Timer" ${id_attrs("starter", oob)}>
-                <span class="col grow min-0"><strong class="trunc">${t.task_title}</strong><a class="accent t-sm trunc" href="/projects/${t.project_id}">${t.project_name}</a></span>
+                <section class="card col md:row gap-3" aria-label="Timer" ${id_attrs("starter", oob)}>
+                ${starter_form(csrf)}${starter_title(t, false)}
+                <span class="row gap-3 grow">
+                ${starter_project(t, projects, false)}
                 $clock
                 $toggle${dock_button("/timer/stop", "Stop", "stop", "danger", csrf)}
+                </span>
                 </section>
                 """
         }

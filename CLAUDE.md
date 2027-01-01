@@ -380,7 +380,13 @@ Tests are `*_tests.blood` beside the code.
   `ended_at IS NOT NULL`); the running one shows in the starter / dock. On top,
   `starter(nav.dock, ..)`: running = task, clock, Pause/Resume, Stop; idle = "What are you
   working on?" + project → `POST /timer/start` with `title` + `project_id` (no `task_id`), which
-  reuses the project's open task of that title (NOCASE) or creates it.
+  reuses the project's open task of that title (NOCASE) or creates it. Running, the title and
+  project mirror the idle layout (`#starter-title`, `#starter-project`, joined by `form=` to the
+  empty hidden `#starter-task`, `change from:closest section`) → `POST /timer/edit`
+  (`edit_running`, one tx): reuse the project's open task of that title, else rename (and move)
+  the running task when no other entry uses it, else create one; the entry takes the task's
+  rate, the active session follows it. Unchanged/nothing running = 204. From `/entries` it
+  answers `#starter-title` + `#starter-project` + the dock out of band.
 - `/entries` never re-fetches a region (`src/web/live.blood`): timer and session writes, entry
   delete and restore sent from it (`HX-Current-URL` path `/entries`, its query = the filters)
   answer out-of-band fragments + `HX-Trigger: timer-saved` (offline.js refreshes its snapshot on

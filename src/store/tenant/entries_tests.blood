@@ -272,3 +272,55 @@ test "starting another timer ends a paused one at its pause; the cap counts work
         assert entry("e2")?.paused_ms == 0 && entry("e2")?.effective_ms == .Some(10 * HOUR)
     }
 }
+
+test "edit_running reuses an open task, renames a task only this entry uses, else creates one" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed()?
+        assert edit_running("Build", "p1", "n0", 500)? == .NotRunning
+        assert start_timer("e1", "t1", 1_000, CAP)? == .Started
+        // An open task of that title (any case): the entry moves there and takes its rate.
+        assert edit_running("BUILD", "p1", "n1", 2_000)? == .Changed
+        let a = entry("e1")?
+        assert a.task_id == "t2" && a.rate == .Some(4000) && a.started_at == 1_000 && a.ended_at.is_none()
+        assert (get_task("t1")? ?? fail std.NotFound {}).title == "Design"
+        assert edit_running("Build", "p1", "n1", 2_500)? == .Unchanged
+        // Only this entry uses Build: a new title renames it (no empty task left behind).
+        assert edit_running("Polish", "p1", "n2", 3_000)? == .Changed
+        assert entry("e1")?.task_id == "t2" && (get_task("t2")? ?? fail std.NotFound {}).title == "Polish"
+        assert get_task("n2")?.is_none()
+        // Another project: the task moves with it; a fixed project drops the rate override.
+        assert edit_running("Polish", "p2", "n3", 4_000)? == .Changed
+        let moved = get_task("t2")? ?? fail std.NotFound {}
+        assert moved.project_id == "p2" && moved.rate_override.is_none()
+        let b = entry("e1")?
+        assert b.project_id == "p2" && b.rate.is_none() && b.currency == "EGP"
+        // A task with other entries keeps its title: a new task is created instead.
+        create_entry("m1", EntryFields { task_id: "t1", started_at: 100, ended_at: .Some(200), rate: .None, note: .None }, 200)?
+        assert start_timer("e2", "t1", 5_000, CAP)? == .Started
+        assert edit_running("Research", "p1", "n4", 6_000)? == .Changed
+        let c = entry("e2")?
+        assert c.task_id == "n4" && c.task_title == "Research" && c.rate == .Some(2500)
+        assert (get_task("t1")? ?? fail std.NotFound {}).title == "Design"
+        // Unknown and archived projects leave it alone.
+        assert edit_running("X", "nope", "n5", 7_000)? == .Missing
+        assert set_project_archived("p2", .Some(7_000))?
+        assert edit_running("X", "p2", "n6", 7_000)? == .Archived
+        assert entry("e2")?.task_id == "n4" && running_count()? == 1
+    }
+}
+
+test "edit_running moves the active session to the new task" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed()?
+        let start = SessionStart {
+            kind: .Countdown,
+            config: ergane.domain.PomoConfig { work_min: 25, short_break_min: 5, long_break_min: 15, cycles_before_long: 4 },
+            minutes: 30,
+        }
+        assert start_session("s1", "t1", start, 0, CAP)? == .Started
+        create_entry("m1", EntryFields { task_id: "t1", started_at: -200, ended_at: .Some(-100), rate: .None, note: .None }, 0)?
+        assert edit_running("Build", "p1", "n1", 1_000)? == .Changed
+        let s = active_session()? ?? fail std.NotFound {}
+        assert s.task_id == "t2" && (running_entry()? ?? fail std.NotFound {}).task_id == "t2"
+    }
+}

@@ -66,6 +66,18 @@ test "entries: timer writes answer only what changed, out of band" {
         assert sb.contains("hx-swap-oob=\"innerHTML:#dock\"") && sb.contains("aria-label=\"Timer\" id=\"starter\" hx-swap-oob=\"true\">")
         assert no_region(sb) && !sb.contains("entry-") && !sb.contains("day-")
 
+        // Editing the running task: just the starter's task form, plus the dock.
+        let ed = post_from("/timer/edit", s, csrf, "title=Build+v2&project_id=$website", PAGE_URL)
+        let eb = body_text(ed)
+        assert ed.status == 200 && ed.header("HX-Trigger") == .Some("timer-saved")
+        assert eb.contains("id=\"starter-title\" hx-swap-oob=\"true\">") && eb.contains("id=\"starter-project\" hx-swap-oob=\"true\">") && !eb.contains("id=\"starter-task\"") && eb.contains("value=\"Build v2\"")
+        assert eb.contains("hx-swap-oob=\"innerHTML:#dock\"") && eb.contains("Build v2")
+        assert no_region(eb) && !eb.contains("id=\"starter\"") && !eb.contains("starter-clock") && !eb.contains("entry-")
+        // Nothing changed: a 204.
+        assert post_from("/timer/edit", s, csrf, "title=Build+v2&project_id=$website", PAGE_URL).status == 204
+        // Back to Build (the existing task): the entry moves there.
+        assert post_from("/timer/edit", s, csrf, "title=Build&project_id=$website", PAGE_URL).status == 200
+
         // Pause / resume: just the starter's clock and toggle, plus the dock.
         advance_min(10)
         let pa = post_from("/timer/pause", s, csrf, "", PAGE_URL)

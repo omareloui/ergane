@@ -24,6 +24,7 @@ const ROUTE_ENTRY_RESTORE: u32 = 51
 const ROUTE_ENTRY_REVIEW: u32 = 52
 const ROUTE_TIMER_PAUSE: u32 = 53
 const ROUTE_TIMER_RESUME: u32 = 54
+const ROUTE_TIMER_EDIT: u32 = 55
 
 /// Entries per page on a project's entries list.
 const ENTRIES_PAGE: i64 = 50
@@ -48,16 +49,17 @@ pub fn tracking_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/entries/{id}/review", ROUTE_ENTRY_REVIEW)?
     b.add(.Post, "/timer/pause", ROUTE_TIMER_PAUSE)?
     b.add(.Post, "/timer/resume", ROUTE_TIMER_RESUME)?
+    b.add(.Post, "/timer/edit", ROUTE_TIMER_EDIT)?
 }
 
-/// Routes that start, stop, pause or resume the plain timer (and so end any session).
+/// Routes that start, stop, pause, resume or retarget the running timer.
 pub fn is_timer_route(id: u32) -> bool {
     id == ROUTE_TIMER_STOP || id == ROUTE_TIMER_START || id == ROUTE_TASK_START || id == ROUTE_TIMER_PAUSE
-        || id == ROUTE_TIMER_RESUME
+        || id == ROUTE_TIMER_RESUME || id == ROUTE_TIMER_EDIT
 }
 
 pub fn is_tracking_route(id: u32) -> bool {
-    id >= ROUTE_TIMER_BAR && id <= ROUTE_TIMER_RESUME
+    id >= ROUTE_TIMER_BAR && id <= ROUTE_TIMER_EDIT
 }
 
 /// Answers a tracking route inside the tenant scope.
@@ -67,6 +69,7 @@ pub fn tracking_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> 
         ROUTE_TIMER_STOP => timer_stop(req, now)?
         ROUTE_TIMER_PAUSE => timer_pause(req, now)?
         ROUTE_TIMER_RESUME => timer_resume(req, now)?
+        ROUTE_TIMER_EDIT => timer_edit(req, now)?
         ROUTE_TIMER_START => {
             let f = form_pairs(req)
             let id = opt_field(f, "task_id") ?? ""
@@ -432,6 +435,29 @@ priv fn timer_resume(req: http.Request, now: i64) -> http.Response needs { sql.D
     match ergane.store.tenant.resume_timer(now)? {
         .Changed => changed(req, "/today")
         _ => nothing_to_do(req)
+    }
+}
+
+/// `POST /timer/edit` with `title` + `project_id` (the entries page's running starter): puts the
+/// running entry on that project's task of that title (`edit_running`: reuses an open one,
+/// renames the running task when it's the entry's alone, else creates one). Nothing running or
+/// nothing changed is a no-op (204).
+priv fn timer_edit(req: http.Request, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let f = form_pairs(req)
+    let title = match ergane.domain.clean_name(field(f, "title"), "task title") {
+        .Ok(t) => t
+        .Err(e) => return refused(req, 422, "Can't do that", e)
+    }
+    let project_id = opt_field(f, "project_id") ?? ""
+    if project_id.is_empty() { return refused(req, 422, "Can't do that", "Pick a project.") }
+    if !ergane.store.valid_id(project_id) { return not_found() }
+    let .Some(id) = fresh_id() else { return server_error() }
+    match ergane.store.tenant.edit_running(title, project_id, id, now)? {
+        .Changed => changed(req, safe_back(field(f, "back")))
+        .Unchanged | .NotRunning => nothing_to_do(req)
+        .Missing => not_found()
+        .Archived => refused(req, 409, "Archived", "This project is archived. Restore it to track time on it.")
+        .TaskLimit => refused(req, 409, "Limit reached", "This project has 5,000 tasks, the most Ergane allows. Start a new project.")
     }
 }
 

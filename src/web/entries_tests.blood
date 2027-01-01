@@ -238,7 +238,8 @@ test "entries: the starter starts a task by title, reusing an open one, and show
         // An open task of that title (any case) is reused.
         assert htmx_post("/timer/start", s, csrf, "title=design&project_id=$website").status == 200
         let running = body_text(get_as("/entries", s))
-        assert running.contains("aria-label=\"Timer\" id=\"starter\">") && running.contains("<strong class=\"trunc\">Design</strong><a class=\"accent t-sm trunc\" href=\"/projects/$website\">Website</a>")
+        assert running.contains("aria-label=\"Timer\" id=\"starter\">") && running.contains("hidden id=\"starter-task\">")
+        assert running.contains("value=\"Design\" aria-label=\"Task\" id=\"starter-title\">") && running.contains("<option value=\"$website\" selected>Website</option>")
         assert !running.contains("What are you working on?")
         assert !body_text(get_as("/projects/$website", s)).contains(">design<")
         // The running entry stays out of the list until it stops.
@@ -246,7 +247,7 @@ test "entries: the starter starts a task by title, reusing an open one, and show
         std.sys.Clock.Test.advance(std.time.seconds(1))
         // A new title creates the task in the project and starts it (stopping the last one).
         assert htmx_post("/timer/start", s, csrf, "title=Copywriting&project_id=$website").status == 200
-        assert body_text(get_as("/entries", s)).contains("<strong class=\"trunc\">Copywriting</strong><a class=\"accent t-sm trunc\"")
+        assert body_text(get_as("/entries", s)).contains("value=\"Copywriting\" aria-label=\"Task\" id=\"starter-title\">")
         assert body_text(get_as("/projects/$website", s)).contains("Copywriting")
         std.sys.Clock.Test.advance(std.time.seconds(1))
         // Stopped, the first entry is listed; its overflow menu is a popover with labelled items.
@@ -257,6 +258,15 @@ test "entries: the starter starts a task by title, reusing an open one, and show
         assert htmx_post("/timer/start", s, csrf, "title=X&project_id=").status == 422
         assert htmx_post("/timer/start", s, csrf, "title=X&project_id=0123456789abcdef0123456789abcdef").status == 404
         assert htmx_post("/timer/start", s, csrf, "title=X&project_id=../x").status == 404
+        // The running timer's task and project are editable in place (`POST /timer/edit`).
+        assert htmx_post("/timer/edit", s, csrf, "title=&project_id=$website").status == 422
+        assert htmx_post("/timer/edit", s, csrf, "title=X&project_id=").status == 422
+        assert htmx_post("/timer/edit", s, csrf, "title=X&project_id=../x").status == 404
+        let (shop, _) = one_task_project(s, csrf, "name=Shop&client_id=&category_id=&billing=hourly&currency=EUR&hourly_rate=40&fixed_price=&rounding_min=0&notes=", "Listing")?
+        assert htmx_post("/timer/edit", s, csrf, "title=Copy&project_id=$shop").status == 200
+        let edited = body_text(get_as("/entries", s))
+        assert edited.contains("value=\"Copy\" aria-label=\"Task\" id=\"starter-title\">") && edited.contains("<option value=\"$shop\" selected>Shop</option>")
+        assert rows_in(edited) == 1
         // A plain form goes back to the entries page.
         std.sys.Clock.Test.advance(std.time.seconds(1))
         let plain = post_as("/timer/start", s, csrf, "title=Design&project_id=$website&back=/entries")
@@ -266,6 +276,7 @@ test "entries: the starter starts a task by title, reusing an open one, and show
         let b = sign_in("sub-b", "b@x.com")?
         let cb = csrf_of(b)?
         assert htmx_post("/timer/start", b, cb, "title=Design&project_id=$website").status == 404
+        assert htmx_post("/timer/edit", b, cb, "title=Design&project_id=$website").status == 404
         let empty = body_text(get_as("/entries", b))
         assert empty.contains("<div hidden id=\"starter\"></div>") && !empty.contains("What are you working on?")
     }
