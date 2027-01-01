@@ -213,10 +213,11 @@ Tests are `*_tests.blood` beside the code.
   categories, settings, account) on phones.
   Dashboard, entries, projects, clients and categories get the wide column on md+. On md+ the
   bottom padding sits on `.page`, not `.app`, so the sticky rail's grid row spans the full scroll.
-- Page headers: `topbar(title, actions)` (it also holds the sync chip); `back_link` above it.
+- Page headers: `topbar(title, actions)` (Doto `h1`) (it also holds the sync chip); `back_link` above it.
 - Icons: `icon(name)` → `<svg class="ic"><use href="/static/icons/sprite.svg#i-NAME">` built with
   `html.Buffer`; names from `icon_names()`, unknown → empty. Icon-only buttons need `aria-label`.
-- Numbers: `.tnum`; LED digits `.led` (Doto subset: digits and `: . , % h m s + − —` only).
+- Numbers: `.tnum`; LED digits `.led`. Page titles (`h1`) also use Doto. Doto subset = printable
+  ASCII + `· – — ‘ ’ “ ” … −`; other glyphs fall back to `--font` via `unicode-range`.
 - Entry rows go in `entry_list` (carries `hx-target="#toast"` for every row's delete).
 - htmx inherits `hx-select`: a region that re-fetches itself with `hx-select` (`#report`,
   `#entries`, `#hero`, `#side`) carries `hx-disinherit="*"`, else its rows' deletes lose the toast.

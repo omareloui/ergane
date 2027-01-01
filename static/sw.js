@@ -30,7 +30,7 @@ const PRECACHE = [
   "/static/offline.js",
   "/static/vendor/htmx-2.0.11.min.js",
   "/static/vendor/alpine-csp-3.17.6.min.js",
-  "/static/vendor/doto-1.000-subset.woff2",
+  "/static/vendor/doto-1.000-ascii.woff2",
   "/static/icons/sprite.svg",
   "/static/icons/icon.svg",
   "/static/icons/favicon.svg",

@@ -151,7 +151,7 @@ priv fn seed_static() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("/srv/static/vendor/htmx.min.js", "/*htmx*/")?
     std.sys.Fs.make_dir_all("/srv/static/icons")?
     std.sys.write_text("/srv/static/icons/sprite.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")?
-    std.sys.write_text("/srv/static/vendor/doto-1.000-subset.woff2", "wOF2")?
+    std.sys.write_text("/srv/static/vendor/doto-1.000-ascii.woff2", "wOF2")?
     std.sys.write_text("/srv/package.blood", "secret")?
     std.sys.write_text("/srv/static/.env", "secret")?
 }
@@ -238,7 +238,7 @@ test "static files get content types and cache headers" {
         assert js.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
         let sprite = http.call(.Get, "/static/icons/sprite.svg")
         assert sprite.status == 200 && sprite.content_type.starts_with("image/svg+xml")
-        let font = http.call(.Get, "/static/vendor/doto-1.000-subset.woff2")
+        let font = http.call(.Get, "/static/vendor/doto-1.000-ascii.woff2")
         assert font.status == 200 && font.content_type.starts_with("font/woff2")
         assert font.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
     }
