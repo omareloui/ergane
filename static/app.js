@@ -194,11 +194,159 @@ function motion(scope) {
       delete el.dataset.flowFrom;
     }
   }
+  // /today blocks: height from their length in minutes; a block just checked off gets
+  // [data-done] once more after the refresh, so its strike and desaturate play on the new node.
+  for (const el of all("[data-dur]")) el.style.setProperty("--dur", String(Number(el.dataset.dur) || 0));
+  for (const el of all("[data-id]")) {
+    if (justDone.delete(el.dataset.id)) el.dataset.done = "";
+  }
+  for (const el of all("details[data-open-key]")) {
+    if (openBlocks.has(el.dataset.openKey)) el.open = true;
+  }
 }
+const justDone = new Set();
+const openBlocks = new Set();
 document.addEventListener("DOMContentLoaded", () => motion(document.body));
 document.addEventListener("htmx:load", (ev) => {
-  if (ev.target !== document.body) motion(ev.target);
+  if (ev.target === document.body) return;
+  // The timeline re-renders on every change: only the first paint staggers in.
+  for (const el of ev.target.querySelectorAll ? ev.target.querySelectorAll("[data-stagger]") : []) {
+    if (el.closest("#timeline")) el.removeAttribute("data-stagger");
+  }
+  motion(ev.target);
 });
+// Keep expanded blocks open across refreshes.
+document.addEventListener("htmx:beforeSwap", (ev) => {
+  if (!ev.detail.target || ev.detail.target.id !== "timeline") return;
+  openBlocks.clear();
+  for (const d of ev.detail.target.querySelectorAll("details[data-open-key][open]")) openBlocks.add(d.dataset.openKey);
+});
+
+// Sheets (<dialog class="sheet">): [data-sheet="id"] opens one (it may be a link: without JS it
+// navigates instead). Native modal dialogs trap focus and close on Escape; a tap on the backdrop
+// closes too. Opening fires "open" on the dialog (its picker loads on it). In a sheet with
+// [data-autoclose], a successful htmx request closes it.
+document.addEventListener("click", (ev) => {
+  const opener = ev.target.closest("[data-sheet]");
+  if (opener) {
+    const d = document.getElementById(opener.dataset.sheet);
+    if (d && d.showModal) {
+      ev.preventDefault();
+      if (!d.open) d.showModal();
+      d.dispatchEvent(new Event("open"));
+    }
+    return;
+  }
+  if (ev.target instanceof HTMLDialogElement && ev.target.classList.contains("sheet")) {
+    const r = ev.target.getBoundingClientRect();
+    const inside = ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom;
+    if (!inside) ev.target.close();
+  }
+  const pick = ev.target.closest("[data-pick] button[name=task_id]");
+  if (pick) lastPick = pick;
+  const check = ev.target.closest("[data-check][aria-pressed=false]");
+  if (check) {
+    const block = check.closest("[data-id]");
+    if (block) {
+      justDone.add(block.dataset.id);
+      block.dataset.done = "";
+    }
+  }
+});
+let lastPick = null;
+document.addEventListener("htmx:afterRequest", (ev) => {
+  const d = ev.detail;
+  if (!d || !d.successful || !d.elt || !d.elt.closest) return;
+  // Add to plan: the picked row says so and stays; the sheet stays open for the next one.
+  if (lastPick && d.elt.contains(lastPick)) {
+    lastPick.disabled = true;
+    const label = lastPick.querySelector(".ic");
+    if (label) label.replaceWith(document.createTextNode("Added ✓"));
+    lastPick = null;
+  }
+  const sheet = d.elt.closest("dialog[data-autoclose]");
+  if (sheet && sheet.open) sheet.close();
+});
+// The picker's search: hide rows whose title/project doesn't match.
+document.addEventListener("input", (ev) => {
+  const input = ev.target.closest && ev.target.closest("input[data-filter]");
+  if (!input) return;
+  const q = input.value.trim().toLowerCase();
+  const form = input.closest("form");
+  for (const li of form ? form.querySelectorAll("li[data-q]") : []) li.hidden = q !== "" && !li.dataset.q.includes(q);
+});
+
+// Timeline reorder (progressive: the Move up/down buttons always work). Press and hold a
+// block's pill, drag, drop: the block moves after the one above it (or to the top). Pointer
+// events; a quick move before the hold is a scroll, not a drag.
+(() => {
+  const HOLD_MS = 350;
+  let drag = null;
+  const clear = () => {
+    if (!drag) return;
+    clearTimeout(drag.timer);
+    if (drag.on) {
+      drag.block.style.translate = "";
+      drag.block.style.zIndex = "";
+    }
+    drag = null;
+  };
+  document.addEventListener("pointerdown", (ev) => {
+    const grip = ev.target.closest && ev.target.closest("#timeline [data-grip]");
+    if (!grip || ev.button !== 0) return;
+    const block = grip.closest("[data-id]");
+    drag = { block, grip, y0: ev.clientY, dy: 0, on: false, id: ev.pointerId };
+    drag.timer = setTimeout(() => {
+      if (!drag) return;
+      drag.on = true;
+      drag.block.style.zIndex = "2";
+      try {
+        grip.setPointerCapture(drag.id);
+      } catch (_) {}
+      if (navigator.vibrate) navigator.vibrate(10);
+    }, HOLD_MS);
+  });
+  document.addEventListener("pointermove", (ev) => {
+    if (!drag || ev.pointerId !== drag.id) return;
+    drag.dy = ev.clientY - drag.y0;
+    if (!drag.on) {
+      if (Math.abs(drag.dy) > 8) clear();
+      return;
+    }
+    ev.preventDefault();
+    drag.block.style.translate = "0 " + drag.dy + "px";
+  });
+  const drop = (ev) => {
+    if (!drag || ev.pointerId !== drag.id) return;
+    const d = drag;
+    if (!d.on) return clear();
+    const mid = d.block.getBoundingClientRect().top + d.block.offsetHeight / 2;
+    const others = Array.from(d.block.parentElement.querySelectorAll(":scope > [data-id]")).filter((b) => b !== d.block);
+    let after = null;
+    for (const b of others) {
+      const r = b.getBoundingClientRect();
+      if (r.top + r.height / 2 < mid) after = b;
+    }
+    const before = d.block.previousElementSibling;
+    const same = after ? before === after : !(before && before.dataset.id);
+    clear();
+    if (same) return;
+    const body = new URLSearchParams(after ? { after: after.dataset.id } : { to: "top" });
+    fetch("/plan/items/" + encodeURIComponent(d.block.dataset.id) + "/move", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "X-CSRF-Token": csrfToken(), "HX-Request": "true" },
+      body,
+    })
+      .then((r) => {
+        if (!r.ok) showNotice(r.headers.get("X-Ergane-Error") || "Couldn't move it. Try again.");
+        if (window.htmx) window.htmx.trigger(document.body, "plan-changed");
+      })
+      .catch(() => showNotice("Couldn't move it. Try again."));
+  };
+  document.addEventListener("pointerup", drop);
+  document.addEventListener("pointercancel", clear);
+})();
 
 // Alpine components (CSP build: no inline expressions beyond property access and method names).
 document.addEventListener("alpine:init", () => {
@@ -398,7 +546,64 @@ document.addEventListener("alpine:init", () => {
     },
   }));
 
-  // /track start form: the countdown length shows only for countdowns.
+  // /today: the now-line glides once a minute (--now = the passed share of its block, label in
+  // the user's zone via data-off), the running block's sliver grows (--p = tracked / estimate),
+  // the end-of-day countdown rolls. Crossing the end of the block it sits on refreshes the
+  // timeline once (the next block takes it). No polling otherwise.
+  window.Alpine.data("nowLine", () => ({
+    skew: 0,
+    rendered: 0,
+    crossed: false,
+    handle: null,
+    init() {
+      const d = this.$el.dataset;
+      this.rendered = Number(d.now) || Date.now();
+      this.skew = this.rendered - Date.now();
+      this.tick();
+      const wait = 60000 - ((Date.now() + this.skew) % 60000);
+      this.handle = setTimeout(() => {
+        this.tick();
+        this.handle = setInterval(() => this.tick(), 60000);
+      }, wait);
+    },
+    destroy() {
+      clearTimeout(this.handle);
+      clearInterval(this.handle);
+    },
+    tick() {
+      const root = this.$el;
+      const now = Date.now() + this.skew;
+      const pad = (n) => String(n).padStart(2, "0");
+      const line = root.querySelector(".now");
+      if (line) {
+        const from = Number(line.dataset.from);
+        const to = Number(line.dataset.to);
+        const f = to > from ? (now - from) / (to - from) : 0;
+        line.style.setProperty("--now", String(Math.max(0, Math.min(1, f))));
+        const local = new Date(now + (Number(root.dataset.off) || 0));
+        const label = line.querySelector("b");
+        if (label) label.textContent = pad(local.getUTCHours()) + ":" + pad(local.getUTCMinutes());
+        if (now >= to && this.rendered < to && !this.crossed && window.htmx) {
+          this.crossed = true;
+          window.htmx.trigger(document.body, "plan-changed");
+        }
+      }
+      for (const s of root.querySelectorAll(".bar i[data-est]")) {
+        const d = s.dataset;
+        const act = Number(d.act) + (d.run === "1" ? Math.max(0, now - this.rendered) : 0);
+        s.style.setProperty("--p", String(Math.max(0, Math.min(1, act / Number(d.est) || 0))));
+      }
+      const eod = root.querySelector("[data-eod]");
+      if (eod) {
+        const mins = Math.max(0, Math.floor((Number(root.dataset.end) - now) / 60000));
+        const text = mins >= 60 ? Math.floor(mins / 60) + "h " + pad(mins % 60) + "m" : mins + "m";
+        if (window.erganeFlow) window.erganeFlow.set(eod, text);
+        else eod.textContent = text;
+      }
+    },
+  }));
+
+  // Quick start form (/today): the countdown length shows only for countdowns.
   window.Alpine.data("startMode", () => ({
     mode: "timer",
     pick(ev) {
@@ -449,7 +654,7 @@ document.addEventListener("alpine:init", () => {
       chime();
       const d = this.$el.dataset;
       if (!("Notification" in window) || Notification.permission !== "granted") return;
-      const opts = { body: d.body || "", tag: d.session || "ergane", renotify: true, data: { url: "/track" } };
+      const opts = { body: d.body || "", tag: d.session || "ergane", renotify: true, data: { url: "/today" } };
       if (navigator.serviceWorker) {
         navigator.serviceWorker.ready.then((reg) => reg.showNotification(d.title || "Ergane", opts)).catch(() => {});
       }

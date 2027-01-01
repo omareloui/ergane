@@ -22,7 +22,7 @@ test "settings: the theme is saved, unknown values store system" {
         assert body_text(get_as("/api/offline-data", s)).contains("\"theme\":\"light\"")
 
         assert post_as("/settings", s, csrf, "$nums&theme=dark").status == 303
-        assert body_text(get_as("/track", s)).contains("data-theme=\"dark\"")
+        assert body_text(get_as("/today", s)).contains("data-theme=\"dark\"")
         // Unknown or missing values are stored as system.
         assert post_as("/settings", s, csrf, "$nums&theme=%22%3E%3Cscript%3E").status == 303
         let odd = body_text(get_as("/settings", s))
@@ -59,9 +59,9 @@ test "the shell marks the current section and keeps the sync chip and toast" {
         let _ = ergane.store.migrate_shared()?
         let s = sign_in("sub-a", "a@x.com")?
         let sections: Vec<(str, str)> = [
-            ("/track", "/track"), ("/dashboard", "/dashboard"), ("/projects", "/projects"),
+            ("/today", "/today"), ("/dashboard", "/dashboard"), ("/projects", "/projects"),
             ("/projects/new", "/projects"), ("/clients", "/settings"), ("/categories", "/settings"),
-            ("/settings", "/settings"), ("/settings/account", "/settings"), ("/entries/new", "/track"),
+            ("/settings", "/settings"), ("/settings/account", "/settings"), ("/entries/new", "/today"),
         ]
         for (path, tab) in sections {
             let page = body_text(get_as(path, s))
@@ -98,10 +98,11 @@ test "no rendered page carries inline styles" {
         let task = first_task_id(s, website)?
         assert htmx_post("/tasks/$task/start", s, csrf, "").status == 200
         advance_min(10)
+        assert htmx_post("/plan/2026-03-30/items", s, csrf, "task_id=$task").status == 200
         let entries = body_text(get_as("/projects/$website/entries", s))
         let entry = id_after(entries, "id=\"entry-")?
         let paths: Vec<str> = [
-            "/track", "/timer/bar", "/dashboard", "/dashboard?range=last_month", "/projects", "/projects?archived=1",
+            "/today", "/today?day=2026-03-31", "/today/timeline", "/today/pick", "/timer/bar", "/dashboard", "/dashboard?range=last_month", "/projects", "/projects?archived=1",
             "/projects/new", "/projects/$website", "/projects/$wallet?range=last_month", "/projects/$website/edit",
             "/projects/$website/entries", "/tasks/$task/edit", "/entries/new", "/entries/$entry/edit",
             "/clients", "/clients/$client/edit", "/categories", "/categories/$cat/edit", "/settings",

@@ -57,7 +57,7 @@ test "aria-current marks the page's section in the tab bar and rail" {
     assert c.contains("title=\"Clients\" aria-label=\"Clients\" aria-current=\"page\"")
     assert c.split("aria-current=\"page\"").len() == 3
     let t = page("T", html.Html.empty(), .Some(nav_user("system", "today"))).into_str()
-    assert t.contains("<a href=\"/track\" aria-current=\"page\">")
+    assert t.contains("<a href=\"/today\" aria-current=\"page\">")
     let none = page("T", html.Html.empty(), .Some(nav_user("system", ""))).into_str()
     assert !none.contains("aria-current")
 }

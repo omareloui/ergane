@@ -45,12 +45,12 @@ pub fn session_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> h
         }
         ROUTE_SESSION_STOP => {
             let _ = ergane.store.tenant.stop_session(now, user_cap()?)?
-            changed(req, "/track")
+            changed(req, "/today")
         }
         ROUTE_SESSION_SKIP => match ergane.store.tenant.skip_break(now)? {
-            .Skipped => changed(req, "/track")
+            .Skipped => changed(req, "/today")
             .NotOnBreak | .NoSession => {
-                if is_htmx(req) { changed(req, "/track") } else { see_other("/track") }
+                if is_htmx(req) { changed(req, "/today") } else { see_other("/today") }
             }
         }
         ROUTE_SESSION_CURRENT => page_response(200, dock_fragment(nav))

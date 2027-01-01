@@ -274,6 +274,8 @@ pub struct TaskChoice {
     pub project_id: str
     pub project_name: str
     pub last_at: i64
+    /// The task's estimate (minutes), if any.
+    pub estimate_min: Option<i64>
 }
 
 /// The last `limit` distinct tasks with time on them that can still be tracked, most recent
@@ -281,7 +283,7 @@ pub struct TaskChoice {
 pub fn recent_tasks(limit: i64) -> Vec<TaskChoice> needs { sql.Db } fails { sql.Error } {
     sql"""
         SELECT t.id AS id, t.title AS title, p.id AS project_id, p.name AS project_name,
-          MAX(e.started_at) AS last_at
+          MAX(e.started_at) AS last_at, t.estimate_min AS estimate_min
         FROM time_entries e
         JOIN tasks t ON t.id = e.task_id
         JOIN projects p ON p.id = t.project_id
@@ -295,7 +297,8 @@ pub fn recent_tasks(limit: i64) -> Vec<TaskChoice> needs { sql.Db } fails { sql.
 /// Open tasks of active projects, by project then task.
 pub fn startable_tasks() -> Vec<TaskChoice> needs { sql.Db } fails { sql.Error } {
     sql"""
-        SELECT t.id AS id, t.title AS title, p.id AS project_id, p.name AS project_name, 0 AS last_at
+        SELECT t.id AS id, t.title AS title, p.id AS project_id, p.name AS project_name, 0 AS last_at,
+          t.estimate_min AS estimate_min
         FROM tasks t JOIN projects p ON p.id = t.project_id
         WHERE t.status = 'open' AND p.archived_at IS NULL
         ORDER BY p.name COLLATE NOCASE, t.created_at, t.rowid

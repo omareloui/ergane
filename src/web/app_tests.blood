@@ -111,7 +111,7 @@ priv fn sign_in(sub: str, email: str) -> str needs { http.App, http.ClientStubCt
     let (state, cookie) = begin_login()?
     let r = http.call(.Get, "/oauth/google/redirect?state=$state&code=c0de", "Cookie: $OAUTH_COOKIE=$cookie")
     assert r.status == 302
-    assert r.header("Location") == .Some("/track")
+    assert r.header("Location") == .Some("/today")
     cookie_from(r, SESSION_COOKIE) ?? fail std.NotFound {}
 }
 
@@ -336,7 +336,7 @@ test "a new user gets a tenant file and profile; a second login reuses both" {
         assert tenant_files()? == 1
         assert body_text(get_as("/settings/account", s2)).contains("a2@x.com")
         // Both sessions stay valid (two devices).
-        assert get_as("/track", s1).status == 200
+        assert get_as("/today", s1).status == 200
     }
 }
 
@@ -355,7 +355,7 @@ test "the avatar is copied once at sign-in and served from the tenant DB" {
         assert img.header("Content-Type") == .Some("image/png")
         assert img.header("Cache-Control") == .Some("private, max-age=86400")
         assert img.body.as_bytes() == avatar_bytes().view_of()
-        let page = body_text(get_as("/track", s1))
+        let page = body_text(get_as("/today", s1))
         assert page.contains("src=\"/avatar\"")
         assert !page.contains("googleusercontent")
 
@@ -379,7 +379,7 @@ test "a failed avatar download doesn't block sign-in and is retried next login" 
         // No avatar route: the stub answers 404.
         let s1 = sign_in("sub-a", "a@x.com")?
         assert get_as("/avatar", s1).status == 404
-        assert !body_text(get_as("/track", s1)).contains("class=\"avatar\"")
+        assert !body_text(get_as("/today", s1)).contains("class=\"avatar\"")
 
         // Wrong content type is refused too.
         google_says("sub-a", "a@x.com", true)
@@ -496,27 +496,27 @@ test "sign-in routes are rate limited per client address" {
 test "signed-out requests to user pages go to the landing page" {
     provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
         let _ = ergane.store.migrate_shared()?
-        let r = http.call(.Get, "/track")
+        let r = http.call(.Get, "/today")
         assert r.status == 302
         assert r.header("Location") == .Some("/")
-        let hx = http.call(.Get, "/track", "HX-Request: true")
+        let hx = http.call(.Get, "/today", "HX-Request: true")
         assert hx.header("HX-Redirect") == .Some("/")
         assert get_as("/settings/account", "bogus").status == 302
     }
 }
 
-test "signed-in home redirects to /track; expired sessions don't" {
+test "signed-in home redirects to /today; expired sessions don't" {
     provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
         let _ = ergane.store.migrate_shared()?
         let s = sign_in("sub-a", "a@x.com")?
-        assert get_as("/", s).header("Location") == .Some("/track")
+        assert get_as("/", s).header("Location") == .Some("/today")
         std.sys.Clock.TestControl.advance(std.time.millis(ergane.store.shared.SESSION_TTL_MS + 1))
         assert get_as("/", s).status == 200
-        let t = get_as("/track", s)
+        let t = get_as("/today", s)
         assert t.status == 302
         assert t.header("Location") == .Some("/")
-        assert get_as("/track", s).status == 302
-        let hx = http.call(.Get, "/track", "Cookie: $SESSION_COOKIE=$s\r\nHX-Request: true")
+        assert get_as("/today", s).status == 302
+        let hx = http.call(.Get, "/today", "Cookie: $SESSION_COOKIE=$s\r\nHX-Request: true")
         assert hx.header("HX-Redirect") == .Some("/")
     }
 }
@@ -537,7 +537,7 @@ test "POSTs need same origin and the session's CSRF token" {
         assert cross_site.status == 403
         let wrong = http.call(.Post, "/auth/logout", "$cookie\r\nOrigin: $ORIGIN\r\nX-CSRF-Token: x$csrf")
         assert wrong.status == 403
-        assert get_as("/track", s).status == 200
+        assert get_as("/today", s).status == 200
         // htmx-style header token works.
         let ok = http.call(.Post, "/auth/logout", "$cookie\r\nSec-Fetch-Site: same-origin\r\nX-CSRF-Token: $csrf")
         assert ok.status == 303
@@ -552,8 +552,8 @@ test "logout ends only this session" {
         let r = post_as("/auth/logout", phone, csrf_of(phone)?, "")
         assert r.status == 303
         assert (set_cookie_line(r, SESSION_COOKIE) ?? "").contains("Max-Age=0")
-        assert get_as("/track", phone).status == 302
-        assert get_as("/track", laptop).status == 200
+        assert get_as("/today", phone).status == 302
+        assert get_as("/today", laptop).status == 200
     }
 }
 
@@ -593,15 +593,15 @@ test "delete account removes the shared rows and the tenant files, and nobody el
         assert !std.sys.Fs.exists("$TENANTS/$a_id.db")?
         assert !std.sys.Fs.exists("$TENANTS/$a_id.db-wal")?
         assert std.sys.Fs.exists("$TENANTS/$b_id.db")?
-        assert get_as("/track", a).status == 302
-        assert get_as("/track", b).status == 200
+        assert get_as("/today", a).status == 302
+        assert get_as("/today", b).status == 200
 
         // Signing in again starts a fresh, empty account.
         let again = sign_in("sub-a", "a@x.com")?
         let new_id = sql"SELECT id FROM users WHERE google_sub = ${"sub-a"}".scalar<str>()?
         assert new_id != a_id
         assert std.sys.Fs.exists("$TENANTS/$new_id.db")?
-        assert get_as("/track", again).status == 200
+        assert get_as("/today", again).status == 200
     }
 }
 
@@ -628,7 +628,7 @@ test "arbitrary cookie, query and form bytes never trap" {
             let q = std.text.from_utf8_lossy(t.bytes(40))
             let enc = ""
             std.url.encode_component(mut enc, q)
-            let a = http.call(.Get, "/track", "Cookie: $junk")
+            let a = http.call(.Get, "/today", "Cookie: $junk")
             let b = http.call(.Get, "/oauth/google/redirect?state=$enc&code=$enc", "Cookie: $OAUTH_COOKIE=$junk; $junk")
             let c = http.call(.Post, "/auth/logout", "Cookie: $SESSION_COOKIE=$junk\r\nOrigin: $ORIGIN\r\nX-Forwarded-For: $junk", "_csrf=$enc&$enc")
             // Empty header values may be refused by the parser (400) and the sign-in rate limit kicks in

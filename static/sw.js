@@ -39,7 +39,7 @@ const PRECACHE = [
   "/static/icons/apple-touch-icon.png",
 ];
 
-const FALLBACK = { title: "Ergane timer update", body: "Open Ergane to see your timer.", url: "/track" };
+const FALLBACK = { title: "Ergane timer update", body: "Open Ergane to see your timer.", url: "/today" };
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -176,7 +176,7 @@ self.addEventListener("push", (event) => {
           body: String(n.body || ""),
           tag: String(n.tag || n.id || "ergane"),
           renotify: true,
-          data: { url: typeof n.url === "string" && n.url.startsWith("/") ? n.url : "/track" },
+          data: { url: typeof n.url === "string" && n.url.startsWith("/") ? n.url : "/today" },
         });
       }
     })(),
@@ -185,7 +185,7 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const path = (event.notification.data && event.notification.data.url) || "/track";
+  const path = (event.notification.data && event.notification.data.url) || "/today";
   const target = new URL(path, self.location.origin).href;
   event.waitUntil(
     (async () => {

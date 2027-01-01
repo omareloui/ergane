@@ -27,7 +27,7 @@ pub fn offline_page() -> html.Html {
         <span x-text="pendingLabel"></span>
         <button type="button" class="btn ghost sm" x-show="online" x-on:click="syncNow">Sync now</button>
         </p>
-        <p x-show="backOnline"><a class="btn primary" href="/track">Back online — open Ergane</a></p>
+        <p x-show="backOnline"><a class="btn primary" href="/today">Back online — open Ergane</a></p>
 
         <section class="card alert danger" x-show="hasErrors">
         <h2>Changes the server refused</h2>

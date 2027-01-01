@@ -36,8 +36,9 @@ pub fn service_worker(root: str, commit: str, req: http.Request) -> http.Respons
 }
 
 /// The web app manifest: installable (Add to Home Screen), which is also what lets iOS deliver
-/// push. Opens on `/track`; offline, the service worker answers it with `/offline`.
-pub const MANIFEST: str = "{\"id\":\"/track\",\"name\":\"Ergane\",\"short_name\":\"Ergane\",\"description\":\"Time tracking for freelance work\",\"start_url\":\"/track\",\"scope\":\"/\",\"display\":\"standalone\",\"background_color\":\"#0b0b0f\",\"theme_color\":\"#0b0b0f\",\"icons\":[{\"src\":\"/static/icons/icon-192.png\",\"sizes\":\"192x192\",\"type\":\"image/png\",\"purpose\":\"any\"},{\"src\":\"/static/icons/icon-512.png\",\"sizes\":\"512x512\",\"type\":\"image/png\",\"purpose\":\"any\"},{\"src\":\"/static/icons/maskable-512.png\",\"sizes\":\"512x512\",\"type\":\"image/png\",\"purpose\":\"maskable\"},{\"src\":\"/static/icons/icon.svg\",\"sizes\":\"any\",\"type\":\"image/svg+xml\",\"purpose\":\"any\"}]}"
+/// push. Opens on `/today`; the `id` stays `/track` so installed apps keep their identity.
+/// Offline, the service worker answers it with `/offline`.
+pub const MANIFEST: str = "{\"id\":\"/track\",\"name\":\"Ergane\",\"short_name\":\"Ergane\",\"description\":\"Time tracking for freelance work\",\"start_url\":\"/today\",\"scope\":\"/\",\"display\":\"standalone\",\"background_color\":\"#0b0b0f\",\"theme_color\":\"#0b0b0f\",\"icons\":[{\"src\":\"/static/icons/icon-192.png\",\"sizes\":\"192x192\",\"type\":\"image/png\",\"purpose\":\"any\"},{\"src\":\"/static/icons/icon-512.png\",\"sizes\":\"512x512\",\"type\":\"image/png\",\"purpose\":\"any\"},{\"src\":\"/static/icons/maskable-512.png\",\"sizes\":\"512x512\",\"type\":\"image/png\",\"purpose\":\"maskable\"},{\"src\":\"/static/icons/icon.svg\",\"sizes\":\"any\",\"type\":\"image/svg+xml\",\"purpose\":\"any\"}]}"
 
 pub fn manifest() -> http.Response {
     http.Response.bytes(200, std.bytes.of_str(MANIFEST))

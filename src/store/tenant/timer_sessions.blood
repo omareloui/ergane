@@ -261,7 +261,7 @@ priv fn advance_one(tx: sql.Tx, s: SessionRow, now: i64, cap: i64) -> bool needs
     let note_id = derived_id(sid, "note", started)
     let _ = tx.exec(sql"""
         INSERT OR IGNORE INTO push_pending(id, title, body, url, created_at, delivered_at, sent_at, tag)
-        VALUES($note_id, $title, $body, '/track', $now, NULL, NULL, $sid)
+        VALUES($note_id, $title, $body, '/today', $now, NULL, NULL, $sid)
         """)?
     true
 }

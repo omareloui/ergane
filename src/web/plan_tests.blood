@@ -22,7 +22,7 @@ priv fn plan_ids(page: str) -> Vec<str> {
 }
 
 priv fn plan_page_of(s: str, day: str) -> str needs { http.App } {
-    body_text(get_as("/plan/$day", s))
+    body_text(get_as("/today?day=$day", s))
 }
 
 /// Where `needle` first appears on `page` (past the end when missing).
@@ -55,18 +55,19 @@ test "plan a day: add, quick-create, running task active, the rest packed after 
         let csrf = csrf_of(s)?
         let (p, design, build) = website(s, csrf)?
 
+        // The Phase 12 plan page moved to /today.
         let home = get_as("/plan", s)
-        assert home.status == 303 && location(home) == "/plan/$PLAN_DAY0"
+        assert home.status == 301 && location(home) == "/today"
+        let old = get_as("/plan/$PLAN_DAY0", s)
+        assert old.status == 301 && location(old) == "/today?day=$PLAN_DAY0"
         let empty = plan_page_of(s, PLAN_DAY0)
-        assert empty.contains("Nothing planned") && empty.contains("hx-trigger=\"plan-changed from:body\"")
-        // /track links to the plan.
-        assert body_text(get_as("/track", s)).contains("href=\"/plan/$PLAN_DAY0\"")
+        assert empty.contains("Plan your day") && empty.contains("hx-trigger=\"plan-changed from:body, timer-changed from:body\"")
 
         // htmx add: an empty answer that refreshes #plan. Plain add: back to the day.
         let a = htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$design&estimate_min=60")
         assert a.status == 200 && a.header("HX-Trigger") == .Some("plan-changed")
         let b = post_as("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$build&estimate_min=45")
-        assert b.status == 303 && location(b) == "/plan/$PLAN_DAY0"
+        assert b.status == 303 && location(b) == "/today?day=$PLAN_DAY0"
         // Quick-create: a new task with its estimate, planned at once.
         assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "title=Test&project_id=$p&estimate_min=30").status == 200
         assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "title=Deploy&project_id=$p&estimate_min=1h30m").status == 200
@@ -83,10 +84,11 @@ test "plan a day: add, quick-create, running task active, the rest packed after 
         assert page.contains("09:00–09:45") && page.contains("chip on\">now")
         assert page.contains("09:30–10:30") && page.contains("10:30–11:00") && page.contains("11:00–12:30")
         assert page.contains("Planned <strong>3h 45m</strong>") && page.contains("Left <strong>3h 00m</strong>")
-        assert page.contains("Day ends in <strong>12h 30m</strong>")
+        assert page.contains("End of day <strong class=\"flow tnum\" data-eod>12h 30m</strong>")
         assert page.contains("Tracked <strong>30m</strong>")
         // Tasks already planned aren't offered again.
-        assert !page.contains("<option value=\"$design\"")
+        let pick = body_text(get_as("/today/pick?day=$PLAN_DAY0", s))
+        assert !pick.contains("value=\"$design\"") && pick.contains("New task")
 
         // The dock's estimate bar: 45 min, nothing before this entry.
         let dock = body_text(get_as("/timer/bar", s))
@@ -129,7 +131,7 @@ test "plan a day: add, quick-create, running task active, the rest packed after 
         assert htmx_post("/plan/items/$first/restore", s, csrf, "").status == 200
         assert plan_ids(plan_page_of(s, PLAN_DAY0)).len() == 4
         let pd = post_as("/plan/items/$first/delete", s, csrf, "")
-        assert pd.status == 303 && location(pd) == "/plan/$PLAN_DAY0"
+        assert pd.status == 303 && location(pd) == "/today?day=$PLAN_DAY0"
     }
 }
 
@@ -141,13 +143,16 @@ test "plan routes refuse bad days, ids, estimates and closed tasks" {
         let csrf = csrf_of(s)?
         let (p, design, build) = website(s, csrf)?
         for day in ["2026-13-01", "2026-02-30", "30-03-2026", "2030-01-01", "2020-01-01", "today", "..%2Fx"] {
-            assert get_as("/plan/$day", s).status == 404
+            // The old page redirects; /today shows today for a bad day.
+            let old = get_as("/plan/$day", s).status
+            assert old == 301 || old == 404
+            assert body_text(get_as("/today?day=$day", s)).contains("<h1 class=\"vt-title\">Today</h1>")
             assert htmx_post("/plan/$day/items", s, csrf, "task_id=$design").status == 404
             assert htmx_post("/plan/$day/carry", s, csrf, "").status == 404
             assert htmx_post("/plan/$day/carry/dismiss", s, csrf, "").status == 404
         }
         // Another year within 400 days is fine.
-        assert get_as("/plan/2027-01-15", s).status == 200
+        assert body_text(get_as("/today?day=2027-01-15", s)).contains("<h1 class=\"vt-title\">Fri 15 Jan</h1>")
         let unknown = "0123456789abcdef0123456789abcdef"
         assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$unknown").status == 404
         assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=../x").status == 404
@@ -209,7 +214,7 @@ test "tomorrow offers yesterday's undone items; dismiss hides the prompt for the
         advance_min(24 * 60)
         let d1 = "2026-03-31"
         let page = plan_page_of(s, d1)
-        assert page.contains("id=\"carry\"") && page.contains("1 unfinished task from the day before")
+        assert page.contains("id=\"carry\"") && page.contains("1 task left from yesterday")
         let c = htmx_post("/plan/$d1/carry", s, csrf, "")
         assert c.status == 200 && c.header("HX-Trigger") == .Some("plan-changed")
         let after = plan_page_of(s, d1)
@@ -222,7 +227,7 @@ test "tomorrow offers yesterday's undone items; dismiss hides the prompt for the
         let d2 = "2026-04-01"
         assert plan_page_of(s, d2).contains("id=\"carry\"")
         let dm = post_as("/plan/$d2/carry/dismiss", s, csrf, "")
-        assert dm.status == 303 && location(dm) == "/plan/$d2"
+        assert dm.status == 303 && location(dm) == "/today?day=$d2"
         assert !plan_page_of(s, d2).contains("id=\"carry\"")
         assert plan_ids(plan_page_of(s, d2)).is_empty()
         // Past days never prompt.
@@ -254,7 +259,7 @@ test "cross-tenant: user B can't touch user A's plan items or plan A's tasks" {
         assert plan_ids(plan_page_of(b, PLAN_DAY0)).is_empty()
         // A's item and task are untouched.
         let pa_page = plan_page_of(a, PLAN_DAY0)
-        assert plan_ids(pa_page) == [item.clone()] && !pa_page.contains("<s>")
+        assert plan_ids(pa_page) == [item.clone()] && !pa_page.contains("class=\"strike\"")
     }
 }
 
@@ -324,6 +329,6 @@ test "settings: the working day is saved, validated and used by the plan" {
         // Tomorrow's plan starts at 10:00; today's ends at midnight (15h left at 09:00).
         assert htmx_post("/plan/2026-03-31/items", s, csrf, "task_id=$design&estimate_min=30").status == 200
         assert plan_page_of(s, "2026-03-31").contains("10:00–10:30")
-        assert plan_page_of(s, PLAN_DAY0).contains("Day ends in <strong>15h 00m</strong>")
+        assert plan_page_of(s, PLAN_DAY0).contains("data-eod>15h 00m</strong>")
     }
 }

@@ -70,14 +70,14 @@ test "pomodoro end to end: start, phase ends, one push, the service worker reads
         let sched = scheduler()?
         let t0 = ergane.store.now_ms()
 
-        let r = htmx_post("/tasks/$design/pomodoro", s, csrf, "back=/track")
+        let r = htmx_post("/tasks/$design/pomodoro", s, csrf, "back=/today")
         assert r.status == 200
         assert r.header("HX-Trigger") == .Some("timer-changed")
         assert due_of(s)? == .Some(t0 + 25 * MIN_MS)
         let bar = body_text(get_as("/timer/bar", s))
         assert bar.contains("Focus · cycle 1") && bar.contains("x-data=\"countdown\"") && bar.contains("/sessions/stop")
         assert !bar.contains("Skip break")
-        assert body_text(get_as("/track", s)).contains("Focus · cycle 1")
+        assert body_text(get_as("/today", s)).contains("Focus · cycle 1")
 
         // Nothing due yet.
         assert sched.tick(ergane.store.now_ms()).users == 0
@@ -107,7 +107,7 @@ test "pomodoro end to end: start, phase ends, one push, the service worker reads
         assert bar2.contains("Short break") && bar2.contains("Skip break")
 
         // The work phase is one pomodoro entry, stopped at the phase end.
-        let page = body_text(get_as("/track", s))
+        let page = body_text(get_as("/today", s))
         assert page.contains("0:25") || page.contains("25m")
 
         // Skip the break: work cycle 2 runs.
@@ -131,7 +131,7 @@ test "countdown: minutes validated; ends with a push; a plain timer ends a sessi
         assert htmx_post("/tasks/$design/countdown", s, csrf, "minutes=0").status == 400
         assert htmx_post("/tasks/$design/countdown", s, csrf, "minutes=601").status == 400
         assert htmx_post("/tasks/$design/countdown", s, csrf, "minutes=abc").status == 400
-        // The /track form: mode + preset, custom minutes win.
+        // The quick start form: mode + preset, custom minutes win.
         assert htmx_post("/timer/start", s, csrf, "task_id=$design&mode=countdown&minutes=30&custom_minutes=1").status == 200
         assert due_of(s)? == .Some(ergane.store.now_ms() + MIN_MS)
         assert body_text(get_as("/timer/bar", s)).contains("Countdown")

@@ -1,0 +1,291 @@
+namespace ergane.web
+
+// `/today` (Phase 13): the signed-in home. The day plan laid out as a timeline (Phase 12's
+// `layout`), the LED hero and quick start (today only), tasks tracked outside the plan and the
+// day's entries. `?day=YYYY-MM-DD` shows another day within `PLAN_DAY_WINDOW`; anything else
+// is today. `/today/timeline` and `/today/pick` are the fragments the page re-fetches.
+// `/track` (the old home) and `/plan/{day}` answer 301 here.
+
+const ROUTE_TODAY: u32 = 130
+const ROUTE_TODAY_TIMELINE: u32 = 131
+const ROUTE_TODAY_PICK: u32 = 132
+
+/// Recent tasks listed first in the picker.
+const PICK_RECENT: i64 = 10
+
+pub fn today_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/today", ROUTE_TODAY)?
+    b.add(.Get, "/today/timeline", ROUTE_TODAY_TIMELINE)?
+    b.add(.Get, "/today/pick", ROUTE_TODAY_PICK)?
+}
+
+pub fn is_today_route(id: u32) -> bool {
+    id >= ROUTE_TODAY && id <= ROUTE_TODAY_PICK
+}
+
+/// Answers a `/today` route inside the tenant scope.
+pub fn today_route(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let c = day_ctx(req, now)?
+    match req.route_id {
+        ROUTE_TODAY => today_show(c, nav, now)?
+        ROUTE_TODAY_TIMELINE => {
+            let has_tasks = !ergane.store.tenant.startable_tasks()?.is_empty()
+            let entries = ergane.store.tenant.entries_between(c.bounds.day_from, c.bounds.day_to)?
+            let (tl, _, _) = day_timeline(c, entries, has_tasks, now)?
+            page_response(200, ergane.views.timeline(tl, nav.csrf))
+        }
+        ROUTE_TODAY_PICK => today_pick(req, c, nav)?
+        _ => not_found()
+    }
+}
+
+/// The day a `/today` request is about.
+priv struct DayCtx {
+    ut: UserTime
+    today: std.time.Date
+    date: std.time.Date
+    /// `YYYY-MM-DD`
+    day: str
+    bounds: ergane.domain.DayBounds
+}
+
+priv fn day_ctx(req: http.Request, now: i64) -> DayCtx needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    ctx_for(http.Form.get_cloned(query_pairs(req), "day") ?? "", now)?
+}
+
+/// The day for a raw `?day=` value (today when it's missing, malformed or too far away).
+priv fn ctx_for(raw: str, now: i64) -> DayCtx needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let ut = user_time()?
+    let today = ergane.domain.local_date(ut.tz, now)
+    let date = ergane.domain.parse_plan_day(raw, today) ?? today
+    let (start_min, end_min): (i64, i64) = match ergane.store.tenant.get_settings()? {
+        .Some(s) => (s.day_start_min, s.day_end_min)
+        .None => (480, 1320)
+    }
+    let bounds = ergane.domain.day_bounds(ut.tz, date, start_min, end_min)
+    DayCtx { ut, today, date, day: ergane.domain.format_date(date), bounds }
+}
+
+priv fn clock_of(tz: time.TimeZone, ms: i64) -> str {
+    ergane.domain.format_clock(ergane.domain.local_parts(tz, ms).1)
+}
+
+/// `Fri 1 Jan`.
+priv fn short_day(d: std.time.Date) -> str {
+    let out: str = std.time.weekday_short(std.time.weekday(d))
+    out.push(" ")
+    std.text.push_i64(mut out, d.day.to_i64())
+    out.push(" ")
+    out.push(std.time.month_short(d.month))
+    out
+}
+
+/// The user's UTC offset at `now`, ms (the now-line label is drawn in their zone, not the
+/// device's).
+priv fn offset_at(tz: time.TimeZone, now: i64) -> i64 {
+    let (date, secs) = ergane.domain.local_parts(tz, now)
+    let local = std.time.days_from_civil(date) * ergane.domain.MS_PER_DAY + secs * 1000
+    local - (now - now % 1000)
+}
+
+/// The `HH` of a `HH:MM` clock (always two ASCII digits first).
+priv fn hour_of(clock: str) -> str {
+    if clock.len() < 2 || !clock.is_char_boundary(2) { return "" }
+    clock[0..2].clone()
+}
+
+/// The day's timeline, tracked time outside the plan, and (done, total) planned items.
+priv fn day_timeline(c: DayCtx, entries: Vec<ergane.store.tenant.EntryRow>, has_tasks: bool, now: i64) -> (ergane.views.TimelineView, Vec<ergane.views.UnplannedView>, (i64, i64)) needs { sql.Db } fails { sql.Error } {
+    let tz = c.ut.tz
+    let rows = ergane.store.tenant.list_day(c.day)?
+    let spans: Vec<ergane.domain.TrackedSpan> = []
+    for e in entries {
+        spans.push(ergane.domain.TrackedSpan { task_id: e.task_id.clone(), start: e.started_at, end: e.ended_at })
+    }
+    let items: Vec<ergane.domain.PlanItemIn> = []
+    for r in rows {
+        items.push(ergane.domain.PlanItemIn { item_id: r.id.clone(), task_id: r.task_id.clone(), estimate_min: r.estimate(), done: r.done_at.is_some() })
+    }
+    let running: Option<ergane.domain.Running> = match ergane.store.tenant.running_entry()? {
+        .Some(e) => .Some(ergane.domain.Running { task_id: e.task_id.clone(), started_at: e.started_at })
+        .None => .None
+    }
+    let running_task: Option<str> = match running {
+        .Some(r) => .Some(r.task_id.clone())
+        .None => .None
+    }
+    let lay = ergane.domain.layout(items, ergane.domain.task_times(spans, now), running, now, c.bounds)
+    let is_today = c.date == c.today
+    // The now-line: across the running block, else the next upcoming one (today only).
+    let now_at: Option<str> = if !is_today { .None } else {
+        let found: Option<str> = .None
+        for b in lay.blocks {
+            if b.state is .Active | .Overrun { found = .Some(b.item_id.clone()); break }
+        }
+        if found.is_none() {
+            for b in lay.blocks {
+                if b.state is .Upcoming && b.end > now { found = .Some(b.item_id.clone()); break }
+            }
+        }
+        found
+    }
+    let blocks: Vec<ergane.views.PlanBlockView> = []
+    let n = lay.blocks.len()
+    let i: u64 = 0
+    let last_hour = ""
+    let done: i64 = 0
+    for b in lay.blocks {
+        let .Some(r) = rows.get_cloned(i) else { break }
+        let start = clock_of(tz, b.start)
+        let hour = hour_of(start)
+        let label = if hour != last_hour { hour.clone() } else { "" }
+        last_hour = hour
+        let length = b.end - b.start
+        if r.done_at.is_some() { done = done + 1 }
+        blocks.push(ergane.views.PlanBlockView {
+            item_id: b.item_id.clone(),
+            task_id: r.task_id.clone(),
+            task_title: r.task_title.clone(),
+            project_name: r.project_name.clone(),
+            color: r.category_color.clone(),
+            start,
+            end: clock_of(tz, b.end),
+            start_ms: b.start,
+            end_ms: b.end,
+            state: ergane.domain.block_state_key(b.state),
+            length: ergane.domain.format_duration(length),
+            length_min: std.num.clamp(length / ergane.domain.MS_PER_MIN, 0, ergane.domain.MAX_ESTIMATE_MIN),
+            estimate_ms: b.estimate_ms,
+            estimated: b.estimated,
+            override_min: match r.estimate_min { .Some(m) => "$m", .None => "" },
+            actual_ms: b.actual_ms,
+            done: r.done_at.is_some(),
+            muted: r.project_archived_at.is_some(),
+            running: running_task == .Some(r.task_id.clone()),
+            first: i == 0,
+            last: i + 1 == n,
+            hour: label,
+            now_line: now_at == .Some(b.item_id.clone()),
+        })
+        i = i + 1
+    }
+    let unplanned: Vec<ergane.views.UnplannedView> = []
+    for t in lay.unplanned {
+        for e in entries {
+            if e.task_id != t.task_id { continue }
+            unplanned.push(ergane.views.UnplannedView { task_id: e.task_id.clone(), task_title: e.task_title.clone(), project_name: e.project_name.clone(), duration: ergane.domain.format_duration(t.total_ms) })
+            break
+        }
+    }
+    let total = blocks.len().to_i64()
+    let view = ergane.views.TimelineView {
+        day: c.day.clone(),
+        is_today,
+        blocks,
+        now,
+        offset_ms: offset_at(tz, now),
+        now_label: clock_of(tz, now),
+        day_start: clock_of(tz, c.bounds.start),
+        day_end: if c.bounds.end >= c.bounds.day_to { "24:00" } else { clock_of(tz, c.bounds.end) },
+        end_ms: c.bounds.end,
+        end_of_day: if is_today { .Some(ergane.domain.format_duration(lay.end_of_day_ms)) } else { .None },
+        planned: ergane.domain.format_duration(lay.planned_ms),
+        tracked: ergane.domain.format_duration(lay.tracked_ms),
+        remaining: ergane.domain.format_duration(lay.remaining_ms),
+        has_tasks,
+    }
+    (view, unplanned, (done, total))
+}
+
+priv fn today_show(c: DayCtx, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let tz = c.ut.tz
+    let is_today = c.date == c.today
+    let entries = ergane.store.tenant.entries_between(c.bounds.day_from, c.bounds.day_to)?
+    let startable = ergane.store.tenant.startable_tasks()?
+    let (tl, unplanned, (done, total)) = day_timeline(c, entries, !startable.is_empty(), now)?
+    let tracked_ms = ergane.domain.raw_total(spans_of(entries), now)
+    // The hero: a running session, else the running timer, else today's total (today only).
+    let session: Option<ergane.views.TimerBarView> = if !is_today { .None } else {
+        match ergane.store.tenant.active_session()? {
+            .Some(s) => .Some(session_bar_view(s, now, c.ut.cap_ms))
+            .None => .None
+        }
+    }
+    let hero: Option<ergane.views.HeroView> = if !is_today || session.is_some() { .None } else {
+        match ergane.store.tenant.running_entry()? {
+            .Some(r) => .Some(ergane.views.HeroView {
+                timer: .Some(bar_view(r, now, c.ut.cap_ms)),
+                total_ms: 0,
+                caption: r.task_title.clone(),
+                chip: r.project_name.clone(),
+            })
+            .None => .Some(ergane.views.HeroView {
+                timer: .None,
+                total_ms: tracked_ms,
+                caption: "Today",
+                chip: if total > 0 { "$done of $total planned done" } else { "" },
+            })
+        }
+    }
+    // Yesterday's leftovers, offered from today on until dismissed for this day.
+    let carry: i64 = if c.date >= c.today && ergane.store.tenant.carry_dismissed_day()? != .Some(c.day.clone()) {
+        let prev = ergane.domain.format_date(ergane.domain.add_days(c.date, -1))
+        ergane.store.tenant.carry_candidates(prev, c.day)?.len().to_i64()
+    } else { 0 }
+    let view = ergane.views.TodayView {
+        day: c.day.clone(),
+        label: short_day(c.date),
+        prev: ergane.domain.format_date(ergane.domain.add_days(c.date, -1)),
+        next: ergane.domain.format_date(ergane.domain.add_days(c.date, 1)),
+        is_today,
+        hero,
+        session,
+        flagged: entry_items(ergane.store.tenant.flagged_entries()?, tz, now),
+        cap_label: cap_label(c.ut.cap_ms),
+        carry,
+        timeline: tl,
+        unplanned,
+        entries: entry_items(entries, tz, now),
+        entries_total: ergane.domain.format_duration(tracked_ms),
+        tasks: if is_today { picks(startable) } else { [] },
+    }
+    page_response(200, ergane.views.today_page(view, nav))
+}
+
+/// `GET /today/pick?day=`: open tasks not planned that day, recent ones first. htmx gets the
+/// list for the sheet; a plain visit (no JS) gets it as a page.
+priv fn today_pick(req: http.Request, c: DayCtx, nav: ergane.views.NavUser) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let planned: Vec<str> = [r.task_id.clone() for r in ergane.store.tenant.list_day(c.day)?]
+    let open = ergane.store.tenant.startable_tasks()?
+    let open_ids: Vec<str> = [t.id.clone() for t in open]
+    let tasks: Vec<ergane.views.PickTask> = []
+    let listed: Vec<str> = []
+    for t in ergane.store.tenant.recent_tasks(PICK_RECENT)? {
+        if planned.contains(t.id) || !open_ids.contains(t.id) { continue }
+        listed.push(t.id.clone())
+        tasks.push(pick_task(t))
+    }
+    for t in open {
+        if planned.contains(t.id) || listed.contains(t.id) { continue }
+        tasks.push(pick_task(t))
+    }
+    let projects: Vec<(str, str, bool)> = []
+    for p in ergane.store.tenant.list_projects(false)? {
+        projects.push((p.id.clone(), p.name.clone(), false))
+    }
+    let v = ergane.views.PickView { day: c.day.clone(), tasks, projects }
+    if is_htmx(req) { return page_response(200, ergane.views.pick_list(v, nav.csrf)) }
+    page_response(200, ergane.views.pick_page(v, nav))
+}
+
+priv fn pick_task(t: ergane.store.tenant.TaskChoice) -> ergane.views.PickTask {
+    ergane.views.PickTask {
+        id: t.id.clone(),
+        title: t.title.clone(),
+        project_name: t.project_name.clone(),
+        estimate: match t.estimate_min {
+            .Some(m) => ergane.domain.format_duration(m * ergane.domain.MS_PER_MIN)
+            .None => ""
+        },
+    }
+}

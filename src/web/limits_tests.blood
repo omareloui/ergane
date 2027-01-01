@@ -116,7 +116,7 @@ test "writes are rate limited per user; sync has its own bucket" {
         assert r.header("Retry-After") == .Some("5")
         assert r.header(ERROR_HEADER).is_some()
         // Reads and other users aren't affected; sync still has tokens.
-        assert get_as("/track", a).status == 200
+        assert get_as("/today", a).status == 200
         assert htmx_post("/timer/stop", b, cb, "").status == 200
         let acct = snapshot_of(a)?.account
         let none: Vec<J> = []

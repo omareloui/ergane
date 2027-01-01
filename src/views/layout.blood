@@ -15,6 +15,8 @@ pub struct NavUser {
     /// Which shell item is current: `today`, `dashboard`, `projects`, `clients`, `categories`,
     /// `settings`, or empty. The tab bar shows the last three as More.
     pub section: str = ""
+    /// The wide content column on md+ (dashboard, projects, `/today`'s two columns).
+    pub wide: bool = false
 }
 
 @derive(std.Json)
@@ -76,7 +78,7 @@ pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
             <body hx-headers="${html.json(CsrfHeaders { token: u.csrf.clone() })}">
             <div class="app">
             ${rail(u)}
-            <div class="${page_class(u.section)}">
+            <div class="${page_class(u)}">
             $body
             ${footer()}
             ${dock_slot(u)}
@@ -110,9 +112,9 @@ priv fn dock_slot(u: NavUser) -> html.Html {
     }
 }
 
-/// The content column: wide on md+ for the dashboard and projects (grids of cards).
-priv fn page_class(section: str) -> str {
-    if section == "dashboard" || section == "projects" { "page wide min-0" } else { "page min-0" }
+/// The content column: wide on md+ for the dashboard and projects (grids of cards) and `/today`.
+priv fn page_class(u: NavUser) -> str {
+    if u.wide || u.section == "dashboard" || u.section == "projects" { "page wide min-0" } else { "page min-0" }
 }
 
 /// `aria-current="page"` when `section` is `item`.
@@ -135,8 +137,8 @@ priv fn rail(u: NavUser) -> html.Html {
     }
     html"""
         <nav class="rail" aria-label="Main">
-        <a href="/track" class="brand mb-3" title="Ergane" aria-label="Ergane, today">E</a>
-        ${rail_link("/track", "Today", "today", s, "today")}
+        <a href="/today" class="brand mb-3" title="Ergane" aria-label="Ergane, today">E</a>
+        ${rail_link("/today", "Today", "today", s, "today")}
         ${rail_link("/dashboard", "Dashboard", "chart", s, "dashboard")}
         ${rail_link("/projects", "Projects", "folder", s, "projects")}
         ${rail_link("/clients", "Clients", "users", s, "clients")}
@@ -153,7 +155,7 @@ priv fn tabbar(section: str) -> html.Html {
     let more = if section == "settings" || section == "clients" || section == "categories" { "more" } else { section.clone() }
     html"""
         <nav class="tabbar" aria-label="Main">
-        <a href="/track" ${current(more, "today")}>${icon("today")}Today</a>
+        <a href="/today" ${current(more, "today")}>${icon("today")}Today</a>
         <a href="/dashboard" ${current(more, "dashboard")}>${icon("chart")}Dashboard</a>
         <a href="/projects" ${current(more, "projects")}>${icon("folder")}Projects</a>
         <a href="/settings" ${current(more, "more")}>${icon("more")}More</a>

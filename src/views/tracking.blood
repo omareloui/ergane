@@ -1,6 +1,6 @@
 namespace ergane.views
 
-// Time tracking: the timer dock (every signed-in page), the LED hero, /track, entry lists, the entry
+// Time tracking: the timer dock (every signed-in page), the LED hero, entry lists, the entry
 // form, a project's entries, and the undo toast. The timer counts on the client from
 // `started_at` (Alpine `timer` in static/app.js), corrected by the server clock it was sent.
 
@@ -230,7 +230,7 @@ pub fn dock(v: DockView, csrf: str) -> html.Html {
 
 // --- LED hero ---------------------------------------------------------------------------------
 
-/// What the LED hero shows (`/today`, Phase 13).
+/// What the LED hero shows (`/today`).
 pub struct HeroView {
     /// The running timer: its elapsed rolls and the glow breathes. `None`: `total_ms`.
     pub timer: Option<TimerBarView>
@@ -290,16 +290,6 @@ priv fn session_actions(s: SessionBar, csrf: str, class: str) -> html.Html {
         $skip
         <form method="post" action="/sessions/stop" hx-post="/sessions/stop" hx-swap="none" class="inline">
         ${csrf_input(csrf)}<button type="submit" class="$class">${icon("stop")}Stop</button>
-        </form>
-        """
-}
-
-/// A pomodoro button for a task (the user's default lengths).
-pub fn pomodoro_button(task_id: str, csrf: str, back: str) -> html.Html {
-    html"""
-        <form method="post" action="/tasks/$task_id/pomodoro" hx-post="/tasks/$task_id/pomodoro" hx-swap="none" class="inline">
-        ${csrf_input(csrf)}<input type="hidden" name="back" value="$back">
-        <button type="submit" class="btn ghost icon" title="Start a pomodoro" aria-label="Start a pomodoro">${icon("tomato")}</button>
         </form>
         """
 }
@@ -427,112 +417,13 @@ priv fn review_button(id: str, action: str, label: str, csrf: str) -> html.Html 
         """
 }
 
-// --- /track -----------------------------------------------------------------------------------
+// --- Task picks -------------------------------------------------------------------------------
 
 /// A task offered for a quick start.
 pub struct TaskPick {
     pub id: str
     pub title: str
     pub project_name: str
-}
-
-/// What `/track` shows.
-pub struct TrackView {
-    pub running: Option<TimerBarView>
-    pub running_task_id: Option<str>
-    pub flagged: Vec<EntryItem>
-    pub recent: Vec<TaskPick>
-    pub tasks: Vec<TaskPick>
-    pub today: Vec<EntryItem>
-    pub today_total: str
-    pub week_total: str
-    /// `YYYY-MM-DD` in the user's zone, for the add-entry link.
-    pub today_date: str
-    pub cap_label: str
-}
-
-/// `/track`: the running timer (large), review, quick start, today's entries and totals. The
-/// `#track` section re-renders itself on `timer-changed`.
-pub fn track_page(v: TrackView, nav: NavUser) -> html.Html {
-    let csrf = nav.csrf.clone()
-    let running = match v.running {
-        .Some(r) => match r.session {
-            .Some(s) => html"""
-                <section class="card glow hero live vt-hero col ai-c gap-2 tc mb-4">
-                <p class="chip">${icon("tomato")}${session_caption(s)}</p>
-                <p><strong>${r.task_title}</strong> <a class="fg-2" href="/projects/${r.project_id}">${r.project_name}</a></p>
-                ${session_clock(s, r.task_title, r.now, "led t-3xl")}
-                <div class="row wrap jc-c gap-2 w-full">${session_actions(s, csrf, "btn primary grow")}</div>
-                </section>
-                """
-            // Pause and Stop live in the dock below.
-            .None => html"<div class=\"mb-4\">${led_hero(HeroView { timer: .Some(r.clone()), total_ms: 0, caption: r.task_title.clone(), chip: r.project_name.clone() })}</div>"
-        }
-        .None => html.Html.empty()
-    }
-    let recent: Vec<html.Html> = []
-    for t in v.recent {
-        if v.running_task_id == .Some(t.id.clone()) { continue }
-        recent.push(html"""
-            <li class="row gap-2 py-2">${start_button(t.id, csrf, "/track")}${pomodoro_button(t.id, csrf, "/track")}<span class="grow min-0">${t.title} <small class="fg-2">${t.project_name}</small></span></li>
-            """)
-    }
-    let recent_block = if recent.is_empty() {
-        html.Html.empty()
-    } else {
-        html"<section class=\"mb-4\"><h2 class=\"t-xs fw-6 upper fg-2 mb-2\">Recent</h2><ul class=\"card py-1 divide\">$recent</ul></section>"
-    }
-    let start_any = if v.tasks.is_empty() {
-        html"<p class=\"card fg-2 mb-4\">No open tasks yet. Add tasks to a <a href=\"/projects\">project</a> to track time on them.</p>"
-    } else {
-        let opts: Vec<(str, str, bool)> = []
-        for t in v.tasks {
-            opts.push((t.id.clone(), "${t.project_name} · ${t.title}", false))
-        }
-        let minutes: Vec<(str, str, bool)> = []
-        for m in ergane.domain.COUNTDOWN_PRESETS {
-            minutes.push(("$m", "$m min", m == 30))
-        }
-        html"""
-            <form method="post" action="/timer/start" hx-post="/timer/start" hx-swap="none" class="card col gap-3 mb-4" x-data="startMode">
-            ${csrf_input(csrf)}
-            <select name="task_id" aria-label="Task">${Options { items: opts }}</select>
-            <div class="seg" role="radiogroup" aria-label="Mode">
-            <label><input type="radio" name="mode" value="timer" checked x-on:change="pick"><span>Timer</span></label>
-            <label><input type="radio" name="mode" value="pomodoro" x-on:change="pick"><span>Pomodoro</span></label>
-            <label><input type="radio" name="mode" value="countdown" x-on:change="pick"><span>Countdown</span></label>
-            </div>
-            <div class="g-2 gap-2" x-show="countdown" x-cloak>
-            <select name="minutes" aria-label="Countdown length">${Options { items: minutes }}</select>
-            <input type="number" name="custom_minutes" min="1" max="${ergane.domain.MAX_COUNTDOWN_MIN}" inputmode="numeric" placeholder="or minutes" aria-label="Custom minutes">
-            </div>
-            <button type="submit" class="btn primary">${icon("play")}Start</button>
-            </form>
-            """
-    }
-    let rows: Vec<html.Html> = []
-    for e in v.today {
-        rows.push(entry_row(e, csrf, true))
-    }
-    let today = if rows.is_empty() {
-        html"<p class=\"fg-2 py-3\">Nothing tracked today.</p>"
-    } else {
-        entry_list(rows)
-    }
-    let body = html"""
-        <main>
-        ${topbar("Today", html"<a class=\"btn\" href=\"/plan/${v.today_date}\">${icon("check")}Plan</a><a class=\"btn\" href=\"/entries/new?date=${v.today_date}\">${icon("plus")}Entry</a>")}
-        <div id="track" hx-get="/track" hx-select="#track" hx-target="this" hx-swap="outerHTML transition:true" hx-trigger="timer-changed from:body">
-        ${flagged_section(v.flagged, v.cap_label, csrf)}
-        $running
-        $start_any
-        $recent_block
-        <div class="row wrap gap-2 mb-2"><span class="chip">Today <strong>${v.today_total}</strong></span><span class="chip">This week <strong>${v.week_total}</strong></span></div>
-        $today
-        </div>
-        </main>
-        """
-    page("Track", body, .Some(nav.clone()))
 }
 
 // --- Entry form -------------------------------------------------------------------------------
@@ -570,7 +461,7 @@ pub fn entry_form_page(f: EntryFormView, nav: NavUser) -> html.Html {
     let end_hint = if f.running { "End (blank keeps it running)" } else { "End" }
     let body = html"""
         <main>
-        ${back_link("/track", "Today")}
+        ${back_link("/today", "Today")}
         ${topbar(title, html.Html.empty())}
         <form method="post" action="$action" class="card col gap-4">
         ${csrf_input(nav.csrf)}

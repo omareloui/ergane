@@ -65,7 +65,7 @@ test "track a day: start, switch, stop, manual entry, totals" {
         let (p, design, build) = website(s, csrf)?
 
         // Empty state.
-        let t0 = body_text(get_as("/track", s))
+        let t0 = body_text(get_as("/today", s))
         assert t0.contains("Nothing tracked today")
         assert t0.contains("Website · Design")
 
@@ -85,7 +85,7 @@ test "track a day: start, switch, stop, manual entry, totals" {
         advance_min(60)
         let r2 = post_as("/tasks/$build/start", s, csrf, "back=/projects/$p")
         assert r2.status == 303 && location(r2) == "/projects/$p"
-        let track = body_text(get_as("/track", s))
+        let track = body_text(get_as("/today", s))
         assert track.contains("class=\"flow led t-3xl\"") && track.contains("hero live vt-hero")
         assert entry_ids(track).len() == 2
 
@@ -100,12 +100,12 @@ test "track a day: start, switch, stop, manual entry, totals" {
         let m = post_as("/entries/new", s, csrf, "task_id=$design&date=2026-03-29&start=14:00&end=15:30&duration=&note=call")
         assert m.status == 303
         assert location(m) == "/projects/$p/entries?from=2026-03-29&to=2026-03-29"
-        // A manual one today goes back to /track; overlapping is allowed and marked.
+        // A manual one today goes back to /today; overlapping is allowed and marked.
         let m2 = post_as("/entries/new", s, csrf, "task_id=$build&date=2026-03-30&start=09:30&end=09:45&duration=&note=")
-        assert m2.status == 303 && location(m2) == "/track"
+        assert m2.status == 303 && location(m2) == "/today"
 
-        let today = body_text(get_as("/track", s))
-        assert today.contains("Today <strong>1h 45m</strong>")
+        let today = body_text(get_as("/today", s))
+        assert today.contains("entries · <span class=\"tnum\">1h 45m</span>")
         assert today.contains("overlaps")
         // Project totals: 60 + 30 + 90 + 15 raw = 3h 15m; billable rounds each entry up to 15 min.
         let pp = body_text(get_as("/projects/$p", s))
@@ -131,7 +131,7 @@ test "starting a task while another runs leaves exactly one running" {
             assert htmx_post("/timer/start", s, csrf, body).status == 200
             advance_min(5)
         }
-        let track = body_text(get_as("/track", s))
+        let track = body_text(get_as("/today", s))
         assert entry_ids(track).len() == 4
         assert track.split("chip on\">running").len() == 2
         // Unknown and malformed task ids.
@@ -158,13 +158,13 @@ test "a forgotten timer warns, is flagged on stop, and can be trimmed or kept" {
         assert body_text(get_as("/timer/bar", s)).contains("forgot to stop")
 
         let st = htmx_post("/timer/stop", s, csrf, "")
-        assert st.status == 200 && st.header("HX-Redirect") == .Some("/track#review")
-        let track = body_text(get_as("/track", s))
+        assert st.status == 200 && st.header("HX-Redirect") == .Some("/today#review")
+        let track = body_text(get_as("/today", s))
         assert track.contains("Forgot to stop?") && track.contains("Trim to 30m")
         // The review form's entry.
         let review_id = id_after(track, "action=\"/entries/")?
         assert post_as("/entries/$review_id/review", s, csrf, "action=trim").status == 303
-        let after = body_text(get_as("/track", s))
+        let after = body_text(get_as("/today", s))
         assert !after.contains("Forgot to stop?")
         assert body_text(get_as("/projects/$p", s)).contains("Tracked <strong>30m</strong>")
         // Reviewed entries can't be reviewed again; unknown actions are refused.
@@ -175,10 +175,10 @@ test "a forgotten timer warns, is flagged on stop, and can be trimmed or kept" {
         assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
         advance_min(45)
         assert post_as("/timer/stop", s, csrf, "").status == 303
-        let t2 = body_text(get_as("/track", s))
+        let t2 = body_text(get_as("/today", s))
         let id2 = id_after(t2, "action=\"/entries/")?
         assert post_as("/entries/$id2/review", s, csrf, "action=keep").status == 303
-        assert !body_text(get_as("/track", s)).contains("Forgot to stop?")
+        assert !body_text(get_as("/today", s)).contains("Forgot to stop?")
         assert body_text(get_as("/projects/$p", s)).contains("Tracked <strong>1h 15m</strong>")
     }
 }
@@ -191,7 +191,7 @@ test "edit an entry, delete it with undo" {
         let csrf = csrf_of(s)?
         let (p, design, build) = website(s, csrf)?
         assert post_as("/entries/new", s, csrf, "task_id=$design&date=2026-03-30&start=08:00&end=09:00&duration=&note=").status == 303
-        let id = (entry_ids(body_text(get_as("/track", s))).get_cloned(0)) ?? fail std.NotFound {}
+        let id = (entry_ids(body_text(get_as("/today", s))).get_cloned(0)) ?? fail std.NotFound {}
 
         let form = body_text(get_as("/entries/$id/edit", s))
         assert form.contains("value=\"08:00\"") && form.contains("value=\"09:00\"") && form.contains("value=\"25.00\"")
@@ -210,15 +210,15 @@ test "edit an entry, delete it with undo" {
         let d = delete_as("/entries/$id", s, csrf)
         assert d.status == 200 && d.header("HX-Trigger") == .Some("timer-changed")
         assert body_text(d).contains("/entries/$id/restore")
-        assert entry_ids(body_text(get_as("/track", s))).is_empty()
+        assert entry_ids(body_text(get_as("/today", s))).is_empty()
         assert get_as("/entries/$id/edit", s).status == 404
         assert delete_as("/entries/$id", s, csrf).status == 404
         assert htmx_post("/entries/$id/restore", s, csrf, "").status == 200
-        assert entry_ids(body_text(get_as("/track", s))).len() == 1
+        assert entry_ids(body_text(get_as("/today", s))).len() == 1
         assert htmx_post("/entries/$id/restore", s, csrf, "").status == 404
         // No-JS delete.
         assert post_as("/entries/$id/delete", s, csrf, "").status == 303
-        assert entry_ids(body_text(get_as("/track", s))).is_empty()
+        assert entry_ids(body_text(get_as("/today", s))).is_empty()
     }
 }
 
@@ -309,13 +309,13 @@ test "user B can't start, stop, edit, delete or move entries onto user A's tasks
         let ca = csrf_of(a)?
         let (pa, design_a, _) = website(a, ca)?
         assert htmx_post("/tasks/$design_a/start", a, ca, "").status == 200
-        let ea = (entry_ids(body_text(get_as("/track", a))).get_cloned(0)) ?? fail std.NotFound {}
+        let ea = (entry_ids(body_text(get_as("/today", a))).get_cloned(0)) ?? fail std.NotFound {}
 
         let b = sign_in("sub-b", "b@x.com")?
         let cb = csrf_of(b)?
         let (_, design_b, _) = website(b, cb)?
         assert post_as("/entries/new", b, cb, "task_id=$design_b&date=2026-03-30&start=07:00&end=08:00&duration=&note=").status == 303
-        let eb = (entry_ids(body_text(get_as("/track", b))).get_cloned(0)) ?? fail std.NotFound {}
+        let eb = (entry_ids(body_text(get_as("/today", b))).get_cloned(0)) ?? fail std.NotFound {}
 
         assert htmx_post("/tasks/$design_a/start", b, cb, "").status == 404
         assert htmx_post("/timer/start", b, cb, "task_id=$design_a").status == 404
@@ -332,7 +332,7 @@ test "user B can't start, stop, edit, delete or move entries onto user A's tasks
         // B stopping their (nonexistent) timer leaves A's running.
         assert htmx_post("/timer/stop", b, cb, "").status == 200
         assert body_text(get_as("/timer/bar", a)).contains("x-data=\"timer\"")
-        assert !body_text(get_as("/track", b)).contains("big-clock")
+        assert !body_text(get_as("/today", b)).contains("big-clock")
     }
 }
 
@@ -340,7 +340,7 @@ test "tracking routes need a session and CSRF" {
     provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
         let _ = ergane.store.migrate_shared()?
         to_day0()
-        assert http.call(.Get, "/track").status == 302
+        assert http.call(.Get, "/today").status == 302
         assert http.call(.Get, "/timer/bar", "HX-Request: true").status == 401
         let s = sign_in("sub-a", "a@x.com")?
         let _ = csrf_of(s)?
@@ -390,7 +390,7 @@ test "dock: pause stops, resume row, resume starts a new entry, pause rules" {
         advance_min(5)
         assert htmx_post("/tasks/$design/start", s, csrf, "").status == 200
         advance_min(5)
-        assert entry_ids(body_text(get_as("/track", s))).len() == 2
+        assert entry_ids(body_text(get_as("/today", s))).len() == 2
         assert htmx_post("/timer/pause", s, csrf, "").status == 200
         assert body_text(get_as("/timer/bar", s)).contains("today <span class=\"tnum\">15m</span>")
 
@@ -410,8 +410,8 @@ test "dock: pause stops, resume row, resume starts a new entry, pause rules" {
         assert tenant_running_of(s)? == 1
         assert htmx_post("/sessions/stop", s, csrf, "").status == 200
 
-        // Every page carries the dock, /track included.
-        assert body_text(get_as("/track", s)).contains("class=\"dock vt-dock\"")
+        // Every page carries the dock, /today included.
+        assert body_text(get_as("/today", s)).contains("class=\"dock vt-dock\"")
         assert body_text(get_as("/settings", s)).contains("class=\"dock vt-dock\"")
     }
 }

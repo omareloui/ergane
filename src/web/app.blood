@@ -9,6 +9,7 @@ const ROUTE_OAUTH_REDIRECT: u32 = 4
 const ROUTE_PRIVACY: u32 = 5
 const ROUTE_TERMS: u32 = 6
 const ROUTE_LOGOUT: u32 = 7
+/// The old home (before Phase 13): 301 to `/today`.
 const ROUTE_TRACK: u32 = 8
 const ROUTE_ACCOUNT: u32 = 9
 const ROUTE_ACCOUNT_DELETE: u32 = 10
@@ -81,6 +82,7 @@ pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, http.Client
         report_routes(mut b)?
         offline_routes(mut b)?
         plan_routes(mut b)?
+        today_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -96,6 +98,7 @@ pub layer App.Ergane(move state: AppState): http.App needs { sql.Db, http.Client
             ROUTE_PRIVACY => http.Response.html(200, ergane.views.privacy(state.contact_email))
             ROUTE_TERMS => http.Response.html(200, ergane.views.terms(state.contact_email))
             ROUTE_HOME => home(state, req, now)
+            ROUTE_TRACK => redirect(301, "/today")
             ROUTE_AUTH_GOOGLE => {
                 if !rate_ok(limiter, req, now) { too_many() } else { start_login(state, req, now) }
             }
@@ -224,7 +227,7 @@ pub fn csrf_ok(req: http.Request, expected: str) -> bool {
 // --- Public pages -----------------------------------------------------------------------------
 
 priv fn home(state: AppState, req: http.Request, now: i64) -> http.Response needs { sql.Db, std.Log } {
-    if current_session(req, now).is_some() { return redirect(302, "/track") }
+    if current_session(req, now).is_some() { return redirect(302, "/today") }
     let enabled = state.google.is_some() && state.session_secret.is_some()
     http.Response.html(200, ergane.views.landing(enabled))
 }
@@ -351,7 +354,7 @@ priv fn finish_login(
         return server_error().with_added_header("Set-Cookie", clear)
     }
     std.Log.info("login user=${login.id} new=${login.created}")
-    redirect(302, "/track").with_added_header("Set-Cookie", cookie).with_added_header("Set-Cookie", clear)
+    redirect(302, "/today").with_added_header("Set-Cookie", cookie).with_added_header("Set-Cookie", clear)
 }
 
 priv fn bad_login(clear: str) -> http.Response {
@@ -471,13 +474,14 @@ priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>, push: 
     let dock: Option<ergane.views.DockView> = if page_read { .Some(dock_view(now)?) } else { .None }
     let nav = ergane.views.NavUser {
         name: name.clone(), avatar_url: avatar, csrf: user.csrf.clone(), dock, push, theme,
-        section: nav_section(req.route_id),
+        section: nav_section(req.route_id), wide: is_today_route(req.route_id),
     }
     if is_domain_route(req.route_id) { return domain_page(req, nav, now)? }
     if is_tracking_route(req.route_id) { return tracking_page(req, nav, now)? }
     if is_session_route(req.route_id) { return session_page(req, nav, now)? }
     if is_report_route(req.route_id) { return report_page(req, nav, now)? }
     if is_plan_route(req.route_id) { return plan_page(req, nav, now)? }
+    if is_today_route(req.route_id) { return today_route(req, nav, now)? }
     match req.route_id {
         ROUTE_ACCOUNT | ROUTE_ACCOUNT_DELETE => {
             let status: u16 = if error.is_some() { 400 } else { 200 }
@@ -490,7 +494,7 @@ priv fn tenant_page(req: http.Request, user: UserCtx, error: Option<str>, push: 
 
 /// Which shell item a page belongs to (`aria-current` in the tab bar and rail).
 priv fn nav_section(id: u32) -> str {
-    if id == ROUTE_TRACK || (id >= ROUTE_ENTRY_NEW && id <= ROUTE_ENTRY_UPDATE) || is_plan_route(id) { return "today" }
+    if is_today_route(id) || (id >= ROUTE_ENTRY_NEW && id <= ROUTE_ENTRY_UPDATE) || is_plan_route(id) { return "today" }
     if is_report_route(id) { return "dashboard" }
     if id >= ROUTE_CLIENTS && id <= ROUTE_CLIENT_UNARCHIVE { return "clients" }
     if id >= ROUTE_CATEGORIES && id <= ROUTE_CATEGORY_UNARCHIVE { return "categories" }

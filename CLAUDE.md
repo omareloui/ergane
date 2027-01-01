@@ -163,7 +163,8 @@ Tests are `*_tests.blood` beside the code.
   htmx (`static/app.js` shows it), a message page otherwise. Keep that header text ASCII.
 - Logs carry user ids only: no emails, tokens, codes, endpoints or Google replies.
 - Measured locally (release, 50 tenants, 50 concurrent): RSS 10.5 → 12 MB, fds 16 → 71 → 16
-  when idle; `/track` ≈ 6.5 ms serial (tenant open + render), so ~150 req/s on the one reactor.
+  when idle; `/track` (now `/today`) ≈ 6.5 ms serial (tenant open + render), so ~150 req/s on
+  the one reactor.
 
 ## Design system (Phase 9)
 
@@ -201,7 +202,7 @@ Tests are `*_tests.blood` beside the code.
 
 ## Timer dock (Phase 11)
 
-- `ergane.views.dock(DockView)` = `#dock` on every signed-in page (after the footer, `/track`
+- `ergane.views.dock(DockView)` = `#dock` on every signed-in page (after the footer, `/today`
   too), re-fetched from `/timer/bar` (and `/sessions/current`) on `timer-changed`. Built by
   `dock_view(now)` in `src/web/tracking.blood` for GETs and plain-form writes (htmx writes skip it).
   States: running timer (money for hourly, Pause/Stop), session (tick ring around Stop, Skip on
@@ -215,8 +216,8 @@ Tests are `*_tests.blood` beside the code.
 - Alpine `dock`: expand (localStorage `ergane.dock.open`), Escape/outside tap/swipe, estimate bar
   `--p`, ring ticks. Content padding is CSS (`body:has(.dock)` sets `--dock-h`), not a class.
 - The dock is dark in both themes because `.dock` shares the `:root` dark token block.
-- `led_hero(HeroView)` (`.card.glow.hero`, LED elapsed or today's total) renders the plain timer on
-  `/track`; `/today` (Phase 13) reuses it. `ring(on, total)` is in `src/views/charts.blood`.
+- `led_hero(HeroView)` (`.card.glow.hero`, LED elapsed or today's total) renders the plain timer or
+  the idle total on `/today`. `ring(on, total)` is in `src/views/charts.blood`.
 
 ## Estimates and day plan (Phase 12)
 
@@ -225,20 +226,40 @@ Tests are `*_tests.blood` beside the code.
   tenant `plan_items` (per local day `YYYY-MM-DD`, sparse `position` steps of 1024, per-day
   `estimate_min` override, `done_at`, tombstone `deleted_at`). A task is planned once per day:
   enforced in the write tx (`src/store/tenant/plan.blood`), re-adding moves it to the end.
-- Days in URLs go through `ergane.domain.parse_plan_day` (±400 days of today, else 404).
+- Days in URLs go through `ergane.domain.parse_plan_day` (±400 days of today, else 404;
+  `/today?day=` falls back to today instead).
 - Layout is pure (`ergane.domain.layout` in `src/domain/plan.blood`): done at its tracked time,
   running = active/overrun from its first start, the rest packed from `max(cursor, now)`, missed
   on past days, no estimate = 30 min dashed. `tests/fixtures/plan_vectors.json` is the shared
   fixture (Phase 14 runs it in `offline-core.js` too): change both sides together.
-- Routes in `src/web/plan.blood` (`/plan/{day}` is the plain page; Phase 13 folds it into
-  `/today`). Writes answer `HX-Trigger: plan-changed`; checking the running task keeps it running
-  and answers a Stop toast. Cap: 100 live items/day (`plan_quota` in `quota_refusal`).
+- Write routes in `src/web/plan.blood` (`GET /plan`, `/plan/{day}` = 301 to `/today?day=`).
+  Writes answer `HX-Trigger: plan-changed`; checking the running task keeps it running and
+  answers a Stop toast. Cap: 100 live items/day (`plan_quota` in `quota_refusal`).
 - Check sets the task `done`; uncheck reopens only a `done` task. Carry adds the day before's
   undone open items (ids derived from item + day, so it never repeats).
 - The dock's estimate bar: today's plan override, else the task's estimate; `spent_ms` = the
   task's finished time today before the running entry (`dock_estimate` in `src/web/tracking.blood`).
 - Estimate accuracy (`ergane.domain.range_accuracy`): Σ time in the range / Σ estimates over done
   tasks with an estimate and time in the range; a dashboard chip for now (Phase 15 restyles).
+
+## Today (Phase 13)
+
+- `/today?day=` (`src/web/today.blood`, `src/views/today.blood`) is the home: `/track` = 301,
+  sign-in and `/` land here, manifest `start_url` = `/today` (its `id` stays `/track` so
+  installed apps keep their identity). Top bar day switcher; hero, quick start and now-line on
+  today only.
+- Regions: `#timeline` (`GET /today/timeline?day=`, on `plan-changed` + `timer-changed`),
+  `#hero` (page `hx-select`, `hx-select-oob="#side"`, on `timer-changed`), `#side` (unplanned +
+  entries, on `plan-changed`). Sheets (`<dialog class="sheet">`, quick start + add-to-plan) sit
+  outside them; `[data-sheet=id]` opens one (app.js), `data-autoclose` closes on htmx success.
+  The picker loads from `GET /today/pick?day=` on open (a page without JS).
+- Blocks: `block <state> [active] [dashed] [o-50] t-<color>` (`t-none` sets `--cat` only);
+  `data-dur` → `--dur` (height), `data-vt`, `data-i`. Expanded actions are htmx buttons with no
+  forms (only the check is a form). Alpine `nowLine` on `#timeline`: minute tick for the
+  now-line (`--now`), the running sliver (`--p`) and the end-of-day `.flow`; refreshes once when
+  now passes the block it sits on. Drag-reorder = long-press the pill (pointer events) → `move`
+  with `after=`/`to=top`.
+- `POST /plan/{day}/items` takes the first non-blank `estimate_min` (picker custom field first).
 
 ## Upgrading Blood
 

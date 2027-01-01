@@ -1,11 +1,11 @@
 namespace ergane.web
 
-// Time tracking routes: /track, the timer (start/stop/bar), manual entries (add, edit, delete
+// Time tracking routes: the timer (start/stop/bar), manual entries (add, edit, delete
 // with undo, review of forgotten timers) and a project's entries. Everything runs inside the
 // user's tenant scope, so another user's task or entry id is simply unknown (404).
 //
-// htmx actions answer `HX-Trigger: timer-changed`; the timer bar, /track and the entries list
-// re-fetch themselves on it. Plain forms get a 303.
+// htmx actions answer `HX-Trigger: timer-changed`; the dock, /today's regions and the entries
+// list re-fetch themselves on it. Plain forms get a 303.
 
 const ROUTE_TIMER_BAR: u32 = 40
 const ROUTE_TIMER_STOP: u32 = 41
@@ -25,8 +25,6 @@ const ROUTE_TIMER_PAUSE: u32 = 53
 
 /// Entries per page on a project's entries list.
 const ENTRIES_PAGE: i64 = 50
-/// Quick-start list length on /track.
-const RECENT_TASKS: i64 = 5
 /// Recent tasks in the expanded dock.
 const DOCK_RECENT: u64 = 3
 /// Far enough in the future for "no upper bound" ranges (year ~2286).
@@ -55,13 +53,12 @@ pub fn is_timer_route(id: u32) -> bool {
 }
 
 pub fn is_tracking_route(id: u32) -> bool {
-    id == ROUTE_TRACK || (id >= ROUTE_TIMER_BAR && id <= ROUTE_TIMER_PAUSE)
+    id >= ROUTE_TIMER_BAR && id <= ROUTE_TIMER_PAUSE
 }
 
 /// Answers a tracking route inside the tenant scope.
 pub fn tracking_page(req: http.Request, nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error } {
     match req.route_id {
-        ROUTE_TRACK => track(nav, now)?
         ROUTE_TIMER_BAR => page_response(200, dock_fragment(nav))
         ROUTE_TIMER_STOP => timer_stop(req, now)?
         ROUTE_TIMER_PAUSE => timer_pause(req, now)?
@@ -290,15 +287,15 @@ priv fn changed(req: http.Request, location: str) -> http.Response {
     }
 }
 
-/// A same-site path to return to after a plain form, else `/track`.
+/// A same-site path to return to after a plain form, else `/today`.
 priv fn safe_back(raw: str) -> str {
     let s = raw.trim()
     if s.len() == 0 || s.len() > 200 || !s.starts_with("/") || s.starts_with("//") || s.contains("\\") {
-        return "/track"
+        return "/today"
     }
     for i in 0..s.len() {
         let c = s.byte(i)
-        if c < 0x21 || c > 0x7e { return "/track" }
+        if c < 0x21 || c > 0x7e { return "/today" }
     }
     s
 }
@@ -333,12 +330,12 @@ priv fn timer_stop(req: http.Request, now: i64) -> http.Response needs { sql.Db 
     }
     if review {
         if is_htmx(req) {
-            return http.Response.empty(200).with_header("HX-Redirect", "/track#review").with_header("Cache-Control", "no-store")
+            return http.Response.empty(200).with_header("HX-Redirect", "/today#review").with_header("Cache-Control", "no-store")
         }
-        return see_other("/track#review")
+        return see_other("/today#review")
     }
-    if stopped.is_none() && !is_htmx(req) { return see_other("/track") }
-    changed(req, "/track")
+    if stopped.is_none() && !is_htmx(req) { return see_other("/today") }
+    changed(req, "/today")
 }
 
 /// `POST /timer/pause`: stops the running plain-timer entry (a normal stop; Resume starts a new
@@ -348,13 +345,13 @@ priv fn timer_pause(req: http.Request, now: i64) -> http.Response needs { sql.Db
         return refused(req, 409, "Can't pause", "A pomodoro or countdown can't pause. Stop it instead.")
     }
     if ergane.store.tenant.running_entry()?.is_none() {
-        if !is_htmx(req) { return see_other("/track") }
+        if !is_htmx(req) { return see_other("/today") }
         return http.Response.status(204).with_header("Cache-Control", "no-store")
     }
     timer_stop(req, now)?
 }
 
-// --- /track -----------------------------------------------------------------------------------
+// --- Shared with /today -------------------------------------------------------------------------
 
 priv fn picks(list: Vec<ergane.store.tenant.TaskChoice>) -> Vec<ergane.views.TaskPick> {
     let out: Vec<ergane.views.TaskPick> = []
@@ -368,42 +365,6 @@ priv fn spans_of(rows: Vec<ergane.store.tenant.EntryRow>) -> Vec<ergane.domain.S
     let out: Vec<ergane.domain.Span> = []
     for r in rows { out.push(span_of(r)) }
     out
-}
-
-priv fn track(nav: ergane.views.NavUser, now: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    let ut = user_time()?
-    let today = ergane.domain.local_date(ut.tz, now)
-    let (from, to) = ergane.domain.day_range(ut.tz, today)
-    let rows = ergane.store.tenant.entries_between(from, to)?
-    let week_first = ergane.domain.week_start_date(today, ut.week_start)
-    let week_from = ergane.domain.day_start_ms(ut.tz, week_first)
-    let week_to = ergane.domain.day_start_ms(ut.tz, ergane.domain.add_days(week_first, 7))
-    let week = ergane.store.tenant.entries_between(week_from, week_to)?
-    let running = ergane.store.tenant.running_entry()?
-    let running_task_id: Option<str> = match running {
-        .Some(r) => .Some(r.task_id.clone())
-        .None => .None
-    }
-    let running_view: Option<ergane.views.TimerBarView> = match ergane.store.tenant.active_session()? {
-        .Some(s) => .Some(session_bar_view(s, now, ut.cap_ms))
-        .None => match running {
-            .Some(r) => .Some(bar_view(r, now, ut.cap_ms))
-            .None => .None
-        }
-    }
-    let view = ergane.views.TrackView {
-        running: running_view,
-        running_task_id,
-        flagged: entry_items(ergane.store.tenant.flagged_entries()?, ut.tz, now),
-        recent: picks(ergane.store.tenant.recent_tasks(RECENT_TASKS)?),
-        tasks: picks(ergane.store.tenant.startable_tasks()?),
-        today_total: ergane.domain.format_duration(ergane.domain.raw_total(spans_of(rows), now)),
-        week_total: ergane.domain.format_duration(ergane.domain.raw_total(spans_of(week), now)),
-        today: entry_items(rows, ut.tz, now),
-        today_date: ergane.domain.format_date(today),
-        cap_label: cap_label(ut.cap_ms),
-    }
-    page_response(200, ergane.views.track_page(view, nav))
 }
 
 // --- Entry form -------------------------------------------------------------------------------
@@ -474,10 +435,10 @@ priv fn entry_input(f: Vec<(str, str)>) -> ergane.domain.EntryInput {
     ergane.domain.EntryInput { date: field(f, "date"), start: field(f, "start"), end: field(f, "end"), duration: field(f, "duration") }
 }
 
-/// Where to go after saving an entry: /track for today's, else the project's entries that day.
+/// Where to go after saving an entry: /today for today's, else the project's entries that day.
 priv fn after_save(ut: UserTime, project_id: str, started_at: i64, now: i64) -> str {
     let day = ergane.domain.local_date(ut.tz, started_at)
-    if day == ergane.domain.local_date(ut.tz, now) { return "/track" }
+    if day == ergane.domain.local_date(ut.tz, now) { return "/today" }
     let d = ergane.domain.format_date(day)
     "/projects/$project_id/entries?from=$d&to=$d"
 }
@@ -606,13 +567,13 @@ priv fn entry_delete(req: http.Request, nav: ergane.views.NavUser, now: i64) -> 
     if is_htmx(req) {
         return page_response(200, ergane.views.deleted_toast(e.id, nav.csrf)).with_header("HX-Trigger", "timer-changed")
     }
-    see_other("/track")
+    see_other("/today")
 }
 
 priv fn entry_restore(req: http.Request, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
     let .Some(id) = path_id(req) else { return not_found() }
     if !ergane.store.tenant.restore_entry(id, now)? { return not_found() }
-    changed(req, "/track")
+    changed(req, "/today")
 }
 
 /// `POST /entries/{id}/review`: `action=keep` clears the flag, `action=trim` also ends the
@@ -628,7 +589,7 @@ priv fn entry_review(req: http.Request, now: i64) -> http.Response needs { sql.D
         return message(400, "Unknown action", "Keep the time or trim it.")
     }
     if !ergane.store.tenant.review_entry(e.id, trim, now)? { return not_found() }
-    see_other("/track")
+    see_other("/today")
 }
 
 // --- Project entries --------------------------------------------------------------------------

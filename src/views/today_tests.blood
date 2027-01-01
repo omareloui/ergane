@@ -1,0 +1,35 @@
+namespace ergane.views
+
+// View tests for the /today timeline (Phase 13): block classes, labels, now-line, no inline styles.
+
+priv fn tv_block(state: str, estimated: bool, done: bool, color: Option<str>) -> PlanBlockView {
+    PlanBlockView {
+        item_id: "0123456789abcdef0123456789abcdef", task_id: "fedcba9876543210fedcba9876543210",
+        task_title: "Design", project_name: "Ümlaut", color: color.clone(), start: "08:15", end: "08:30",
+        start_ms: 1_000, end_ms: 901_000, state: state.clone(), length: "15m", length_min: 15, estimate_ms: 900_000,
+        estimated, override_min: "", actual_ms: 0, done, muted: false, running: false, first: true,
+        last: true, hour: "08", now_line: false,
+    }
+}
+
+test "block states map to classes" {
+    assert block_class(tv_block("upcoming", true, false, .Some("violet"))) == "block upcoming t-violet"
+    assert block_class(tv_block("upcoming", false, false, .None)) == "block upcoming dashed t-none"
+    assert block_class(tv_block("active", true, false, .Some("red"))) == "block active t-red"
+    assert block_class(tv_block("overrun", true, false, .Some("red"))) == "block overrun active t-red"
+    assert block_class(tv_block("done", true, true, .Some("red"))) == "block done o-50 t-red"
+    assert block_class(tv_block("missed", true, false, .Some("red"))) == "block missed o-50 t-red"
+}
+
+test "a block: hour label, initial, time, dur; the now-line only where asked" {
+    let b = tv_block("upcoming", true, false, .Some("blue"))
+    let out = block(b, 3, "08:20", "tok").into_str()
+    assert out.contains("<span class=\"led dim t-2xl tr\">08</span>")
+    assert out.contains("data-dur=\"15\"") && out.contains("data-i=\"3\"") && out.contains("data-vt=\"0123456789abcdef0123456789abcdef\"")
+    assert out.contains("08:15–08:30 (15m)") && out.contains("data-grip aria-hidden=\"true\">Ü</span>")
+    assert !out.contains("class=\"now\"") && !out.contains("style=")
+    let line = block(PlanBlockView { now_line: true, ..tv_block("active", true, false, .None) }, 0, "08:20", "tok").into_str()
+    assert line.contains("class=\"now\" data-from=\"1000\" data-to=\"901000\"") && line.contains(">08:20</b>")
+    assert line.contains("data-est=\"900000\"")
+    assert first_char("") == "" && first_char("Ümlaut") == "Ü" && first_char("a") == "a"
+}

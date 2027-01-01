@@ -134,7 +134,7 @@ test "the offline page is public, cacheable and holds no user data" {
         let s = sign_in("sub-a", "a@x.com")?
         assert body_text(get_as("/offline", s)) == page
         // Every signed-in page carries the sync status and the offline scripts.
-        let track = body_text(get_as("/track", s))
+        let track = body_text(get_as("/today", s))
         assert track.contains("x-data=\"syncStatus\"") && track.contains("/static/offline.js")
     }
 }
@@ -158,8 +158,8 @@ test "offline start and stop reach the server; replaying the batch changes nothi
         assert statuses(r) == ["applied", "applied"]
         let e = entry_in(r.data, E1) ?? fail std.NotFound {}
         assert e.started_at == t0 && e.ended_at == .Some(t0 + 60 * MIN_MS) && e.source == "timer"
-        // The laptop sees it on /track.
-        assert body_text(get_as("/track", s)).contains("entry-$E1")
+        // The laptop sees it on /today.
+        assert body_text(get_as("/today", s)).contains("entry-$E1")
         // The device retries (the answer got lost): duplicates, nothing new.
         let again = sync_ok(s, csrf, acct, [
             J { op: OP1, kind: "start", ts: t0, entry: .Some(E1), task: .Some(design.clone()), start: .Some(t0) },
@@ -195,7 +195,7 @@ test "a phone that started offline stops the laptop's timer at the phone's start
         assert running == [E2]
         let e1 = entry_in(r.data, E1) ?? fail std.NotFound {}
         assert e1.ended_at == .Some(nine + 20 * MIN_MS)
-        let laptop_rows = body_text(get_as("/track", laptop))
+        let laptop_rows = body_text(get_as("/today", laptop))
         assert laptop_rows.contains("09:00–09:10")
         // An offline start older than a timer begun online later ends where that one began, and
         // the newer one keeps running.
@@ -365,7 +365,7 @@ test "the service worker is stamped with the commit; the manifest is installable
         assert sw.content_type.starts_with("text/javascript")
         assert sw.header("Service-Worker-Allowed") == .Some("/")
         let m = body_text(http.call(.Get, "/manifest.webmanifest"))
-        for needle in ["\"start_url\":\"/track\"", "icon-192.png", "icon-512.png", "\"purpose\":\"maskable\"", "\"display\":\"standalone\""] {
+        for needle in ["\"start_url\":\"/today\"", "\"id\":\"/track\"", "icon-192.png", "icon-512.png", "\"purpose\":\"maskable\"", "\"display\":\"standalone\""] {
             assert m.contains(needle)
         }
     }

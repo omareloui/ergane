@@ -1,0 +1,222 @@
+namespace ergane.web
+
+// Route-level tests for `/today` (Phase 13). Helpers live in app_tests, domain_tests,
+// tracking_tests and plan_tests (`plan_ids`, `PLAN_DAY0` = day0 = 2026-03-30, 09:00 UTC).
+
+/// Where `needle` first appears in `page` (past the end when missing).
+priv fn pos_of(page: str, needle: str) -> u64 {
+    (try page.find(needle)).ok() ?? page.len()
+}
+
+priv fn htmx_get(path: str, s: str) -> http.Response needs { http.App } {
+    http.call(.Get, path, "Cookie: $SESSION_COOKIE=$s\r\nHX-Request: true")
+}
+
+test "today: empty, planned, running, overrun and done blocks; hero and now-line" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        // No tasks at all: point to Projects, no add button.
+        let bare = body_text(get_as("/today", s))
+        assert bare.contains("<h1 class=\"vt-title\">Today</h1>") && bare.contains("Mon 30 Mar")
+        assert bare.contains("No open tasks yet") && !bare.contains("data-sheet=\"add-sheet\"")
+        let (_, design, build) = website(s, csrf)?
+
+        // Nothing planned: the plan prompt, the idle hero (today's total) and quick start.
+        let empty = body_text(get_as("/today", s))
+        assert empty.contains("Plan your day") && empty.contains("data-sheet=\"add-sheet\"")
+        assert empty.contains("card glow hero vt-hero") && !empty.contains("hero live")
+        assert empty.contains("id=\"start-sheet\"") && empty.contains("Website · Design")
+        assert !empty.contains("class=\"now\"") && !empty.contains("style=")
+
+        // Design (60 min) and Build (no estimate): packed from now, hour labels 09 and 10.
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$design&estimate_min=60").status == 200
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$build").status == 200
+        let page = body_text(get_as("/today", s))
+        let ids = plan_ids(page)
+        assert ids.len() == 2
+        let d_item = ids.get_cloned(0) ?? fail std.NotFound {}
+        let b_item = ids.get_cloned(1) ?? fail std.NotFound {}
+        assert page.contains("class=\"block upcoming t-none\" id=\"plan-$d_item\"")
+        assert page.contains("class=\"block upcoming dashed t-none\" id=\"plan-$b_item\"")
+        assert page.contains("data-dur=\"60\"") && page.contains("data-dur=\"30\"")
+        assert page.contains("<span class=\"led dim t-2xl tr\">09</span>") && page.contains("<span class=\"led dim t-2xl tr\">10</span>")
+        assert page.contains("09:00–10:00 (1h 00m)") && page.contains("10:00–10:30 (30m)")
+        assert page.contains("0 of 2 planned done") && page.contains("08:00") && page.contains("22:00")
+        // The now-line crosses the next block (Design), once.
+        assert page.split("class=\"now\"").len() == 2
+        let now_at = pos_of(page, "class=\"now\"")
+        assert pos_of(page, "id=\"plan-$d_item\"") < now_at && now_at < pos_of(page, "id=\"plan-$b_item\"")
+        assert !page.contains("style=")
+
+        // Start Build: it's active (from its start), with the live sliver and a Stop; the hero runs.
+        assert htmx_post("/tasks/$build/start", s, csrf, "").status == 200
+        advance_min(10)
+        let run = body_text(get_as("/today", s))
+        assert run.contains("class=\"block active dashed t-none\" id=\"plan-$b_item\"")
+        assert run.contains("data-run=\"1\"") && run.contains("hero live vt-hero") && run.contains("chip on\">now")
+        assert pos_of(run, "id=\"plan-$b_item\"") < pos_of(run, "class=\"now\"")
+        assert pos_of(run, "id=\"plan-$b_item\"") < pos_of(run, "action=\"/timer/stop\"")
+
+        // Past its (assumed) 30 min: overrun.
+        advance_min(30)
+        let over = body_text(get_as("/today", s))
+        assert over.contains("class=\"block overrun active dashed t-none\" id=\"plan-$b_item\"") && over.contains("over estimate")
+
+        // Stop and check it off: done (struck, dimmed), counted in the hero chip.
+        assert htmx_post("/timer/stop", s, csrf, "").status == 200
+        assert htmx_post("/plan/items/$b_item/check", s, csrf, "done=1").status == 200
+        let done = body_text(get_as("/today", s))
+        assert done.contains("class=\"block done dashed o-50 t-none\" id=\"plan-$b_item\"")
+        assert done.contains("class=\"strike\"") && done.contains("aria-pressed=\"true\"") && done.contains("1 of 2 planned done")
+        assert done.contains("Today's entries") || done.contains("Today&#39;s entries") || done.contains("Today&#x27;s entries")
+    }
+}
+
+test "today: other days have no hero or now-line; a bad day is today" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        let (_, design, _) = website(s, csrf)?
+        assert htmx_post("/plan/2026-03-31/items", s, csrf, "task_id=$design&estimate_min=30").status == 200
+        let tomorrow = body_text(get_as("/today?day=2026-03-31", s))
+        assert tomorrow.contains("<h1 class=\"vt-title\">Tue 31 Mar</h1>") && tomorrow.contains("href=\"/today\"")
+        assert plan_ids(tomorrow).len() == 1 && tomorrow.contains("08:00–08:30")
+        assert !tomorrow.contains("vt-hero") && !tomorrow.contains("class=\"now\"") && !tomorrow.contains("data-eod")
+        assert !tomorrow.contains("id=\"start-sheet\"") && tomorrow.contains("id=\"add-sheet\"")
+        assert tomorrow.contains("href=\"/today?day=2026-03-30\"") && tomorrow.contains("href=\"/today?day=2026-04-01\"")
+        let yesterday = body_text(get_as("/today?day=2026-03-29", s))
+        assert yesterday.contains("Sun 29 Mar") && plan_ids(yesterday).is_empty() && yesterday.contains("Nothing tracked this day")
+        for bad in ["nope", "2026-02-30", "2030-01-01", "%3Cscript%3E"] {
+            let p = body_text(get_as("/today?day=$bad", s))
+            assert p.contains("<h1 class=\"vt-title\">Today</h1>") && p.contains("vt-hero")
+        }
+    }
+}
+
+test "today: fragments return only their section; /track moved here" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        // The old home redirects, signed in or not.
+        let out = http.call(.Get, "/track")
+        assert out.status == 301 && location(out) == "/today"
+        let s = sign_in("sub-a", "a@x.com")?
+        let csrf = csrf_of(s)?
+        assert get_as("/", s).header("Location") == .Some("/today")
+        let moved = get_as("/track", s)
+        assert moved.status == 301 && location(moved) == "/today"
+        let (_, design, build) = website(s, csrf)?
+        assert htmx_post("/plan/$PLAN_DAY0/items", s, csrf, "task_id=$design").status == 200
+
+        let tl = body_text(htmx_get("/today/timeline?day=$PLAN_DAY0", s))
+        assert tl.trim().starts_with("<section id=\"timeline\"") && !tl.contains("<html") && !tl.contains("id=\"hero\"")
+        assert plan_ids(tl).len() == 1 && tl.contains("x-data=\"nowLine\"")
+        assert tl.contains("hx-trigger=\"plan-changed from:body, timer-changed from:body\"")
+
+        // The picker: unplanned open tasks only, recent ones first; the page when opened without JS.
+        assert htmx_post("/tasks/$build/start", s, csrf, "").status == 200
+        assert htmx_post("/timer/stop", s, csrf, "").status == 200
+        let pick = body_text(htmx_get("/today/pick?day=2026-03-31", s))
+        assert !pick.contains("<html") && pick.contains("data-pick") && pick.contains("New task")
+        assert pos_of(pick, "value=\"$build\"") < pos_of(pick, "value=\"$design\"")
+        assert pick.contains("action=\"/plan/2026-03-31/items\"")
+        assert !body_text(htmx_get("/today/pick?day=$PLAN_DAY0", s)).contains("value=\"$design\"")
+        let page = body_text(get_as("/today/pick?day=$PLAN_DAY0", s))
+        assert page.contains("<html") && page.contains("Back to the day") && page.contains("value=\"$build\"")
+        // The picker's custom estimate wins over its chips; blank custom uses the chip.
+        assert htmx_post("/plan/2026-03-31/items", s, csrf, "estimate_min=25&estimate_min=60&task_id=$build").status == 200
+        assert body_text(get_as("/today?day=2026-03-31", s)).contains("08:00–08:25")
+        assert htmx_post("/plan/2026-04-01/items", s, csrf, "estimate_min=&estimate_min=45&task_id=$build").status == 200
+        assert body_text(get_as("/today?day=2026-04-01", s)).contains("08:00–08:45")
+    }
+}
+
+test "cross-tenant: user B's /today and picker never show user A's tasks or plan" {
+    provide { TestHost, http.Client.Stub(http.ClientStubConfig.empty()), App.Ergane(test_state()) } {
+        let _ = ergane.store.migrate_shared()?
+        to_day0()
+        let a = sign_in("sub-a", "a@x.com")?
+        let ca = csrf_of(a)?
+        let (_, design, build) = website(a, ca)?
+        assert htmx_post("/plan/$PLAN_DAY0/items", a, ca, "task_id=$design").status == 200
+        assert htmx_post("/tasks/$build/start", a, ca, "").status == 200
+        let item = plan_ids(body_text(get_as("/today", a))).get_cloned(0) ?? fail std.NotFound {}
+
+        let b = sign_in("sub-b", "b@x.com")?
+        let _ = csrf_of(b)?
+        for path in ["/today", "/today/timeline", "/today/pick?day=$PLAN_DAY0", "/today?day=$PLAN_DAY0"] {
+            let page = body_text(htmx_get(path, b))
+            assert !page.contains(design) && !page.contains(build) && !page.contains(item)
+            assert !page.contains("Website")
+        }
+        assert !body_text(get_as("/today/pick", b)).contains(build)
+    }
+}
+
+// --- Perf -------------------------------------------------------------------------------------
+
+/// 2026-03-30T00:00:00Z
+priv const T_DAY0: i64 = 1_774_828_800_000
+
+priv fn t_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, busy_ms: 2_000) } {
+        let _ = ergane.store.migrate_tenant()?
+        let _ = sql"INSERT INTO profile(id, email, name, tz, created_at, updated_at) VALUES(1, ${"a@x"}, ${"A"}, ${"Africa/Cairo"}, 0, 0)".exec()?
+        let _ = sql"INSERT INTO categories(id, name, color, created_at) VALUES(${"c0"}, ${"Software"}, ${"blue"}, 0)".exec()?
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"INSERT INTO projects(id, category_id, name, billing, currency, hourly_rate, rounding_min, created_at) VALUES(${"p0"}, ${"c0"}, ${"Website"}, ${"hourly"}, ${"USD"}, 5000, 15, 0)")?
+            for t in 0..100i64 {
+                let tid = "t$t"
+                let _ = tx.exec(sql"INSERT INTO tasks(id, project_id, title, estimate_min, created_at, updated_at) VALUES($tid, ${"p0"}, ${"Task $t"}, 20, 0, 0)")?
+                let pid = "i$t"
+                let pos = (t + 1) * 1024
+                let _ = tx.exec(sql"INSERT INTO plan_items(id, day, task_id, position, created_at, updated_at) VALUES($pid, ${"2026-03-30"}, $tid, $pos, 0, 0)")?
+            }
+            // 200 short entries today (06:00 local on), the last one running.
+            for i in 0..200i64 {
+                let id = "e$i"
+                let tid = "t${i % 100}"
+                let start = T_DAY0 + 4 * 3_600_000 + i * 120_000
+                let end: Option<i64> = if i == 199 { .None } else { .Some(start + 60_000) }
+                let _ = tx.exec(sql"INSERT INTO time_entries(id, task_id, started_at, ended_at, source, rate, created_at, updated_at) VALUES($id, $tid, $start, $end, ${"timer"}, 5000, $start, $start)")?
+            }
+        }?
+    }
+}
+
+/// One `/today` render: tenant open (trusted) + queries + layout + HTML; returns its size.
+priv fn t_today(path: str, now: i64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, trusted: true, busy_ms: 2_000) } {
+        let nav = ergane.views.NavUser { name: "A", avatar_url: .None, csrf: "x", dock: .Some(dock_view(now)?) }
+        let r = today_show(ctx_for("", now)?, nav, now)?
+        r.body.as_bytes().len()
+    }
+}
+
+@tag("spike")
+@timeout(ms: 300_000)
+test "today with 100 planned items and 200 entries renders under 20 ms" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ergane-today")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "tenant.db")
+        t_seed(path)?
+        let now = T_DAY0 + 12 * 3_600_000
+        let times: Vec<u64> = []
+        for _ in 0..20 {
+            let a = std.sys.Clock.now()
+            assert t_today(path, now)? > 0
+            times.push(std.sys.Clock.now() - a)
+        }
+        times.sort()
+        let p50 = times.get_cloned(10) ?? 0
+        let max = times.get_cloned(19) ?? 0
+        std.sys.Stdio.eprintln("today 100 items + 200 entries: p50=${p50 / 1_000}us max=${max / 1_000}us size=${t_today(path, now)?} B")
+        assert p50 < 20_000_000
+    }
+}

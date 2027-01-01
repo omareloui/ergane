@@ -511,7 +511,7 @@
     chime();
     if (!("Notification" in window) || Notification.permission !== "granted" || !navigator.serviceWorker) return;
     navigator.serviceWorker.ready
-      .then((reg) => reg.showNotification(title, { body, tag: tag || "ergane", renotify: true, data: { url: "/track" } }))
+      .then((reg) => reg.showNotification(title, { body, tag: tag || "ergane", renotify: true, data: { url: "/today" } }))
       .catch(() => {});
   }
 
