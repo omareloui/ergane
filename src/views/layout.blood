@@ -13,8 +13,8 @@ pub struct NavUser {
     /// `system`, `dark` or `light` (the profile setting, already validated).
     pub theme: str = "system"
     /// Which shell item is current: `today`, `dashboard`, `projects`, `clients`, `categories`,
-    /// `settings`, `entries`, or empty. The tab bar shows projects, clients, categories and
-    /// settings as More.
+    /// `settings`, `account`, `entries`, or empty. The tab bar shows projects, clients, categories,
+    /// settings and account as More.
     pub section: str = ""
     /// The wide content column on md+ (dashboard, projects, `/today`'s two columns).
     pub wide: bool = false
@@ -165,7 +165,7 @@ priv fn rail(u: NavUser) -> html.Html {
         ${rail_link("/categories", "Categories", "tag", s, "categories")}
         <span class="grow"></span>
         ${rail_link("/settings", "Settings", "settings", s, "settings")}
-        <a href="/settings/account" title="${u.name}" aria-label="Account: ${u.name}">$who</a>
+        <a href="/settings/account" title="${u.name}" aria-label="Account: ${u.name}" ${current(s, "account")}>$who</a>
         </nav>
         """
 }
@@ -173,7 +173,7 @@ priv fn rail(u: NavUser) -> html.Html {
 /// Phones: the bottom tab bar. More opens `#more-sheet` (app.js); without JS it goes to
 /// `/settings`.
 priv fn tabbar(section: str) -> html.Html {
-    let more = if section == "settings" || section == "clients" || section == "categories" || section == "projects" {
+    let more = if section == "settings" || section == "clients" || section == "categories" || section == "projects" || section == "account" {
         "more"
     } else { section.clone() }
     html"""

@@ -65,6 +65,12 @@ test "aria-current marks the page's section in the tab bar and rail" {
     // Rail, tab bar's More and the More sheet's row.
     assert c.contains("<a class=\"row gap-3 py-3 fg\" href=\"/clients\" aria-current=\"page\">")
     assert c.split("aria-current=\"page\"").len() == 4
+    // Account: the rail's avatar link, the tab bar's More and the sheet's row.
+    let a = page("T", html.Html.empty(), .Some(nav_user("system", "account"))).into_str()
+    assert a.contains("<a href=\"/settings/account\" title=\"Ada\" aria-label=\"Account: Ada\" aria-current=\"page\">")
+    assert a.contains("<a class=\"row gap-3 py-3 fg\" href=\"/settings/account\" aria-current=\"page\">")
+    assert a.contains("<a href=\"/settings\" data-sheet=\"more-sheet\" aria-haspopup=\"dialog\" aria-current=\"page\">")
+    assert a.split("aria-current=\"page\"").len() == 4
     let t = page("T", html.Html.empty(), .Some(nav_user("system", "today"))).into_str()
     assert t.contains("<a href=\"/today\" aria-current=\"page\">")
     let none = page("T", html.Html.empty(), .Some(nav_user("system", ""))).into_str()
