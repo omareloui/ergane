@@ -128,8 +128,8 @@ Tests are `*_tests.blood` beside the code.
   round and price each entry, then sum. Money is grouped by currency, never added across.
 - Fixed price counts in a range only when the range holds the project's first and last entry
   (`Range.covers`); effective rate is always over the whole project.
-- Charts are server-side SVG via `html.Buffer` (`src/views/charts.blood`); fills are `.f-<color>`
-  classes (CSP: no inline styles). Filter forms swap `#report` with `hx-select` + `hx-push-url`.
+- Charts are server-side SVG via `html.Buffer` (`src/views/charts.blood`); fills are `f k-<color>`
+  classes (CSP: no inline styles; `k-<color>` sets `--cat`, `.f`/`.c` paint it as fill/background). Filter forms swap `#report` with `hx-select` + `hx-push-url`.
 
 ## Offline (Phase 7)
 
@@ -357,7 +357,7 @@ Tests are `*_tests.blood` beside the code.
   add-to-plan) sit outside them; `[data-sheet=id]` opens one (app.js), `data-autoclose` closes
   on htmx success.
   The picker loads from `GET /today/pick?day=` on open (a page without JS).
-- Blocks: `block <state> [active] [dashed] [o-50] t-<color>` (`t-none` sets `--cat` only);
+- Blocks: `block <state> [active] [dashed] [o-50] k-<color>` (`k-none` = muted; sets `--cat`);
   `data-dur` → `--dur` (height), `data-vt`, `data-i`. Expanded actions are htmx buttons with no
   forms (only the check is a form). Alpine `nowLine` on `#timeline`: minute tick for the
   now-line (`--now`), the running sliver (`--p`) and the end-of-day `.flow`, and right after any

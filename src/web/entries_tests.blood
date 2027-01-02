@@ -55,7 +55,7 @@ test "entries: grouped by day with totals, filters by project and client" {
         assert all.contains("data-day=\"2026-03-30\"") && rows_in(all) == 4
         // Row: task, project link, category chip, times, money, play, the overflow menu.
         assert all.contains("<strong>Listing</strong> <a class=\"accent t-sm\" href=\"/projects/$shop\">Shop</a>")
-        assert all.contains("<span class=\"chip\"><span class=\"size-3 pill shrink-0 c-amber\" aria-hidden=\"true\"></span>Leather</span>")
+        assert all.contains("<span class=\"chip\"><span class=\"size-3 pill shrink-0 c k-amber\" aria-hidden=\"true\"></span>Leather</span>")
         assert all.contains("07:00–08:30") && all.contains("37.50 USD") && all.contains("20.00 EUR")
         assert all.contains("hx-post=\"/tasks/$listing/start\"") && all.contains("aria-label=\"More actions\"")
         assert !all.contains("Load more")

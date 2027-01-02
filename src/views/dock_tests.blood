@@ -23,7 +23,7 @@ priv fn view(t: Option<TimerBarView>, earnings: Option<EarningsView>, estimate: 
 test "dock shows money only for hourly entries" {
     let h = dock(view(.Some(running(10, 600)), .Some(hourly()), .None), "tok").into_str()
     assert h.contains("x-data=\"earn\"") && h.contains("data-rate=\"2500\"") && h.contains("data-minor=\"2\"")
-    assert h.contains("6.25 USD") && h.contains("c-teal") && h.contains("vt-dock")
+    assert h.contains("6.25 USD") && h.contains("c k-teal") && h.contains("vt-dock")
     let f = dock(view(.Some(running(10, 600)), .None, .None), "tok").into_str()
     assert !f.contains("x-data=\"earn\"") && !f.contains("USD")
     assert f.contains("/timer/pause") && f.contains("aria-label=\"Stop\"")
@@ -52,7 +52,7 @@ test "dock resume row, recent list, and hidden when idle" {
         resume: .Some(ResumeView { task_id: "t1", task_title: "Design", project_name: "Website", category_color: .None, today_ms: 3_900_000 }),
     }
     let h = dock(r, "tok").into_str()
-    assert h.contains("Resume Design") && h.contains("/tasks/t1/start") && h.contains("1h 05m") && h.contains("c-none")
+    assert h.contains("Resume Design") && h.contains("/tasks/t1/start") && h.contains("1h 05m") && h.contains("c k-none")
     assert h.contains("id=\"dock-recent\"") && h.contains("/tasks/t2/start") && h.contains("/tasks/t2/pomodoro")
     assert h.contains("x-bind:aria-expanded=\"expanded\"") && !h.contains("/timer/pause")
 }

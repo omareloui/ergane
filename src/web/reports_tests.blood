@@ -61,7 +61,7 @@ test "dashboard: last month matches a manual sum, money per currency" {
         // Categories and the chart: 28 day bars, Leather in its color.
         assert d.contains("By category") && d.contains("Leather") && d.contains("No category")
         assert d.contains("<svg") && d.contains("Hours per day, 6h 20m in all")
-        assert d.contains("class=\"f-amber\"")
+        assert d.contains("class=\"f k-amber\"")
         assert d.contains("<title>Tue 10 Feb 2026: 1h 00m</title>")
         assert d.split("<g class=\"bar\">").len() == 29 && !d.contains("bar hi")
         // Neighbours: January (2h, anchored) and March (this month, no `at`); the sentence.

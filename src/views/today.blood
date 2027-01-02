@@ -139,13 +139,13 @@ priv fn state_chip(b: PlanBlockView) -> html.Html {
 }
 
 /// The block's classes: `block <state>` (+ `active` for overrun, `dashed` without an estimate)
-/// and the category text class that sets `--cat` for the pill and the check.
+/// and the category class that sets `--cat` for the pill and the check.
 pub fn block_class(b: PlanBlockView) -> str {
     let out = "block ${b.state}"
     if b.state == "overrun" { out.push(" active") }
     if !b.estimated { out.push(" dashed") }
     if b.done || b.state == "missed" || b.muted { out.push(" o-50") }
-    out.push(" t-${b.color ?? "none"}")
+    out.push(" k-${b.color ?? "none"}")
     out
 }
 

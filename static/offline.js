@@ -546,7 +546,7 @@
       if (b.state === "overrun") cls += " active";
       if (!b.estimated) cls += " dashed";
       if (done || b.state === "missed") cls += " o-50";
-      cls += ` t-${(p && p.color) || "none"}`;
+      cls += ` k-${(p && p.color) || "none"}`;
       const hour = C.localClock(zone, b.start).slice(0, 2);
       const chip = STATE_CHIPS[b.state] || ["", ""];
       const isRunning = !!running && running.task_id === b.task_id;

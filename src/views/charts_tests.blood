@@ -24,7 +24,7 @@ test "hours chart: SVG with titles, values, labels, legend and a table" {
     assert out.contains("<svg viewBox=\"0 0 640 210\" class=\"bars\" role=\"img\"")
     assert out.contains("<title>Hours per day, 9h 30m in all</title>")
     assert out.contains("<title>Mon 30 Mar 2026: 30m</title>")
-    assert out.contains("class=\"f-teal\"") && out.contains("class=\"f-none\"")
+    assert out.contains("class=\"f k-teal\"") && out.contains("class=\"f k-none\"")
     // Values next to bars (7 bars: all labelled), and the axis labels.
     assert out.contains(">1.5h</text>") && out.contains(">L6</text>")
     // Names are escaped, in the legend and nowhere raw.
@@ -38,10 +38,10 @@ test "hours chart: SVG with titles, values, labels, legend and a table" {
 
 test "hbar and short hours" {
     let h = hbar(1, 4, .Some("amber")).as_str()
-    assert h.contains("width=\"250\"") && h.contains("class=\"f-amber\"") && h.contains("aria-hidden=\"true\"")
-    assert !hbar(0, 4, .Some("amber")).as_str().contains("f-amber")
-    assert hbar(5, 5, .Some("nope")).as_str().contains("class=\"f-none\"")
-    assert hbar(5, 5, .Some("accent")).as_str().contains("class=\"f-accent\"")
+    assert h.contains("width=\"250\"") && h.contains("class=\"f k-amber\"") && h.contains("aria-hidden=\"true\"")
+    assert !hbar(0, 4, .Some("amber")).as_str().contains("f k-amber")
+    assert hbar(5, 5, .Some("nope")).as_str().contains("class=\"f k-none\"")
+    assert hbar(5, 5, .Some("accent")).as_str().contains("class=\"f k-accent\"")
     assert short_hours(0) == "0h" && short_hours(5_400_000) == "1.5h" && short_hours(3_600_000) == "1h"
 }
 

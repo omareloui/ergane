@@ -39,8 +39,8 @@ test "today: empty, planned, running, overrun and done blocks; hero and now-line
         assert ids.len() == 2
         let d_item = ids.get_cloned(0) ?? fail std.NotFound {}
         let b_item = ids.get_cloned(1) ?? fail std.NotFound {}
-        assert page.contains("class=\"block upcoming t-none\" id=\"plan-$d_item\"")
-        assert page.contains("class=\"block upcoming dashed t-none\" id=\"plan-$b_item\"")
+        assert page.contains("class=\"block upcoming k-none\" id=\"plan-$d_item\"")
+        assert page.contains("class=\"block upcoming dashed k-none\" id=\"plan-$b_item\"")
         assert page.contains("data-dur=\"60\"") && page.contains("data-dur=\"30\"")
         assert page.contains("<span class=\"led dim t-2xl tr\">09</span>") && page.contains("<span class=\"led dim t-2xl tr\">10</span>")
         assert page.contains("09:00–10:00 (1h 00m)") && page.contains("10:00–10:30 (30m)")
@@ -55,7 +55,7 @@ test "today: empty, planned, running, overrun and done blocks; hero and now-line
         assert htmx_post("/tasks/$build/start", s, csrf, "").status == 200
         advance_min(10)
         let run = body_text(get_as("/today", s))
-        assert run.contains("class=\"block active dashed t-none\" id=\"plan-$b_item\"")
+        assert run.contains("class=\"block active dashed k-none\" id=\"plan-$b_item\"")
         assert run.contains("data-run=\"1\"") && run.contains("hero live vt-hero") && run.contains("chip on\">now")
         assert pos_of(run, "id=\"plan-$b_item\"") < pos_of(run, "class=\"now\"")
         assert pos_of(run, "id=\"plan-$b_item\"") < pos_of(run, "action=\"/timer/stop\"")
@@ -63,13 +63,13 @@ test "today: empty, planned, running, overrun and done blocks; hero and now-line
         // Past its (assumed) 30 min: overrun.
         advance_min(30)
         let over = body_text(get_as("/today", s))
-        assert over.contains("class=\"block overrun active dashed t-none\" id=\"plan-$b_item\"") && over.contains("over estimate")
+        assert over.contains("class=\"block overrun active dashed k-none\" id=\"plan-$b_item\"") && over.contains("over estimate")
 
         // Stop and check it off: done (struck, dimmed), counted in the hero chip.
         assert htmx_post("/timer/stop", s, csrf, "").status == 200
         assert htmx_post("/plan/items/$b_item/check", s, csrf, "done=1").status == 200
         let done = body_text(get_as("/today", s))
-        assert done.contains("class=\"block done dashed o-50 t-none\" id=\"plan-$b_item\"")
+        assert done.contains("class=\"block done dashed o-50 k-none\" id=\"plan-$b_item\"")
         assert done.contains("class=\"strike\"") && done.contains("aria-pressed=\"true\"") && done.contains("1 of 2 planned done")
         assert done.contains("Today's entries") || done.contains("Today&#39;s entries") || done.contains("Today&#x27;s entries")
     }

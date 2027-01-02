@@ -64,7 +64,7 @@ test "today: timer writes answer only the hero, the dock, the blocks and rows th
         assert st.status == 200 && st.header("HX-Trigger") == .Some("timer-saved")
         assert sb.contains("id=\"hero-card\" hx-swap-oob=\"true\"") && sb.contains("hero live vt-hero")
         assert sb.contains("hx-swap-oob=\"innerHTML:#dock\"")
-        assert sb.contains("id=\"plan-$b_item\"") && sb.contains("class=\"block active t-none\"")
+        assert sb.contains("id=\"plan-$b_item\"") && sb.contains("class=\"block active k-none\"")
         assert sb.contains("hx-swap-oob=\"delete:#today-empty\" data-delete") && sb.contains("hx-swap-oob=\"beforeend:#entries\"")
         assert sb.contains("id=\"tl-at\" hx-swap-oob=\"true\"") && no_today_region(sb)
         let entry = entry_ids(sb).get_cloned(0) ?? fail std.NotFound {}
@@ -153,7 +153,7 @@ test "today: plan writes swap only the blocks and rows they change" {
         assert no_today_region(es)
         // Move Build to the top: re-placed first, Design resent after it (its arrows changed).
         let mv = body_text(post_from("/plan/items/$b_item/move", s, csrf, "to=top", TODAY_URL))
-        assert mv.contains("hx-swap-oob=\"afterend:#tl-start\"><li class=\"block upcoming t-none\" id=\"plan-$b_item\"")
+        assert mv.contains("hx-swap-oob=\"afterend:#tl-start\"><li class=\"block upcoming k-none\" id=\"plan-$b_item\"")
         assert mv.contains("hx-swap-oob=\"afterend:#plan-$b_item\"") && no_today_region(mv)
 
         // Remove: the toast, the block collapses out. Undo: back in its slot.

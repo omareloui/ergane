@@ -127,7 +127,7 @@ priv fn dock_dot(color: Option<str>) -> html.Html {
         .Some(k) => if ergane.domain.is_category_color(k) { k.clone() } else { "none" }
         .None => "none"
     }
-    html"<span class=\"size-3 pill shrink-0 c-$c\" aria-hidden=\"true\"></span>"
+    html"<span class=\"size-3 pill shrink-0 c k-$c\" aria-hidden=\"true\"></span>"
 }
 
 /// Money earned so far by the running entry, ticking on the client.

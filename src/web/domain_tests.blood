@@ -85,10 +85,10 @@ test "a user models Acme's hourly website and a fixed-price wallet order" {
         assert w.contains("25.00 USD/h")
         assert w.contains("rounded up to 15 min")
         assert w.contains("Acme")
-        assert w.contains("c-blue")
+        assert w.contains("c k-blue")
         let f = body_text(get_as("/projects/$wallet", s))
         assert f.contains("1,500.00 EGP fixed")
-        assert f.contains("c-amber")
+        assert f.contains("c k-amber")
         // Fixed projects offer no task rate field.
         assert !f.contains("name=\"rate_override\"")
 
@@ -266,7 +266,7 @@ test "category and client forms validate" {
         let cat = new_category(s, csrf, "Software", "blue")?
         assert post_as("/categories/$cat/edit", s, csrf, "name=Code&color=teal").status == 303
         let page = body_text(get_as("/categories", s))
-        assert page.contains("Code") && page.contains("c-teal")
+        assert page.contains("Code") && page.contains("c k-teal")
         // Names are escaped.
         assert post_as("/clients", s, csrf, "name=%3Cb%3EBold&notes=").status == 303
         let clients = body_text(get_as("/clients", s))

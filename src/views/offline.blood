@@ -72,7 +72,7 @@ pub fn offline_page() -> html.Html {
 
         <section class="dock rel inset-0 vt-dock" aria-label="Timer" x-show="hasDock">
         <div class="row gap-2">
-        <div class="row gap-3 grow min-0"><span class="size-3 pill shrink-0 c-none" aria-hidden="true"></span>
+        <div class="row gap-3 grow min-0"><span class="size-3 pill shrink-0 c k-none" aria-hidden="true"></span>
         <span class="col grow min-0"><strong class="trunc" x-text="dockTitle"></strong><small class="fg-2 trunc" x-flow.text="runningCaption"></small></span>
         <span class="flow tnum fw-6" role="timer" x-show="hasRunning" x-flow="clock" x-bind:class="clockClass"></span></div>
         <button type="button" class="btn icon round bg-3" aria-label="Skip break" x-show="canSkip" x-on:click="skipBreak">${icon("chevron-right")}</button>

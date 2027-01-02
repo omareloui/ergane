@@ -53,14 +53,12 @@
   :root[data-theme="light"] { color-scheme: light; --glow-a: 0.25; }
   @media (prefers-color-scheme: light) { :root[data-theme="system"] { color-scheme: light; --glow-a: 0.25; } }
   .dock { --glow-a: 0.55; }
-  /* Category palette: one class sets --cat; .c- paints the background, .f- the SVG fill, .t- text. */
-  .c-slate, .f-slate, .t-slate { --cat: #64748b; } .c-red, .f-red, .t-red { --cat: #dc2626; }
-  .c-orange, .f-orange, .t-orange { --cat: #ea580c; } .c-amber, .f-amber, .t-amber { --cat: #d97706; }
-  .c-lime, .f-lime, .t-lime { --cat: #65a30d; } .c-green, .f-green, .t-green { --cat: #16a34a; }
-  .c-teal, .f-teal, .t-teal { --cat: #0d9488; } .c-cyan, .f-cyan, .t-cyan { --cat: #0891b2; }
-  .c-blue, .f-blue, .t-blue { --cat: #2563eb; } .c-indigo, .f-indigo, .t-indigo { --cat: #4f46e5; }
-  .c-violet, .f-violet, .t-violet { --cat: #7c3aed; } .c-pink, .f-pink, .t-pink { --cat: #db2777; }
-  .c-none, .f-none, .t-none { --cat: var(--fg-3); } .f-accent { --cat: var(--accent); }
+  /* Category palette: .k-<key> sets --cat; .c paints it as the background, .f as the SVG fill
+     (the /today block, .pick, .bar and .ck read --cat themselves). */
+  .k-slate { --cat: #64748b; } .k-red { --cat: #dc2626; } .k-orange { --cat: #ea580c; } .k-amber { --cat: #d97706; }
+  .k-lime { --cat: #65a30d; } .k-green { --cat: #16a34a; } .k-teal { --cat: #0d9488; } .k-cyan { --cat: #0891b2; }
+  .k-blue { --cat: #2563eb; } .k-indigo { --cat: #4f46e5; } .k-violet { --cat: #7c3aed; } .k-pink { --cat: #db2777; }
+  .k-none { --cat: var(--fg-3); } .k-accent { --cat: var(--accent); }
 }
 
 @layer base {
@@ -250,13 +248,13 @@
   .stat strong, [id^="day-total-"], #today-total { font-family: var(--font-dot); }
   .nb { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: var(--s-3); } .nb a { text-decoration: none; }
 
-  /* Server-side SVG charts (src/views/charts.blood): fills are .f-<key>, labels use tokens. */
+  /* Server-side SVG charts (src/views/charts.blood): fills are .f .k-<key>, labels use tokens. */
   .chart svg.bars { width: 100%; height: auto; max-height: 18rem; }
   .chart .axis { stroke: var(--line); }
   .chart .lbl, .chart .val { font: 700 11px var(--font-dot); fill: var(--fg-2); text-anchor: middle; }
   .chart .val { font-size: 10px; fill: var(--fg); }
   .chart .hi .val, .chart .lbl.hi { fill: var(--accent-2); }
-  .f-slate, .f-red, .f-orange, .f-amber, .f-lime, .f-green, .f-teal, .f-cyan, .f-blue, .f-indigo, .f-violet, .f-pink, .f-none, .f-accent { fill: var(--cat); }
+  .f { fill: var(--cat); }
   svg.hbar { width: 100%; height: 8px; border-radius: var(--r-pill); }
   svg.hbar .track { fill: var(--surface-3); }
   /* LED segments: progress bars show as rows of dots. */
@@ -347,8 +345,7 @@
   .fg { color: var(--fg); } .fg-2 { color: var(--fg-2); } .fg-3 { color: var(--fg-3); } .accent { color: var(--accent-2); }
   .ok { color: var(--ok); } .warn { color: var(--warn); } :where(.danger:not(.btn, .alert)) { color: var(--danger); }
   .bg-2 { background: var(--surface-2); } .bg-3 { background: var(--surface-3); }
-  .c-slate, .c-red, .c-orange, .c-amber, .c-lime, .c-green, .c-teal, .c-cyan, .c-blue, .c-indigo, .c-violet, .c-pink, .c-none { background: var(--cat); }
-  .t-slate, .t-red, .t-orange, .t-amber, .t-lime, .t-green, .t-teal, .t-cyan, .t-blue, .t-indigo, .t-violet, .t-pink { color: var(--cat); }
+  .c { background: var(--cat); }
   .pill { border-radius: var(--r-pill); }
   .border { border: 1px solid var(--line); } .b-t, .divide > * + * { border-top: var(--divide); }
   .o-50 { opacity: 0.5; }

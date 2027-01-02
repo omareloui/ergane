@@ -51,7 +51,7 @@ pub fn sheet_button(href: str, label: str, class: str) -> html.Html {
 
 /// A colored dot for a palette key (`ergane.domain.category_colors`).
 pub fn swatch(color: str) -> html.Html {
-    html"<span class=\"size-3 pill shrink-0 c-$color\" aria-hidden=\"true\"></span>"
+    html"<span class=\"size-3 pill shrink-0 c k-$color\" aria-hidden=\"true\"></span>"
 }
 
 /// A POST button form (archive, restore, …); `class` is the button's (`btn ghost sm`).
@@ -93,7 +93,7 @@ priv fn color_picker(selected: str) -> html.Html {
     let items: Vec<html.Html> = []
     for c in ergane.domain.category_colors() {
         items.push(html"""
-            <label class="pick"><input type="radio" name="color" value="$c" ${html.flag("checked", c == selected)}><span class="c-$c"></span><span class="sr">$c</span></label>
+            <label class="pick"><input type="radio" name="color" value="$c" ${html.flag("checked", c == selected)}><span class="k-$c"></span><span class="sr">$c</span></label>
             """)
     }
     html"<fieldset><legend>Color</legend><div class=\"row wrap gap-3\">$items</div></fieldset>"

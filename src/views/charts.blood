@@ -14,11 +14,11 @@ const LABEL_Y: i64 = 198
 /// Most axis labels drawn; more bars label every n-th one.
 const MAX_LABELS: i64 = 16
 
-/// The fill class for a category palette key (unknown or none: muted).
+/// The fill classes for a category palette key (unknown or none: muted).
 pub fn fill_class(color: Option<str>) -> str {
     match color {
-        .Some(c) => if c == "accent" { "f-accent" } else if ergane.domain.is_category_color(c) { "f-$c" } else { "f-none" }
-        .None => "f-none"
+        .Some(c) => if c == "accent" { "f k-accent" } else if ergane.domain.is_category_color(c) { "f k-$c" } else { "f k-none" }
+        .None => "f k-none"
     }
 }
 
@@ -113,7 +113,7 @@ priv fn chart_svg(c: ergane.domain.Chart, summary: str) -> html.Html {
                     let h = scaled(v, max)
                     if h > 0 {
                         y = y - h
-                        let cls = colors.get_cloned(k) ?? "f-none"
+                        let cls = colors.get_cloned(k) ?? "f k-none"
                         g.element("rect", [("x", tenths(x)), ("y", tenths(y)), ("width", tenths(w)), ("height", tenths(h)), ("rx", radius.clone()), ("class", cls)], "")
                     }
                     k = k + 1

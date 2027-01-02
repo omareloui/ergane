@@ -13,12 +13,12 @@ priv fn tv_block(state: str, estimated: bool, done: bool, color: Option<str>) ->
 }
 
 test "block states map to classes" {
-    assert block_class(tv_block("upcoming", true, false, .Some("violet"))) == "block upcoming t-violet"
-    assert block_class(tv_block("upcoming", false, false, .None)) == "block upcoming dashed t-none"
-    assert block_class(tv_block("active", true, false, .Some("red"))) == "block active t-red"
-    assert block_class(tv_block("overrun", true, false, .Some("red"))) == "block overrun active t-red"
-    assert block_class(tv_block("done", true, true, .Some("red"))) == "block done o-50 t-red"
-    assert block_class(tv_block("missed", true, false, .Some("red"))) == "block missed o-50 t-red"
+    assert block_class(tv_block("upcoming", true, false, .Some("violet"))) == "block upcoming k-violet"
+    assert block_class(tv_block("upcoming", false, false, .None)) == "block upcoming dashed k-none"
+    assert block_class(tv_block("active", true, false, .Some("red"))) == "block active k-red"
+    assert block_class(tv_block("overrun", true, false, .Some("red"))) == "block overrun active k-red"
+    assert block_class(tv_block("done", true, true, .Some("red"))) == "block done o-50 k-red"
+    assert block_class(tv_block("missed", true, false, .Some("red"))) == "block missed o-50 k-red"
 }
 
 test "a block: hour label, initial, time, dur; the now-line only where asked" {
