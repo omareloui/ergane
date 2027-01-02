@@ -63,6 +63,8 @@ pub fn page(title: str, body: html.Html, user: Option<NavUser>) -> html.Html {
         <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false}'>
         <title>$title · Ergane</title>
         <link rel="stylesheet" href="/static/app.css">
+        <link rel="preload" href="/static/vendor/space-grotesk-2.000-latin.woff2" as="font" type="font/woff2" crossorigin>
+        <link rel="preload" href="/static/vendor/doto-1.000-ascii.woff2" as="font" type="font/woff2" crossorigin>
         <link rel="manifest" href="/manifest.webmanifest">
         <link rel="icon" href="/favicon.ico" sizes="32x32">
         <link rel="icon" href="/static/icons/favicon.svg" type="image/svg+xml">

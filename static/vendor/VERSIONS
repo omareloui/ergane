@@ -18,3 +18,11 @@ Doto  1.000 (google/fonts ofl/doto @ 638909beadb2b3ed442b5c248750684d1ef91263, O
             pyftsubset Doto-700.ttf --unicodes="U+20-7E,U+A0,U+B7,U+2013,U+2014,U+2018,U+2019,U+201C,U+201D,U+2026,U+2212" \
               --flavor=woff2 --layout-features=tnum --no-hinting --desubroutinize --output-file=doto-1.000-ascii.woff2
           file sha256 b3ab2990402f64407f403cd02fc1a904406ed5a2b316223c3094c2bd2a8bf9cb
+Space Grotesk  2.000 (google/fonts ofl/spacegrotesk @ 00a38a53f92aef923b9353f40128e8f4552ddae4, OFL-1.1)
+          -> space-grotesk-2.000-latin.woff2 (text font `--font` in app.css; variable wght 300-700 kept)
+          source https://raw.githubusercontent.com/google/fonts/00a38a53f92aef923b9353f40128e8f4552ddae4/ofl/spacegrotesk/SpaceGrotesk%5Bwght%5D.ttf
+          source sha256 acad6de1fc93436f5c0f1f4137751ef04f1aea3063e7036535970ffcfbd79f72
+          subset (fonttools 4.63.0 + brotli; no instancing, the wght axis stays):
+            pyftsubset 'SpaceGrotesk[wght].ttf' --unicodes="U+20-7E,U+A0-FF,U+2013,U+2014,U+2018-201D,U+2022,U+2026,U+2190-2193,U+2212" \
+              --flavor=woff2 --layout-features=tnum,kern --no-hinting --desubroutinize --output-file=space-grotesk-2.000-latin.woff2
+          file sha256 572ae8caf5cd44870bf0ab0747553fb5fa258098c45e10aa5e1f8143439b2866

@@ -25,7 +25,7 @@
     --ok: #4ade80; --warn: #fbbf24; --danger: #f43f5e;
     --sh-1: none; --sh-dock: 0 12px 40px rgb(0 0 0 / 0.5);
 
-    --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --font: "Space Grotesk", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; --font-dot: "Doto", var(--font);
     --t-xs: 0.75rem/1rem var(--font); --t-sm: 0.875rem/1.25rem var(--font);
     --t-md: 1rem/1.5rem var(--font); --t-lg: 1.25rem/1.6rem var(--font);
     --t-xl: 1.75rem/2rem var(--font); --t-2xl: 2.5rem/1 var(--font);
@@ -74,7 +74,7 @@
     font: var(--t-md); color: var(--fg); background: var(--bg); min-height: 100dvh;
     -webkit-font-smoothing: antialiased; overflow-wrap: anywhere;
   }
-  h1 { font: 700 var(--t-xl); font-family: "Doto", var(--font); letter-spacing: -0.01em; }
+  h1 { font: 700 var(--t-xl); font-family: var(--font-dot); letter-spacing: -0.01em; }
   h2 { font: 600 var(--t-lg); }
   h3 { font: 600 var(--t-md); }
   a { color: var(--accent-2); text-underline-offset: 0.2em; }
@@ -103,6 +103,10 @@
   @font-face {
     font-family: "Doto"; src: url("/static/vendor/doto-1.000-ascii.woff2") format("woff2");
     font-display: block; unicode-range: U+20-7E, U+A0, U+B7, U+2013, U+2014, U+2018, U+2019, U+201C, U+201D, U+2026, U+2212;
+  }
+  @font-face {
+    font-family: "Space Grotesk"; src: url("/static/vendor/space-grotesk-2.000-latin.woff2") format("woff2");
+    font-weight: 300 700; font-display: swap; unicode-range: U+20-7E, U+A0-FF, U+2013, U+2014, U+2018-201D, U+2022, U+2026, U+2190-2193, U+2212;
   }
 }
 
@@ -147,7 +151,7 @@
     min-height: 64px; padding: calc(var(--s-3) + env(safe-area-inset-top)) 0 var(--s-3); margin-bottom: var(--s-3);
     background: color-mix(in oklab, var(--bg) 85%, transparent); backdrop-filter: blur(16px);
   }
-  .topbar h1 { flex: 1; min-width: 0; font: 700 var(--t-xl); font-family: "Doto", var(--font); }
+  .topbar h1 { flex: 1; min-width: 0; font: 700 var(--t-xl); font-family: var(--font-dot); }
   @media (min-width: 48rem) { .topbar { position: static; background: none; backdrop-filter: none; padding-top: var(--s-6); } }
 
   .card { display: block; background: var(--surface-1); border: 1px solid var(--line); border-radius: var(--r-lg); padding: var(--s-4); box-shadow: var(--sh-1); color: inherit; text-decoration: none; }
@@ -244,7 +248,7 @@
   .alert { padding: var(--s-3) var(--s-4); border-radius: var(--r-md); background: color-mix(in oklab, var(--warn) 16%, var(--surface-1)); border: 1px solid color-mix(in oklab, var(--warn) 35%, transparent); }
   .alert.danger { background: color-mix(in oklab, var(--danger) 14%, var(--surface-1)); border-color: color-mix(in oklab, var(--danger) 40%, transparent); }
 
-  .led { font-family: "Doto", var(--font); font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; color: var(--fg); user-select: none; -webkit-user-select: none; }
+  .led { font-family: var(--font-dot); font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; color: var(--fg); user-select: none; -webkit-user-select: none; }
   .led.dim { color: var(--fg-3); font-size: 0.6em; }
 
   .stat { display: flex; flex-direction: column; gap: 2px; }
@@ -342,7 +346,7 @@
   .size-12 { width: 48px; height: 48px; }
   .t-xs { font: var(--t-xs); } .t-sm { font: var(--t-sm); } .t-md { font: var(--t-md); } .t-lg { font: var(--t-lg); }
   .t-xl { font: var(--t-xl); } .t-2xl { font: var(--t-2xl); } .t-3xl { font: var(--t-3xl); }
-  .led.t-xl, .led.t-2xl, .led.t-3xl, h1[class*="t-"] { font-family: "Doto", var(--font); }
+  .led.t-xl, .led.t-2xl, .led.t-3xl, h1[class*="t-"] { font-family: var(--font-dot); }
   .led.warn { font: 600 var(--t-lg); color: var(--danger); }
   .fw-6 { font-weight: 600; } .fw-7 { font-weight: 700; }
   .tnum { font-variant-numeric: tabular-nums; } .tc { text-align: center; } .tr { text-align: right; }
