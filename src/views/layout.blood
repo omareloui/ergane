@@ -259,7 +259,7 @@ pub fn legal_links() -> html.Html {
 
 // --- Icons ------------------------------------------------------------------------------------
 
-/// The Ergane mark as dots (sprite `#logo-dot`, from scripts/dot-icons.mjs), filled with the
+/// The Ergane mark as dots (sprite `#logo-dot`, from scripts/dot-icons.mjs), drawn in the
 /// text color: the `.brand` tile makes it the accent foreground. Decorative; the tile or the heading beside it names the app.
 pub fn brand_mark() -> html.Html {
     let buf = html.Buffer.new()

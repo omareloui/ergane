@@ -161,14 +161,28 @@ test "brand_mark references the dot logo symbol in the sprite" {
     }
 }
 
-test "sprite icons are dot-matrix: circles only" {
+test "sprite icons are dot-matrix: round-capped stroked dots, straight moves only" {
     provide { std.sys.Host } {
         let sprite = std.sys.Fs.read_text("static/icons/sprite.svg")?
         for n in icon_names() {
             let parts = sprite.split("<symbol id=\"i-$n\"")
             assert parts.len() == 2
+            let head = parts[1].split(">")[0]
+            assert head.contains("viewBox=\"-.8 -.8 9.6 9.6\"") && head.contains("fill=\"none\"")
+            assert head.contains("stroke=\"currentColor\"") && head.contains("stroke-linecap=\"round\"")
             let body = parts[1].split("</symbol>")[0]
-            assert body.contains("<circle ") && !body.contains("<path") && !body.contains("<rect")
+            assert body.contains("<path d=\"M") && !body.contains("<circle") && !body.contains("<rect")
+            // Dots and dashed runs only: no curves, diagonals or closed shapes in any path.
+            let first = true
+            for piece in body.split(" d=\"") {
+                if !first {
+                    let d = piece.split("\"")[0]
+                    for bad in ["a", "A", "c", "C", "q", "Q", "s", "S", "t", "T", "l", "L", "z", "Z", "H", "V"] {
+                        assert !d.contains(bad)
+                    }
+                }
+                first = false
+            }
         }
     }
 }

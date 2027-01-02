@@ -227,7 +227,8 @@ Tests are `*_tests.blood` beside the code.
 - Page headers: `topbar(title, actions)` (Doto `h1`) (it also holds the sync chip); `back_link` above it.
 - Icons: `icon(name)` → `<svg class="ic"><use href="/static/icons/sprite.svg#i-NAME">` built with
   `html.Buffer`; names from `icon_names()`, unknown → empty. Icon-only buttons need `aria-label`.
-  Icons are dot-matrix (9×9 dots, filled): edit the ASCII art in `scripts/dot-icons.mjs`, run
+  Icons are dot-matrix (9×9 dots: round-capped zero-length strokes, one or two paths per icon,
+  `stroke="currentColor"` on the `<symbol>`): edit the ASCII art in `scripts/dot-icons.mjs`, run
   `node scripts/dot-icons.mjs` (`--check` in review), never hand-edit the generated sprite part.
   `brand_mark()` uses `#logo-dot`; the vector `#logo` stays.
 - Type: text = Space Grotesk (`--font`), display = Doto (`--font-dot`): `.led`, `h1`–`h3`, stat
