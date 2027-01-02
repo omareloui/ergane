@@ -263,9 +263,9 @@ pub fn timeline_keyed(v: TimelineView, csrf: str) -> Vec<Keyed> {
 pub fn timeline_list(v: TimelineView, csrf: str) -> html.Html {
     if v.blocks.is_empty() {
         if v.has_tasks {
-            return html"<p class=\"card col ai-c gap-3 tc\" id=\"tl-empty\" data-enter data-leave><strong>Plan your day</strong><span class=\"fg-2 t-sm\">Pick the tasks you mean to do; Ergane lays them out from ${v.day_start}.</span></p>"
+            return html"<p class=\"card dots col ai-c gap-3 tc\" id=\"tl-empty\" data-enter data-leave><strong>Plan your day</strong><span class=\"fg-2 t-sm\">Pick the tasks you mean to do; Ergane lays them out from ${v.day_start}.</span></p>"
         }
-        return html"<p class=\"card fg-2\" id=\"tl-empty\" data-enter data-leave>No open tasks yet. Add tasks to a <a href=\"/projects\">project</a> to plan and track them.</p>"
+        return html"<p class=\"card dots fg-2\" id=\"tl-empty\" data-enter data-leave>No open tasks yet. Add tasks to a <a href=\"/projects\">project</a> to plan and track them.</p>"
     }
     let rows: Vec<html.Html> = [k.html.clone() for k in timeline_keyed(v, csrf)]
     html"""

@@ -106,14 +106,14 @@ pub fn projects_page(v: ProjectsView, nav: NavUser) -> html.Html {
         html"<p class=\"fg-2 py-4\">No projects match these filters.</p>"
     } else if categories.is_empty() {
         html"""
-            <div class="card col gap-3 ai-s fg-2">
+            <div class="card dots col gap-3 ai-s fg-2">
             <p>No projects yet. Start by creating a <a href="/categories">category</a> like
             <em>Software</em> or <em>Leather</em>, and maybe a <a href="/clients">client</a>.</p>
             <a class="btn primary" href="/projects/new">${icon("plus")}New project</a>
             </div>
             """
     } else {
-        html"<div class=\"card col gap-3 ai-s fg-2\"><p>No projects yet.</p><a class=\"btn primary\" href=\"/projects/new\">${icon("plus")}New project</a></div>"
+        html"<div class=\"card dots col gap-3 ai-s fg-2\"><p>No projects yet.</p><a class=\"btn primary\" href=\"/projects/new\">${icon("plus")}New project</a></div>"
     }
     let archived_cards: Vec<html.Html> = []
     for p in v.archived { archived_cards.push(project_card(p, at.lookup(p.id))) }

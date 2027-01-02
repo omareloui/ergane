@@ -199,7 +199,7 @@ test "entries: delete and undo move one row and its day, out of band" {
         let week = "$PAGE_URL?range=custom&from=2026-03-27&to=2026-03-27"
         let last = body_text(delete_from("/entries/$friday", s, csrf, week))
         assert last.contains("delete:#day-2026-03-27") && last.contains("beforeend:#days") && last.contains("No entries in this range.")
-        assert last.contains("hx-swap-oob=\"delete:#day-2026-03-27\" data-delete>") && last.contains("id=\"days-empty\" class=\"card fg-2\" data-enter data-leave>")
+        assert last.contains("hx-swap-oob=\"delete:#day-2026-03-27\" data-delete>") && last.contains("id=\"days-empty\" class=\"card dots fg-2\" data-enter data-leave>")
         let again = body_text(post_from("/entries/$friday/restore", s, csrf, "", week))
         assert again.contains("hx-swap-oob=\"beforeend:#days\"") && again.contains("delete:#days-empty")
 

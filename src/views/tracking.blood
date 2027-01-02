@@ -579,7 +579,7 @@ pub fn oob_days_empty_at(at: str) -> html.Html {
 }
 
 priv fn days_empty() -> html.Html {
-    html"<p id=\"days-empty\" class=\"card fg-2\" data-enter data-leave>No entries in this range.</p>"
+    html"<p id=\"days-empty\" class=\"card dots fg-2\" data-enter data-leave>No entries in this range.</p>"
 }
 
 /// What `/entries` shows.
