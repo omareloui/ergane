@@ -207,8 +207,8 @@ Tests are `*_tests.blood` beside the code.
   components, utilities, motion` (utilities win). Closed utility vocabulary: compose utilities, no
   per-page CSS; add a class to the design doc's table before using it. Budget 34 KB raw.
 - Theme: tenant `profile.theme` (`system|dark|light`, `ergane.domain.clean_theme` on save) →
-  `NavUser.theme` → `<html data-theme>`. Tokens switch on `[data-theme=light]` and, for `system`,
-  `prefers-color-scheme`. `/offline` gets it from IndexedDB (`ErganeCore.applyTheme`). On
+  `NavUser.theme` → `<html data-theme>`. Color tokens are `light-dark(light, dark)`;
+  `[data-theme=light]` and, for `system`, `prefers-color-scheme: light` only flip `color-scheme`. `/offline` gets it from IndexedDB (`ErganeCore.applyTheme`). On
   `/settings` a theme pick applies at once (app.js sets `data-theme` + `theme-color`) and saves
   alone via htmx `POST /settings/theme` (204; plain form → 303).
 - Privacy/terms links: footer on signed-out pages only (Google's consent screen links the home
@@ -299,7 +299,8 @@ Tests are `*_tests.blood` beside the code.
   runs in Blood and node. Change both sides together.
 - Alpine `dock`: expand (localStorage `ergane.dock.open`), Escape/outside tap/swipe, estimate bar
   `--p`, ring ticks. Content padding is CSS (`body:has(.dock)` sets `--dock-h`), not a class.
-- The dock is dark in both themes because `.dock` shares the `:root` dark token block.
+- The dock is dark in both themes: color tokens are `light-dark()` and `.dock` sets
+  `color-scheme: dark`.
 - `.card.glow` = two blurred flame pseudo-elements flickering like fire (`flame`/`flame-tip`
   keyframes; `.live` burns faster). The card clips them (`overflow: hidden`), so hero LED digits
   size to the card: `.card.hero` is an inline-size container and `--t-3xl` uses `cqi`.
