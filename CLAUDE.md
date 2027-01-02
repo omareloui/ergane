@@ -45,10 +45,11 @@ src/store/tenant/     tenant-DB tables (profile, …): no user_id, run inside th
 src/domain/           pure logic (money, rounding, rates, …) — most tests live here
 src/push/             VAPID/ES256, sender, scheduler (runs on the server's 5 s tick, see below)
 src/spike/            spike tests (`net`- and `spike`-tagged, not run in CI)
-static/               app.css, app.js, sw.js, offline.js, offline-core.js, icons/ (sprite.svg),
-                      vendor/ (versioned, incl. the Doto LED font subset)
+static/               app.css, app.js, sw.js, offline.js, offline-core.js, icons/ (sprite.svg,
+                      generated), vendor/ (versioned, incl. the Doto and Space Grotesk font subsets)
 tests/                js/ (node tests for offline-core.js), fixtures/ (shared with Blood tests)
-scripts/              blood (Docker wrapper), vapid-keygen, loadtest.mjs (many-tenant load test)
+scripts/              blood (Docker wrapper), vapid-keygen, loadtest.mjs (many-tenant load test),
+                      dot-icons.mjs (dot-matrix sprite from ASCII art)
 aws/                  README.md (runbooks), infra/ (up.sh, task definition), check-db.sh (integrity)
 ```
 
@@ -204,7 +205,7 @@ Tests are `*_tests.blood` beside the code.
 
 - Reference: `.plans/10-design-system.md`. `static/app.css` = `@layer reset, tokens, base,
   components, utilities, motion` (utilities win). Closed utility vocabulary: compose utilities, no
-  per-page CSS; add a class to the design doc's table before using it. Budget 31 KB raw.
+  per-page CSS; add a class to the design doc's table before using it. Budget 34 KB raw.
 - Theme: tenant `profile.theme` (`system|dark|light`, `ergane.domain.clean_theme` on save) →
   `NavUser.theme` → `<html data-theme>`. Tokens switch on `[data-theme=light]` and, for `system`,
   `prefers-color-scheme`. `/offline` gets it from IndexedDB (`ErganeCore.applyTheme`). On
@@ -226,8 +227,14 @@ Tests are `*_tests.blood` beside the code.
 - Page headers: `topbar(title, actions)` (Doto `h1`) (it also holds the sync chip); `back_link` above it.
 - Icons: `icon(name)` → `<svg class="ic"><use href="/static/icons/sprite.svg#i-NAME">` built with
   `html.Buffer`; names from `icon_names()`, unknown → empty. Icon-only buttons need `aria-label`.
-- Numbers: `.tnum`; LED digits `.led`. Page titles (`h1`) also use Doto. Doto subset = printable
-  ASCII + `· – — ‘ ’ “ ” … −`; other glyphs fall back to `--font` via `unicode-range`.
+  Icons are dot-matrix (9×9 dots, filled): edit the ASCII art in `scripts/dot-icons.mjs`, run
+  `node scripts/dot-icons.mjs` (`--check` in review), never hand-edit the generated sprite part.
+  `brand_mark()` uses `#logo-dot`; the vector `#logo` stays.
+- Type: text = Space Grotesk (`--font`), display = Doto (`--font-dot`): `.led`, `h1`–`h3`, stat
+  numbers, day totals, chart labels. Never name a font in a rule, use the tokens. Numbers: `.tnum`.
+  Doto subset = printable ASCII + `· – — ‘ ’ “ ” … −`; other glyphs fall back to `--font` via
+  `unicode-range`. Dot textures: `--dot-grid` (`.card.hero`, `.dots` empty states), `--divide`
+  (dotted `.divide`/`.b-t`/table rules), dotted `svg.hbar`/dock `.est`.
 - Entry rows go in `entry_list` (carries `hx-target="#toast"` for every row's delete).
 - htmx inherits `hx-select`: a region that re-fetches itself with `hx-select` (`#entries`,
   `#hero`, `#side`) carries `hx-disinherit="*"`, else its rows' deletes lose the toast.
