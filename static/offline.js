@@ -678,6 +678,9 @@
       get hasErrors() {
         return this.errorCount > 0;
       },
+      get syncing() {
+        return !this.offline && this.pending > 0;
+      },
       get visible() {
         return this.offline || this.pending > 0 || this.hasErrors;
       },

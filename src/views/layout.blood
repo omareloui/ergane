@@ -230,11 +230,14 @@ pub fn back_link(href: str, label: str) -> html.Html {
 }
 
 /// Offline badge, changes waiting to sync, refused changes (Alpine `syncStatus`, filled from
-/// IndexedDB by static/offline.js). Empty and hidden while everything is synced.
+/// IndexedDB by static/offline.js). Empty and hidden while everything is synced. The `offline`
+/// icon shows only while offline, `sync` only while online with changes still queued; both are
+/// decorative (the text says the same).
 priv fn sync_chip() -> html.Html {
     html"""
         <span class="chip sync-status" x-data="syncStatus" x-show="visible" x-cloak role="status">
-        <span x-show="offline">Offline ·</span>
+        <span class="row gap-1" x-show="offline">${icon("offline")}Offline ·</span>
+        <span class="row" x-show="syncing">${icon("sync")}</span>
         <span x-text="label"></span>
         <a href="/offline" x-show="hasErrors">Review</a>
         </span>

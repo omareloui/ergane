@@ -44,6 +44,9 @@ test "signed-in pages get the tab bar and rail; public pages don't" {
     assert out.contains("<nav class=\"tabbar\"") && out.contains("<nav class=\"rail\"")
     assert out.contains("id=\"toast\"") && out.contains("aria-live=\"polite\"")
     assert out.contains("x-data=\"syncStatus\"") && out.contains("class=\"chip sync-status\"")
+    // Offline icon beside "Offline ·" (shown only while offline); sync icon while queued online.
+    assert out.contains("<span class=\"row gap-1\" x-show=\"offline\"><svg class=\"ic\" aria-hidden=\"true\"><use href=\"/static/icons/sprite.svg#i-offline\"></use></svg>Offline ·</span>")
+    assert out.contains("<span class=\"row\" x-show=\"syncing\"><svg class=\"ic\" aria-hidden=\"true\"><use href=\"/static/icons/sprite.svg#i-sync\"></use></svg></span>")
     let public = page("T", html.Html.empty(), .None).into_str()
     assert !public.contains("tabbar") && !public.contains("class=\"rail\"") && !public.contains("id=\"toast\"")
 }
