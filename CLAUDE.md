@@ -49,7 +49,7 @@ static/               app.css, app.js, sw.js, offline.js, offline-core.js, icons
                       generated), vendor/ (versioned, incl. the Doto and Space Grotesk font subsets)
 tests/                js/ (node tests for offline-core.js), fixtures/ (shared with Blood tests)
 scripts/              blood (Docker wrapper), vapid-keygen, loadtest.mjs (many-tenant load test),
-                      dot-icons.mjs (dot-matrix sprite from ASCII art)
+                      dot-icons.mjs (dot-matrix sprite from ASCII art), minify/ (pinned image minifiers)
 aws/                  README.md (runbooks), infra/ (up.sh, task definition), check-db.sh (integrity)
 ```
 
@@ -205,7 +205,8 @@ Tests are `*_tests.blood` beside the code.
 
 - Reference: `.plans/10-design-system.md`. `static/app.css` = `@layer reset, tokens, base,
   components, utilities, motion` (utilities win). Closed utility vocabulary: compose utilities, no
-  per-page CSS; add a class to the design doc's table before using it. Budget 34 KB raw.
+  per-page CSS; add a class to the design doc's table before using it. Budget 34 KB raw, measured
+  on the readable source `static/app.css` (the image serves it minified, see Deploy).
 - Theme: tenant `profile.theme` (`system|dark|light`, `ergane.domain.clean_theme` on save) →
   `NavUser.theme` → `<html data-theme>`. Color tokens are `light-dark(light, dark)`;
   `[data-theme=light]` and, for `system`, `prefers-color-scheme: light` only flip `color-scheme`. `/offline` gets it from IndexedDB (`ErganeCore.applyTheme`). On
@@ -453,6 +454,11 @@ If the arm64 binary fails to start on the t4g host (CPU baseline), build with `B
 
 ## Deploy
 
-See `aws/README.md`. Prod: ECS on the pantheon cluster, `127.0.0.1:3300`
-behind Caddy, shared SQLite at `/app/data/ergane.db`, tenants in `/app/data/tenants/`,
-`GET /health` → `{"status":"ok","commit":…}`.
+The image minifies `app.css` (lightningcss, no targets) and `app.js`, `offline.js`,
+`offline-core.js`, `flow.js` (esbuild) in the Dockerfile's `minify` stage, then runs the node tests
+against the minified files; tool versions are pinned in `scripts/minify/package-lock.json` (bump
+with `npm install --package-lock-only` there). Sources stay readable in the repo and in dev;
+`sw.js`, the sprite and `vendor/` ship as they are.
+
+See `aws/README.md`. Prod: ECS on the pantheon cluster, `127.0.0.1:3300` behind Caddy, shared
+SQLite at `/app/data/ergane.db`, tenants in `/app/data/tenants/`, `GET /health` → `{"status":"ok","commit":…}`.

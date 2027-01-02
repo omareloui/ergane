@@ -1,0 +1,9 @@
+{
+  "name": "ergane-minify",
+  "private": true,
+  "description": "Pinned minifiers for the production image (Dockerfile `minify` stage); dev serves static/ as is.",
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "lightningcss-cli": "1.33.0"
+  }
+}

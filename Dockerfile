@@ -41,6 +41,26 @@ RUN blood pkg fetch
 COPY src ./src
 RUN blood build --release --frozen -o /out/ergane
 
+# Minified app.css, app.js, offline.js, offline-core.js and flow.js for the image only: the repo
+# and dev (`scripts/blood run`) serve the readable sources. Tools pinned by
+# scripts/minify/package-lock.json. No CSS targets: lightningcss only minifies (light-dark() etc.
+# stay as written). sw.js (the server rewrites __ERGANE_VERSION__), the sprite and vendor/ are
+# copied as they are. The node tests then run against the minified offline-core.js and flow.js;
+# the one test that reads offline.js's source text is skipped here (CI runs it on the sources).
+FROM node:24.24.0-trixie-slim AS minify
+
+WORKDIR /m
+COPY scripts/minify/package.json scripts/minify/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY static ./static
+COPY tests ./tests
+RUN npx --no-install lightningcss --minify static/app.css -o out/app.css \
+    && npx --no-install esbuild --minify --log-level=warning --outdir=out \
+        static/app.js static/offline.js static/offline-core.js static/flow.js \
+    && cp out/* static/ \
+    && node --test --test-skip-pattern="^offline\.js applies the saved theme before Alpine" tests/js/*.test.js
+
 FROM debian:trixie-slim
 
 RUN apt-get update \
@@ -50,6 +70,7 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=build /out/ergane /app/ergane
 COPY static ./static
+COPY --from=minify /m/out/ ./static/
 
 ARG GIT_SHA=dev
 ENV GIT_SHA=$GIT_SHA \

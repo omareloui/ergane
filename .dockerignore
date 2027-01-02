@@ -3,3 +3,7 @@
 !package.lock
 !src/
 !static/
+!scripts/minify/package.json
+!scripts/minify/package-lock.json
+!tests/js/
+!tests/fixtures/
