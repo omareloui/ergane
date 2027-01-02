@@ -256,15 +256,15 @@ pub fn legal_links() -> html.Html {
 
 // --- Icons ------------------------------------------------------------------------------------
 
-/// The Ergane mark (sprite `#logo`), filled with the text color: the `.brand` tile makes it
-/// the accent foreground. Decorative; the tile or the heading beside it names the app.
+/// The Ergane mark as dots (sprite `#logo-dot`, from scripts/dot-icons.mjs), filled with the
+/// text color: the `.brand` tile makes it the accent foreground. Decorative; the tile or the heading beside it names the app.
 pub fn brand_mark() -> html.Html {
     let buf = html.Buffer.new()
     buf.element_with("svg", { t =>
         t.attr("class", "mark")
         t.attr("aria-hidden", "true")
     }) { s =>
-        s.element("use", [("href", "/static/icons/sprite.svg#logo")], "")
+        s.element("use", [("href", "/static/icons/sprite.svg#logo-dot")], "")
     }
     buf.finish()
 }

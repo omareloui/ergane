@@ -187,7 +187,7 @@
   .btn.icon.sm { width: 36px; padding: 0; }
   form.inline { display: contents; }
 
-  .ic { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  .ic { width: 20px; height: 20px; flex: none; fill: currentColor; stroke: none; }
   .btn .ic { width: 18px; height: 18px; }
 
   .chip {
@@ -197,7 +197,7 @@
   .chip.on { background: var(--accent); color: var(--accent-fg); }
   .chip.warn { background: color-mix(in oklab, var(--warn) 22%, transparent); color: var(--fg); }
   .chip.danger { background: color-mix(in oklab, var(--danger) 25%, transparent); color: var(--fg); }
-  .chip .ic { width: 14px; height: 14px; }
+  .chip .ic { width: 16px; height: 16px; }
 
   .field { display: grid; gap: 6px; }
   .field > span:first-child { font: 500 var(--t-sm); color: var(--fg-2); }
@@ -288,7 +288,7 @@
   .dock .warn { color: var(--danger); }
   .dock .est { position: absolute; top: 0; left: 0; height: 3px; width: calc(var(--p, 0) * 100%); background: var(--accent); }
   .dock .ring { position: absolute; inset: -6px; width: 56px; height: 56px; pointer-events: none; }
-  .ring .tk { stroke: var(--surface-3); stroke-width: 2.5; stroke-linecap: round; } .ring .tk.on { stroke: var(--accent); }
+  .ring .tk { stroke: var(--surface-3); stroke-width: 2.2; stroke-linecap: round; stroke-dasharray: 0 9; stroke-dashoffset: -2.5; } .ring .tk.on { stroke: var(--accent); }
   @media (min-width: 48rem) { .dock { left: calc(var(--rail-w) + var(--s-6)); right: var(--s-6); bottom: var(--s-4); max-width: 37rem; } }
 
   /* /today timeline: hour | category pill | card; height from --dur (min, app.js sets it from data-dur). */

@@ -149,10 +149,23 @@ test "topbar titles carry a stable view-transition name" {
     assert out.contains("<h1 class=\"vt-title\">Projects</h1>")
 }
 
-test "brand_mark references the logo symbol in the sprite" {
-    assert brand_mark().into_str().contains("/static/icons/sprite.svg#logo")
+test "brand_mark references the dot logo symbol in the sprite" {
+    assert brand_mark().into_str().contains("/static/icons/sprite.svg#logo-dot\"")
     provide { std.sys.Host } {
         let sprite = std.sys.Fs.read_text("static/icons/sprite.svg")?
+        assert sprite.contains("<symbol id=\"logo-dot\"")
         assert sprite.contains("<symbol id=\"logo\"")
+    }
+}
+
+test "sprite icons are dot-matrix: circles only" {
+    provide { std.sys.Host } {
+        let sprite = std.sys.Fs.read_text("static/icons/sprite.svg")?
+        for n in icon_names() {
+            let parts = sprite.split("<symbol id=\"i-$n\"")
+            assert parts.len() == 2
+            let body = parts[1].split("</symbol>")[0]
+            assert body.contains("<circle ") && !body.contains("<path") && !body.contains("<rect")
+        }
     }
 }
